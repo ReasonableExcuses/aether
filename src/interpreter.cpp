@@ -70,6 +70,167 @@ extern "C" uint64_t Aether_JIT_Call(uint64_t callee_raw, const uint64_t* args_pt
     return res.RawBits();
 }
 
+extern "C" uint64_t Aether_JIT_CallMethod(uint64_t callee_raw, uint64_t receiver_raw, const uint64_t* args_ptr, uint32_t count) {
+    Interpreter* interp = Interpreter::Current();
+    if (!interp) return TaggedValue::Empty().RawBits();
+    TaggedValue callee(callee_raw);
+    TaggedValue receiver(receiver_raw);
+    if (!callee.IsHeapObject() || !callee.AsHeapObject()->IsFunction()) return TaggedValue::Empty().RawBits();
+    std::vector<TaggedValue> args;
+    args.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) args.emplace_back(args_ptr[i]);
+    TaggedValue res = CallFunction(callee, receiver, args);
+    if (interp->HasPendingException()) return TaggedValue::Empty().RawBits();
+    return res.RawBits();
+}
+
+extern "C" uint64_t Aether_JIT_CreateObject() {
+    Realm* realm = Realm::Current();
+    Shape* root = realm ? realm->GetRootShape() : (Interpreter::Current() ? Interpreter::Current()->GetRootShape() : nullptr);
+    auto* obj = AllocateRuntime<JSObject>(root);
+    if (realm && realm->GetObjectPrototype()) {
+        obj->SetPrototype(realm->GetObjectPrototype());
+    }
+    return TaggedValue::FromHeapObject(obj).RawBits();
+}
+
+extern "C" uint64_t Aether_JIT_CreateEmptyArray() {
+    Realm* realm = Realm::Current();
+    Shape* root = realm ? realm->GetRootShape() : (Interpreter::Current() ? Interpreter::Current()->GetRootShape() : nullptr);
+    auto* arr = AllocateRuntime<JSArray>(root, 0);
+    if (realm && realm->GetArrayPrototype()) {
+        arr->SetPrototype(realm->GetArrayPrototype());
+    }
+    return TaggedValue::FromHeapObject(arr).RawBits();
+}
+
+extern "C" uint64_t Aether_JIT_LdaNamed(const BytecodeArray* bc, uint64_t obj_raw, uint32_t name_and_slot) {
+    Interpreter* interp = Interpreter::Current();
+    if (!interp || !bc) return TaggedValue::Empty().RawBits();
+    const uint16_t name_idx = static_cast<uint16_t>(name_and_slot & 0xFFFFU);
+    const uint16_t slot_id = static_cast<uint16_t>((name_and_slot >> 16) & 0xFFFFU);
+    TaggedValue obj_val(obj_raw);
+    TaggedValue name_val = bc->Constants()[name_idx];
+    if (!name_val.IsHeapObject() || !name_val.AsHeapObject()->IsString()) return TaggedValue::Empty().RawBits();
+    std::string fallback;
+    std::string_view prop_key = GetStringViewOrUtf8(static_cast<JSString*>(name_val.AsHeapObject()), fallback);
+    if (!obj_val.IsHeapObject()) return TaggedValue::Empty().RawBits();
+    HeapObject* ho = obj_val.AsHeapObject();
+    if (ho->IsArray() && prop_key == "length") {
+        size_t len = static_cast<JSArray*>(ho)->Length();
+        return (len <= 0x7FFFFFFFULL ? TaggedValue::FromSmi(static_cast<int32_t>(len))
+                                     : TaggedValue::FromDouble(static_cast<double>(len))).RawBits();
+    }
+    if (!ho->IsJSObject() || ho->IsProxy()) return TaggedValue::Empty().RawBits();
+    auto* js_obj = static_cast<JSObject*>(ho);
+    FeedbackSlot& ic_slot = const_cast<BytecodeArray*>(bc)->GetFeedbackVector().GetSlotFast(slot_id);
+    Shape* obj_shape = js_obj->GetShape();
+    if (obj_shape && ic_slot.state == FeedbackSlot::State::Monomorphic &&
+        ic_slot.cached_shape == obj_shape && !ic_slot.is_proto_load && !js_obj->HasAnyAccessorsOrDeleted()) {
+        TaggedValue v = js_obj->GetFastSlot(ic_slot.cached_slot, ic_slot.cached_in_object);
+        if (!v.IsEmpty()) return v.RawBits();
+    }
+    TaggedValue res = js_obj->GetNamedPropertyWithReceiver(prop_key, obj_val);
+    if (interp->HasPendingException()) return TaggedValue::Empty().RawBits();
+    if (obj_shape && !js_obj->IsFunction() && !js_obj->HasAnyAccessorsOrDeleted()) {
+        if (const PropertyDescriptor* desc = obj_shape->LookupProperty(prop_key)) {
+            if (!js_obj->GetFastSlot(desc->slot_index, desc->is_in_object).IsEmpty()) {
+                ic_slot.RecordLoadIC(obj_shape, desc->slot_index, desc->is_in_object, nullptr);
+            }
+        }
+    }
+    return res.RawBits();
+}
+
+extern "C" uint64_t Aether_JIT_StaNamed(const BytecodeArray* bc, uint64_t obj_raw, uint32_t name_and_slot, uint64_t val_raw) {
+    Interpreter* interp = Interpreter::Current();
+    if (!interp || !bc) return 0;
+    const uint16_t name_idx = static_cast<uint16_t>(name_and_slot & 0xFFFFU);
+    const uint16_t slot_id = static_cast<uint16_t>((name_and_slot >> 16) & 0xFFFFU);
+    TaggedValue obj_val(obj_raw);
+    TaggedValue val(val_raw);
+    if (!obj_val.IsHeapObject() || !obj_val.AsHeapObject()->IsJSObject() || obj_val.AsHeapObject()->IsProxy()) return 0;
+    auto* js_obj = static_cast<JSObject*>(obj_val.AsHeapObject());
+    FeedbackSlot& ic_slot = const_cast<BytecodeArray*>(bc)->GetFeedbackVector().GetSlotFast(slot_id);
+    Shape* obj_shape = js_obj->GetShape();
+    if (ic_slot.state == FeedbackSlot::State::Monomorphic && ic_slot.cached_shape == obj_shape &&
+        !js_obj->IsFrozen() && js_obj->IsExtensible()) {
+        if (!ic_slot.target_shape) {
+            js_obj->SetFastSlot(ic_slot.cached_slot, ic_slot.cached_in_object, val);
+            return 1;
+        }
+        JSObject* proto = js_obj->GetPrototype();
+        const bool clean_proto = !proto || (!proto->GetPrototype() && proto->AccessorCount() == 0);
+        if (!js_obj->IsArray() && !js_obj->IsFunction() && clean_proto && !js_obj->GetExtraData()) {
+            if (ic_slot.cached_in_object) {
+                js_obj->SetFastSlot(ic_slot.cached_slot, true, val);
+                js_obj->SetShape(ic_slot.target_shape);
+                return 1;
+            }
+            js_obj->PrepareFastSlot(ic_slot.cached_slot, false);
+            js_obj->GetOutOfLineSlots()->Set(ic_slot.cached_slot - Shape::kDefaultInObjectProperties, val);
+            if (js_obj->IsOld() && val.IsHeapObject()) RecordWriteBarrier(js_obj, val);
+            js_obj->SetShape(ic_slot.target_shape);
+            return 1;
+        }
+    }
+    TaggedValue name_val = bc->Constants()[name_idx];
+    if (!name_val.IsHeapObject() || !name_val.AsHeapObject()->IsString()) return 0;
+    std::string fallback;
+    std::string_view prop_key = GetStringViewOrUtf8(static_cast<JSString*>(name_val.AsHeapObject()), fallback);
+    const bool can_cache_transition = obj_shape && !js_obj->IsArray() && !js_obj->IsFunction() &&
+                                      !js_obj->IsFrozen() && js_obj->IsExtensible() && !js_obj->GetExtraData();
+    uint32_t next_sid = Realm::Current() ? Realm::Current()->NextShapeId() : 10000;
+    js_obj->SetNamedProperty(prop_key, val, next_sid);
+    if (Realm::Current()) Realm::Current()->NextShapeId() = next_sid;
+    if (interp->HasPendingException()) return 0;
+    Shape* new_shape = js_obj->GetShape();
+    if (new_shape) {
+        if (const PropertyDescriptor* desc = new_shape->LookupProperty(prop_key)) {
+            ic_slot.state = FeedbackSlot::State::Monomorphic;
+            if (can_cache_transition && new_shape != obj_shape && new_shape->Parent() == obj_shape &&
+                desc->slot_index == obj_shape->PropertyCount()) {
+                ic_slot.cached_shape = obj_shape;
+                ic_slot.target_shape = new_shape;
+            } else {
+                ic_slot.cached_shape = new_shape;
+                ic_slot.target_shape = nullptr;
+            }
+            ic_slot.cached_slot = desc->slot_index;
+            ic_slot.cached_in_object = desc->is_in_object;
+        }
+    }
+    return 1;
+}
+
+extern "C" uint64_t Aether_JIT_LdaKeyed(uint64_t obj_raw, uint64_t key_raw) {
+    TaggedValue obj_val(obj_raw);
+    TaggedValue key_val(key_raw);
+    if (AETHER_LIKELY(obj_val.IsHeapObject() && obj_val.AsHeapObject()->IsArray() && key_val.IsSmi())) {
+        int32_t idx = key_val.AsSmi();
+        auto* arr = static_cast<JSArray*>(obj_val.AsHeapObject());
+        if (AETHER_LIKELY(idx >= 0 && static_cast<size_t>(idx) < arr->Length())) {
+            return arr->GetElement(static_cast<size_t>(idx)).RawBits();
+        }
+    }
+    return TaggedValue::Empty().RawBits();
+}
+
+extern "C" uint64_t Aether_JIT_StaKeyed(uint64_t obj_raw, uint64_t key_raw, uint64_t val_raw) {
+    TaggedValue obj_val(obj_raw);
+    TaggedValue key_val(key_raw);
+    TaggedValue val(val_raw);
+    if (AETHER_LIKELY(obj_val.IsHeapObject() && obj_val.AsHeapObject()->IsArray() && key_val.IsSmi())) {
+        auto* arr = static_cast<JSArray*>(obj_val.AsHeapObject());
+        int32_t idx = key_val.AsSmi();
+        if (AETHER_LIKELY(idx >= 0 && !arr->IsFrozen() && !arr->GetExtraData())) {
+            arr->SetElement(static_cast<size_t>(idx), val);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 namespace {
 IsolateHeap& ExecutionHeap() {
     auto* heap = IsolateHeap::Current();

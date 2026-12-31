@@ -32,10 +32,12 @@ enum class X86Reg : uint8_t {
 inline constexpr X86Reg kJITArg0Reg = X86Reg::RCX;
 inline constexpr X86Reg kJITArg1Reg = X86Reg::RDX;
 inline constexpr X86Reg kJITArg2Reg = X86Reg::R8;
+inline constexpr X86Reg kJITArg3Reg = X86Reg::R9;
 #else
 inline constexpr X86Reg kJITArg0Reg = X86Reg::RDI;
 inline constexpr X86Reg kJITArg1Reg = X86Reg::RSI;
 inline constexpr X86Reg kJITArg2Reg = X86Reg::RDX;
+inline constexpr X86Reg kJITArg3Reg = X86Reg::RCX;
 #endif
 
 enum class Condition : uint8_t {

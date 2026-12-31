@@ -6,8 +6,15 @@ extern "C" uint64_t Aether_ToBoolean(uint64_t raw_bits) {
 }
 extern "C" uint64_t Aether_JIT_LdaGlobal(const uint64_t* name_cell);
 extern "C" uint64_t Aether_JIT_Call(uint64_t callee_raw, const uint64_t* args_ptr, uint32_t count);
+extern "C" uint64_t Aether_JIT_CallMethod(uint64_t callee_raw, uint64_t receiver_raw, const uint64_t* args_ptr, uint32_t count);
 extern "C" uint64_t Aether_JIT_LdaCurrentContextSlot(uint32_t slot);
 extern "C" uint64_t Aether_JIT_LdaContextSlot(uint32_t depth, uint32_t slot);
+extern "C" uint64_t Aether_JIT_CreateObject();
+extern "C" uint64_t Aether_JIT_CreateEmptyArray();
+extern "C" uint64_t Aether_JIT_LdaNamed(const aether::BytecodeArray* bc, uint64_t obj_raw, uint32_t name_and_slot);
+extern "C" uint64_t Aether_JIT_StaNamed(const aether::BytecodeArray* bc, uint64_t obj_raw, uint32_t name_and_slot, uint64_t val_raw);
+extern "C" uint64_t Aether_JIT_LdaKeyed(uint64_t obj_raw, uint64_t key_raw);
+extern "C" uint64_t Aether_JIT_StaKeyed(uint64_t obj_raw, uint64_t key_raw, uint64_t val_raw);
 
 namespace {
 // Helper: emits jump to `target` if `reg` holds an IEEE-754 double (not a NaN-box tag).
@@ -74,6 +81,8 @@ bool BaselineJIT::CanCompile(const BytecodeArray& bytecode) {
             case Opcode::Inc:
             case Opcode::Dec:
             case Opcode::Debugger:
+            case Opcode::CreateObject:
+            case Opcode::CreateEmptyArrayLiteral:
             case Opcode::Return:
                 break;
             case Opcode::LdaSmi:
@@ -87,11 +96,26 @@ bool BaselineJIT::CanCompile(const BytecodeArray& bytecode) {
             case Opcode::LdaContextSlot:
                 pc += 3;
                 break;
+            case Opcode::LdaNamed:
+            case Opcode::StaNamed:
+                pc += 5;
+                break;
+            case Opcode::LdaKeyed:
+            case Opcode::StaKeyed:
+                pc += 4;
+                break;
             case Opcode::Call: {
                 // [Op, callee: u8, args_start: u8, count: u8, slot: u16]
                 uint8_t count = code[pc + 2];
                 if (count > 8) return false;
                 pc += 5;
+                break;
+            }
+            case Opcode::CallMethod: {
+                // [Op, callee: u8, this: u8, args_start: u8, count: u8, slot: u16]
+                uint8_t count = code[pc + 3];
+                if (count > 8) return false;
+                pc += 6;
                 break;
             }
             case Opcode::Star:
@@ -164,12 +188,56 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
         return nullptr;
     }
 
-    // Setup runtime JSFunction field offsets for direct GC-safe self-recursion checks
+    // Setup runtime JSFunction/JSObject/FeedbackSlot field offsets for inline GC-safe fast paths
     JSFunction dummy_fn("", static_cast<const BytecodeArray*>(nullptr));
     const int32_t kTypeOffset = dummy_fn.TypeByteOffset();
+    const int32_t kShapeOffset = dummy_fn.ShapeByteOffset();
+    const int32_t kInObjOffset = dummy_fn.InObjectSlotsByteOffset();
+    const int32_t kExtraBitsOffset = dummy_fn.ExtraBitsByteOffset();
     const int32_t kFnDataOffset = dummy_fn.FnDataByteOffset();
     const int32_t kFnDataBcOffset = JSFunction::FunctionDataBytecodeOffset();
     const uint64_t kSelfBytecodeAddr = reinterpret_cast<uint64_t>(&bytecode);
+
+    // Pre-size FeedbackVector once so raw FeedbackSlot* addresses stay stable during execution.
+    uint32_t max_ic_slot = 0;
+    {
+        const auto& scan_code = bytecode.Code();
+        size_t s = 0;
+        while (s < scan_code.size()) {
+            Opcode sop = static_cast<Opcode>(scan_code[s++]);
+            switch (sop) {
+                case Opcode::LdaNamed: case Opcode::StaNamed: {
+                    uint16_t slot = static_cast<uint16_t>(scan_code[s + 3] | (scan_code[s + 4] << 8));
+                    if (slot > max_ic_slot) max_ic_slot = slot;
+                    s += 5; break;
+                }
+                case Opcode::LdaKeyed: case Opcode::StaKeyed: s += 4; break;
+                case Opcode::Call: s += 5; break;
+                case Opcode::CallMethod: s += 6; break;
+                case Opcode::LdaSmi: case Opcode::BitwiseAndSmi: case Opcode::BitwiseOrSmi: case Opcode::BitwiseXorSmi: s += 4; break;
+                case Opcode::LdaConstant: case Opcode::LdaGlobal: case Opcode::LdaCurrentContextSlot: case Opcode::Mov: s += 2; break;
+                case Opcode::LdaContextSlot: case Opcode::Add: case Opcode::Sub: case Opcode::Mul: case Opcode::Div: case Opcode::Mod: s += 3; break;
+                case Opcode::AddSmi: case Opcode::SubSmi: case Opcode::MulSmi: case Opcode::DivSmi: case Opcode::ModSmi: s += 6; break;
+                case Opcode::Star: case Opcode::Ldar: case Opcode::ShiftLeftSmi: case Opcode::ShiftRightSmi: case Opcode::ShiftRightUnsignedSmi:
+                case Opcode::BitwiseAnd: case Opcode::BitwiseOr: case Opcode::BitwiseXor: case Opcode::ShiftLeft: case Opcode::ShiftRight:
+                case Opcode::ShiftRightUnsigned: case Opcode::TestLessThan: case Opcode::TestLessThanOrEqual:
+                case Opcode::TestGreaterThan: case Opcode::TestGreaterThanOrEqual: case Opcode::TestEqual:
+                case Opcode::TestStrictEqual: case Opcode::TestNotEqual: case Opcode::TestStrictNotEqual: s += 1; break;
+                case Opcode::Jump: case Opcode::JumpIfTrue: case Opcode::JumpIfFalse: case Opcode::JumpIfNotNullish:
+                case Opcode::JumpIfNullish: case Opcode::JumpIfUndefined: case Opcode::JumpIfNotUndefined:
+                case Opcode::JumpIfNull: case Opcode::JumpIfNotNull: s += 4; break;
+                default: break;
+            }
+        }
+    }
+    const_cast<BytecodeArray&>(bytecode).GetFeedbackVector().EnsureSlotCapacity(max_ic_slot + 1);
+    alignas(FeedbackSlot) char dummy_fb_buf[sizeof(FeedbackSlot)]{};
+    const auto* dummy_fb = reinterpret_cast<const FeedbackSlot*>(dummy_fb_buf);
+    const int32_t kFbStateOff = static_cast<int32_t>(reinterpret_cast<const char*>(&dummy_fb->state) - dummy_fb_buf);
+    const int32_t kFbIsProtoOff = static_cast<int32_t>(reinterpret_cast<const char*>(&dummy_fb->is_proto_load) - dummy_fb_buf);
+    const int32_t kFbShapeOff = static_cast<int32_t>(reinterpret_cast<const char*>(&dummy_fb->cached_shape) - dummy_fb_buf);
+    const int32_t kFbSlotOff = static_cast<int32_t>(reinterpret_cast<const char*>(&dummy_fb->cached_slot) - dummy_fb_buf);
+    const int32_t kFbInObjOff = static_cast<int32_t>(reinterpret_cast<const char*>(&dummy_fb->cached_in_object) - dummy_fb_buf);
 
     MacroAssembler masm;
     // Reserve extra ascending arg buffer (64 bytes = up to 8 args) at top of frame
@@ -218,7 +286,8 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
                 case Opcode::LogicalNot: case Opcode::Negate: case Opcode::BitwiseNot:
                 case Opcode::TestNull: case Opcode::TestUndefined:
                 case Opcode::ToNumber: case Opcode::ToNumeric:
-                case Opcode::Inc: case Opcode::Dec: case Opcode::Debugger: case Opcode::Return:
+                case Opcode::Inc: case Opcode::Dec: case Opcode::Debugger:
+                case Opcode::CreateObject: case Opcode::CreateEmptyArrayLiteral: case Opcode::Return:
                     break;
                 case Opcode::LdaSmi: case Opcode::BitwiseAndSmi: case Opcode::BitwiseOrSmi: case Opcode::BitwiseXorSmi:
                     scan += 4; break;
@@ -226,8 +295,14 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
                     scan += 2; break;
                 case Opcode::LdaContextSlot:
                     scan += 3; break;
+                case Opcode::LdaNamed: case Opcode::StaNamed:
+                    scan += 5; break;
+                case Opcode::LdaKeyed: case Opcode::StaKeyed:
+                    scan += 4; break;
                 case Opcode::Call:
                     scan += 5; break;
+                case Opcode::CallMethod:
+                    scan += 6; break;
                 case Opcode::Star: case Opcode::Ldar:
                 case Opcode::ShiftLeftSmi: case Opcode::ShiftRightSmi: case Opcode::ShiftRightUnsignedSmi:
                 case Opcode::BitwiseAnd: case Opcode::BitwiseOr: case Opcode::BitwiseXor:
@@ -333,6 +408,165 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
                 uint8_t dst = code[pc++];
                 masm.MovMemToReg(X86Reg::RAX, X86Reg::RBP, GetRegisterOffset(src));
                 masm.MovRegToMem(X86Reg::RBP, GetRegisterOffset(dst), X86Reg::RAX);
+                break;
+            }
+            case Opcode::CreateObject: {
+                masm.SubRspImm32(40);
+                masm.MovRegImm64(X86Reg::R10, reinterpret_cast<uint64_t>(&Aether_JIT_CreateObject));
+                masm.CallReg(X86Reg::R10);
+                masm.AddRspImm32(40);
+                break;
+            }
+            case Opcode::CreateEmptyArrayLiteral: {
+                masm.SubRspImm32(40);
+                masm.MovRegImm64(X86Reg::R10, reinterpret_cast<uint64_t>(&Aether_JIT_CreateEmptyArray));
+                masm.CallReg(X86Reg::R10);
+                masm.AddRspImm32(40);
+                break;
+            }
+            case Opcode::LdaNamed: {
+                uint8_t obj_reg = code[pc++];
+                uint16_t name_idx = static_cast<uint16_t>(code[pc] | (code[pc + 1] << 8)); pc += 2;
+                uint16_t slot_id = static_cast<uint16_t>(code[pc] | (code[pc + 1] << 8)); pc += 2;
+                const uint32_t packed = static_cast<uint32_t>(name_idx) | (static_cast<uint32_t>(slot_id) << 16);
+                FeedbackSlot* fb_ptr = const_cast<BytecodeArray&>(bytecode).GetFeedbackVector().GetSlotPtr(slot_id);
+
+                // Inline monomorphic own-slot IC fast path (zero C++ call for hot property reads!)
+                JITLabel slow_load, load_done;
+                masm.MovMemToReg(X86Reg::RAX, X86Reg::RBP, GetRegisterOffset(obj_reg));
+                masm.MovRegReg(X86Reg::RCX, X86Reg::RAX);
+                masm.ShrRegImm8(X86Reg::RCX, 48);
+                masm.CmpRegImm32(X86Reg::RCX, 0x7FFA);
+                masm.Jcc(Condition::NotEqual, slow_load);
+                masm.MovRegReg(X86Reg::RCX, X86Reg::RAX);
+                masm.MovRegImm64(X86Reg::R8, TaggedValue::kPayloadMask);
+                masm.AndRegReg(X86Reg::RCX, X86Reg::R8); // RCX = HeapObject*
+                masm.MovzxByteMemToReg(X86Reg::R8, X86Reg::RCX, kTypeOffset);
+                masm.CmpRegImm32(X86Reg::R8, static_cast<int32_t>(HeapObjectType::JSObject));
+                masm.Jcc(Condition::NotEqual, slow_load);
+                // Check extra_bits == 0 or (extra_bits & 1) == 1 (no accessors/deleted!)
+                masm.MovMemToReg(X86Reg::R8, X86Reg::RCX, kExtraBitsOffset);
+                masm.TestRegReg(X86Reg::R8, X86Reg::R8);
+                JITLabel extra_ok;
+                masm.Jcc(Condition::Equal, extra_ok);
+                masm.AndRegImm32(X86Reg::R8, 1);
+                masm.CmpRegImm32(X86Reg::R8, 1);
+                masm.Jcc(Condition::NotEqual, slow_load);
+                masm.Bind(extra_ok);
+                // Check FeedbackSlot state == Monomorphic && !is_proto && shape match && in_object
+                masm.MovRegImm64(X86Reg::R9, reinterpret_cast<uint64_t>(fb_ptr));
+                masm.MovzxByteMemToReg(X86Reg::R8, X86Reg::R9, kFbStateOff);
+                masm.CmpRegImm32(X86Reg::R8, static_cast<int32_t>(FeedbackSlot::State::Monomorphic));
+                masm.Jcc(Condition::NotEqual, slow_load);
+                masm.MovzxByteMemToReg(X86Reg::R8, X86Reg::R9, kFbIsProtoOff);
+                masm.CmpRegImm32(X86Reg::R8, 0);
+                masm.Jcc(Condition::NotEqual, slow_load);
+                masm.MovMemToReg(X86Reg::R8, X86Reg::R9, kFbShapeOff);
+                masm.MovMemToReg(X86Reg::RDX, X86Reg::RCX, kShapeOffset);
+                masm.CmpRegReg(X86Reg::R8, X86Reg::RDX);
+                masm.Jcc(Condition::NotEqual, slow_load);
+                masm.MovzxByteMemToReg(X86Reg::R8, X86Reg::R9, kFbInObjOff);
+                masm.CmpRegImm32(X86Reg::R8, 1);
+                masm.Jcc(Condition::NotEqual, slow_load);
+                // Direct in-object slot load (slot 0 or 1)!
+                masm.MovMemToReg(X86Reg::R8, X86Reg::R9, kFbSlotOff);
+                masm.AndRegImm32(X86Reg::R8, 1);
+                JITLabel slot1;
+                masm.TestRegReg(X86Reg::R8, X86Reg::R8);
+                masm.Jcc(Condition::NotEqual, slot1);
+                masm.MovMemToReg(X86Reg::RAX, X86Reg::RCX, kInObjOffset);
+                masm.Jmp(load_done);
+                masm.Bind(slot1);
+                masm.MovMemToReg(X86Reg::RAX, X86Reg::RCX, kInObjOffset + 8);
+                masm.Jmp(load_done);
+
+                masm.Bind(slow_load);
+                masm.MovRegImm64(kJITArg0Reg, kSelfBytecodeAddr);
+                masm.MovMemToReg(kJITArg1Reg, X86Reg::RBP, GetRegisterOffset(obj_reg));
+                masm.MovRegImm32(kJITArg2Reg, packed);
+                masm.SubRspImm32(40);
+                masm.MovRegImm64(X86Reg::R10, reinterpret_cast<uint64_t>(&Aether_JIT_LdaNamed));
+                masm.CallReg(X86Reg::R10);
+                masm.AddRspImm32(40);
+                masm.MovRegImm64(X86Reg::RCX, TaggedValue::Empty().RawBits());
+                masm.CmpRegReg(X86Reg::RAX, X86Reg::RCX);
+                masm.Jcc(Condition::Equal, deopt_bailout_label);
+                masm.Bind(load_done);
+                // Guard empty slot on fast path
+                masm.MovRegImm64(X86Reg::RCX, TaggedValue::Empty().RawBits());
+                masm.CmpRegReg(X86Reg::RAX, X86Reg::RCX);
+                masm.Jcc(Condition::Equal, deopt_bailout_label);
+                break;
+            }
+            case Opcode::StaNamed: {
+                uint8_t obj_reg = code[pc++];
+                uint16_t name_idx = static_cast<uint16_t>(code[pc] | (code[pc + 1] << 8)); pc += 2;
+                uint16_t slot_id = static_cast<uint16_t>(code[pc] | (code[pc + 1] << 8)); pc += 2;
+                const uint32_t packed = static_cast<uint32_t>(name_idx) | (static_cast<uint32_t>(slot_id) << 16);
+                masm.MovRegReg(kJITArg3Reg, X86Reg::RAX);
+                masm.MovRegImm64(kJITArg0Reg, kSelfBytecodeAddr);
+                masm.MovMemToReg(kJITArg1Reg, X86Reg::RBP, GetRegisterOffset(obj_reg));
+                masm.MovRegImm32(kJITArg2Reg, packed);
+                masm.SubRspImm32(40);
+                masm.MovRegImm64(X86Reg::R10, reinterpret_cast<uint64_t>(&Aether_JIT_StaNamed));
+                masm.CallReg(X86Reg::R10);
+                masm.AddRspImm32(40);
+                masm.TestRegReg(X86Reg::RAX, X86Reg::RAX);
+                masm.Jcc(Condition::Equal, deopt_bailout_label);
+                break;
+            }
+            case Opcode::LdaKeyed: {
+                uint8_t obj_reg = code[pc++];
+                uint8_t key_reg = code[pc++];
+                pc += 2; // slot
+                masm.MovMemToReg(kJITArg0Reg, X86Reg::RBP, GetRegisterOffset(obj_reg));
+                masm.MovMemToReg(kJITArg1Reg, X86Reg::RBP, GetRegisterOffset(key_reg));
+                masm.SubRspImm32(40);
+                masm.MovRegImm64(X86Reg::R10, reinterpret_cast<uint64_t>(&Aether_JIT_LdaKeyed));
+                masm.CallReg(X86Reg::R10);
+                masm.AddRspImm32(40);
+                masm.MovRegImm64(X86Reg::RCX, TaggedValue::Empty().RawBits());
+                masm.CmpRegReg(X86Reg::RAX, X86Reg::RCX);
+                masm.Jcc(Condition::Equal, deopt_bailout_label);
+                break;
+            }
+            case Opcode::StaKeyed: {
+                uint8_t obj_reg = code[pc++];
+                uint8_t key_reg = code[pc++];
+                pc += 2; // slot
+                masm.MovRegReg(kJITArg2Reg, X86Reg::RAX);
+                masm.MovMemToReg(kJITArg0Reg, X86Reg::RBP, GetRegisterOffset(obj_reg));
+                masm.MovMemToReg(kJITArg1Reg, X86Reg::RBP, GetRegisterOffset(key_reg));
+                masm.SubRspImm32(40);
+                masm.MovRegImm64(X86Reg::R10, reinterpret_cast<uint64_t>(&Aether_JIT_StaKeyed));
+                masm.CallReg(X86Reg::R10);
+                masm.AddRspImm32(40);
+                masm.TestRegReg(X86Reg::RAX, X86Reg::RAX);
+                masm.Jcc(Condition::Equal, deopt_bailout_label);
+                break;
+            }
+            case Opcode::CallMethod: {
+                uint8_t callee_reg = code[pc++];
+                uint8_t this_reg = code[pc++];
+                uint8_t args_start = code[pc++];
+                uint8_t arg_count = code[pc++];
+                pc += 2; // slot
+                const int32_t args_base_disp = GetRegisterOffset(static_cast<uint8_t>(bytecode.RegisterCount())) - static_cast<int32_t>(arg_count * 8);
+                for (uint8_t i = 0; i < arg_count; ++i) {
+                    masm.MovMemToReg(X86Reg::RCX, X86Reg::RBP, GetRegisterOffset(static_cast<uint8_t>(args_start + i)));
+                    masm.MovRegToMem(X86Reg::RBP, args_base_disp + static_cast<int32_t>(i * 8), X86Reg::RCX);
+                }
+                masm.MovMemToReg(kJITArg0Reg, X86Reg::RBP, GetRegisterOffset(callee_reg));
+                masm.MovMemToReg(kJITArg1Reg, X86Reg::RBP, GetRegisterOffset(this_reg));
+                masm.LeaMemToReg(kJITArg2Reg, X86Reg::RBP, args_base_disp);
+                masm.MovRegImm32(kJITArg3Reg, static_cast<uint32_t>(arg_count));
+                masm.SubRspImm32(40);
+                masm.MovRegImm64(X86Reg::R10, reinterpret_cast<uint64_t>(&Aether_JIT_CallMethod));
+                masm.CallReg(X86Reg::R10);
+                masm.AddRspImm32(40);
+                masm.MovRegImm64(X86Reg::RCX, TaggedValue::Empty().RawBits());
+                masm.CmpRegReg(X86Reg::RAX, X86Reg::RCX);
+                masm.Jcc(Condition::Equal, deopt_bailout_label);
                 break;
             }
             case Opcode::LdaCurrentContextSlot: {

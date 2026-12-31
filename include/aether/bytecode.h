@@ -344,6 +344,17 @@ public:
         return GetSlot(idx);
     }
 
+    void EnsureSlotCapacity(size_t count) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (slots_.size() < count) slots_.resize(count);
+    }
+
+    FeedbackSlot* GetSlotPtr(size_t idx) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (idx >= slots_.size()) slots_.resize(idx + 1);
+        return &slots_[idx];
+    }
+
     const FeedbackSlot& GetSlot(size_t idx) const {
         std::lock_guard<std::mutex> lock(mutex_);
         assert(idx < slots_.size());

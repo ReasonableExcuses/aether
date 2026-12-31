@@ -258,6 +258,9 @@ public:
     int32_t TypeByteOffset() const noexcept {
         return static_cast<int32_t>(reinterpret_cast<const char*>(&type_) - reinterpret_cast<const char*>(this));
     }
+    int32_t ShapeByteOffset() const noexcept {
+        return static_cast<int32_t>(reinterpret_cast<const char*>(&shape_) - reinterpret_cast<const char*>(this));
+    }
     AETHER_ALWAYS_INLINE bool IsJSObject() const noexcept {
         return type_ == HeapObjectType::JSObject ||
                type_ == HeapObjectType::JSArray  ||
@@ -1030,6 +1033,12 @@ public:
     AETHER_ALWAYS_INLINE ObjectExtraData* GetExtraData() const noexcept {
         if (extra_bits_ == 0 || (extra_bits_ & 1ULL) != 0) return nullptr;
         return reinterpret_cast<ObjectExtraData*>(extra_bits_);
+    }
+    int32_t InObjectSlotsByteOffset() const noexcept {
+        return static_cast<int32_t>(reinterpret_cast<const char*>(&in_object_slots_[0]) - reinterpret_cast<const char*>(this));
+    }
+    int32_t ExtraBitsByteOffset() const noexcept {
+        return static_cast<int32_t>(reinterpret_cast<const char*>(&extra_bits_) - reinterpret_cast<const char*>(this));
     }
     AETHER_ALWAYS_INLINE bool HasAnyAccessorsOrDeleted() const noexcept {
         ObjectExtraData* extra = GetExtraData();
