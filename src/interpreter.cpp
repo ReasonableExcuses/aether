@@ -2013,6 +2013,32 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
                                 }
                             }
                         }
+                        // Also bind lexical environment on static methods and static accessors of fn!
+                        for (const auto& s_name : fn->GetOwnPropertyNames()) {
+                            if (s_name == "prototype" || fn->HasAccessor(s_name)) continue;
+                            TaggedValue s_val = fn->GetNamedProperty(s_name);
+                            if (s_val.IsHeapObject() && s_val.AsHeapObject()->IsUserFunction()) {
+                                auto* sm_fn = static_cast<JSFunction*>(s_val.AsHeapObject());
+                                if (!sm_fn->GetEnvironment()) {
+                                    sm_fn->SetEnvironment(frame.GetEnvironment());
+                                }
+                            }
+                        }
+                        for (const auto& [acc_name, acc_desc] : fn->GetAccessors()) {
+                            (void)acc_name;
+                            if (acc_desc.getter.IsHeapObject() && acc_desc.getter.AsHeapObject()->IsUserFunction()) {
+                                auto* g_fn = static_cast<JSFunction*>(acc_desc.getter.AsHeapObject());
+                                if (!g_fn->GetEnvironment()) {
+                                    g_fn->SetEnvironment(frame.GetEnvironment());
+                                }
+                            }
+                            if (acc_desc.setter.IsHeapObject() && acc_desc.setter.AsHeapObject()->IsUserFunction()) {
+                                auto* s_fn = static_cast<JSFunction*>(acc_desc.setter.AsHeapObject());
+                                if (!s_fn->GetEnvironment()) {
+                                    s_fn->SetEnvironment(frame.GetEnvironment());
+                                }
+                            }
+                        }
                     }
                 }
                 acc_ = const_val;
@@ -5542,32 +5568,45 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
 
                 if (h_obj->IsArray()) {
                     auto* arr = static_cast<JSArray*>(h_obj);
+                    const bool has_acc = (arr->AccessorCount() > 0);
                     if (key_val.IsSmi()) {
                         int32_t idx = key_val.AsSmi();
-                        if (idx >= 0 && arr->HasElement(static_cast<size_t>(idx))) {
+                        if (idx >= 0 && !has_acc && arr->HasElement(static_cast<size_t>(idx))) {
                             acc_ = arr->GetElement(static_cast<size_t>(idx));
                         } else if (idx >= 0) {
-                            acc_ = arr->GetNamedProperty(std::to_string(idx));
+                            std::string idx_str = std::to_string(idx);
+                            if (arr->HasAccessor(idx_str)) {
+                                acc_ = arr->GetNamedPropertyWithReceiver(idx_str, obj_val);
+                            } else if (arr->HasElement(static_cast<size_t>(idx))) {
+                                acc_ = arr->GetElement(static_cast<size_t>(idx));
+                            } else {
+                                acc_ = arr->GetNamedPropertyWithReceiver(idx_str, obj_val);
+                            }
                         } else {
-                            acc_ = arr->GetNamedProperty(std::to_string(idx));
+                            acc_ = arr->GetNamedPropertyWithReceiver(std::to_string(idx), obj_val);
                         }
                     } else if (key_val.IsNumber()) {
                         double d = key_val.AsNumber();
                         if (d >= 0.0 && std::floor(d) == d) {
                             size_t idx = static_cast<size_t>(d);
-                            if (arr->HasElement(idx)) {
+                            std::string idx_str = std::to_string(idx);
+                            if (!has_acc && arr->HasElement(idx)) {
+                                acc_ = arr->GetElement(idx);
+                            } else if (arr->HasAccessor(idx_str)) {
+                                acc_ = arr->GetNamedPropertyWithReceiver(idx_str, obj_val);
+                            } else if (arr->HasElement(idx)) {
                                 acc_ = arr->GetElement(idx);
                             } else {
-                                acc_ = arr->GetNamedProperty(std::to_string(idx));
+                                acc_ = arr->GetNamedPropertyWithReceiver(idx_str, obj_val);
                             }
                         } else {
-                            acc_ = arr->GetNamedProperty(key_val.ToString());
+                            acc_ = arr->GetNamedPropertyWithReceiver(key_val.ToString(), obj_val);
                         }
                     } else if (key_val.IsHeapObject() && key_val.AsHeapObject()->IsString()) {
                         std::string fallback_k;
-                        acc_ = arr->GetNamedProperty(GetStringViewOrUtf8(static_cast<JSString*>(key_val.AsHeapObject()), fallback_k));
+                        acc_ = arr->GetNamedPropertyWithReceiver(GetStringViewOrUtf8(static_cast<JSString*>(key_val.AsHeapObject()), fallback_k), obj_val);
                     } else {
-                        acc_ = arr->GetNamedProperty(key_val.ToString());
+                        acc_ = arr->GetNamedPropertyWithReceiver(key_val.ToString(), obj_val);
                     }
                 } else if (h_obj->IsString()) {
                     auto* str_obj = static_cast<JSString*>(h_obj);

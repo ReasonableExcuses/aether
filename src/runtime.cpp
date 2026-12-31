@@ -481,6 +481,8 @@ TaggedValue ProxyGetOwnPropertyDescriptor(JSProxy* proxy, std::string_view key) 
     return TaggedValue::Undefined();
 }
 
+static bool SameValue(TaggedValue x, TaggedValue y);
+
 bool ProxyDefineProperty(JSProxy* proxy, std::string_view key, TaggedValue desc) {
     if (proxy->IsRevoked()) {
         if (Interpreter::Current()) {
@@ -492,10 +494,98 @@ bool ProxyDefineProperty(JSProxy* proxy, std::string_view key, TaggedValue desc)
     if (handler_val.IsHeapObject() && handler_val.AsHeapObject()->IsJSObject()) {
         auto* handler = static_cast<JSObject*>(handler_val.AsHeapObject());
         TaggedValue trap = handler->GetNamedProperty("defineProperty");
-        if (trap.IsHeapObject() && trap.AsHeapObject()->IsFunction()) {
+        if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return false;
+        if (!trap.IsUndefined() && !trap.IsNull()) {
+            if (!trap.IsHeapObject() || !trap.AsHeapObject()->IsFunction()) {
+                SetTypeException("Proxy 'defineProperty' trap is not a function");
+                return false;
+            }
             TaggedValue key_val = TaggedValue::FromHeapObject(AllocateRuntime<JSString>(std::string(key)));
             TaggedValue res = CallFunction(trap, handler_val, { proxy->GetTarget(), key_val, desc });
-            return res.ToBoolean();
+            if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return false;
+            if (!res.ToBoolean()) return false;
+
+            // ES2024 10.5.6 Proxy [[DefineOwnProperty]] invariants
+            TaggedValue tgt_val = proxy->GetTarget();
+            if (tgt_val.IsHeapObject() && tgt_val.AsHeapObject()->IsJSObject() &&
+                desc.IsHeapObject() && desc.AsHeapObject()->IsJSObject()) {
+                auto* tgt = static_cast<JSObject*>(tgt_val.AsHeapObject());
+                auto* d_obj = static_cast<JSObject*>(desc.AsHeapObject());
+                const bool has_cfg = d_obj->HasOwnProperty("configurable");
+                const bool d_cfg = has_cfg && d_obj->GetNamedProperty("configurable").ToBoolean();
+                const bool setting_cfg_false = has_cfg && !d_cfg;
+                const bool has_enu = d_obj->HasOwnProperty("enumerable");
+                const bool d_enu = has_enu && d_obj->GetNamedProperty("enumerable").ToBoolean();
+                const bool has_wri = d_obj->HasOwnProperty("writable");
+                const bool d_wri = has_wri && d_obj->GetNamedProperty("writable").ToBoolean();
+                const bool has_val = d_obj->HasOwnProperty("value");
+                const bool has_get = d_obj->HasOwnProperty("get");
+                const bool has_set = d_obj->HasOwnProperty("set");
+                const bool d_is_acc = has_get || has_set;
+                const bool d_is_data = has_val || has_wri;
+
+                const bool tgt_has = tgt->HasOwnProperty(key);
+                if (!tgt_has) {
+                    if (!tgt->IsExtensible()) {
+                        SetTypeException("'defineProperty' on proxy: trap returned truish for adding property to non-extensible target");
+                        return false;
+                    }
+                    if (setting_cfg_false) {
+                        SetTypeException("'defineProperty' on proxy: trap returned truish for defining non-configurable property not on target");
+                        return false;
+                    }
+                } else {
+                    const PropertyAttributes ta = tgt->GetOwnPropertyAttributes(key);
+                    const bool t_cfg = (ta & PropertyAttributes::Configurable) != 0;
+                    const bool t_enu = (ta & PropertyAttributes::Enumerable) != 0;
+                    const bool t_wri = (ta & PropertyAttributes::Writable) != 0;
+                    const bool t_is_acc = tgt->HasAccessor(key);
+                    if (setting_cfg_false && t_cfg) {
+                        SetTypeException("'defineProperty' on proxy: trap returned truish for defining non-configurable property matching configurable target property");
+                        return false;
+                    }
+                    if (!t_cfg) {
+                        if (has_cfg && d_cfg) {
+                            SetTypeException("'defineProperty' on proxy: trap returned truish for defining configurable property matching non-configurable target property");
+                            return false;
+                        }
+                        if (has_enu && d_enu != t_enu) {
+                            SetTypeException("'defineProperty' on proxy: trap returned truish for changing enumerable on non-configurable property");
+                            return false;
+                        }
+                        if ((d_is_acc && !t_is_acc) || (d_is_data && t_is_acc)) {
+                            SetTypeException("'defineProperty' on proxy: trap returned truish for changing descriptor kind on non-configurable property");
+                            return false;
+                        }
+                        if (!t_is_acc && !t_wri) {
+                            if (has_wri && d_wri) {
+                                SetTypeException("'defineProperty' on proxy: trap returned truish for making non-configurable non-writable property writable");
+                                return false;
+                            }
+                            if (has_val) {
+                                TaggedValue tv = tgt->GetNamedProperty(key);
+                                TaggedValue dv = d_obj->GetNamedProperty("value");
+                                if (!SameValue(dv, tv)) {
+                                    SetTypeException("'defineProperty' on proxy: trap returned truish for changing value of non-configurable non-writable property");
+                                    return false;
+                                }
+                            }
+                        }
+                        if (t_is_acc) {
+                            const auto* acc = tgt->GetAccessor(key);
+                            if (has_get && !SameValue(d_obj->GetNamedProperty("get"), acc ? acc->getter : TaggedValue::Undefined())) {
+                                SetTypeException("'defineProperty' on proxy: trap returned truish for changing getter of non-configurable accessor");
+                                return false;
+                            }
+                            if (has_set && !SameValue(d_obj->GetNamedProperty("set"), acc ? acc->setter : TaggedValue::Undefined())) {
+                                SetTypeException("'defineProperty' on proxy: trap returned truish for changing setter of non-configurable accessor");
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+            return true;
         }
     }
     TaggedValue val = TaggedValue::Undefined();
@@ -512,14 +602,39 @@ bool ProxyIsExtensible(JSProxy* proxy) {
         }
         return false;
     }
+    TaggedValue tgt_val = proxy->GetTarget();
     TaggedValue handler_val = proxy->GetHandler();
     if (handler_val.IsHeapObject() && handler_val.AsHeapObject()->IsJSObject()) {
         auto* handler = static_cast<JSObject*>(handler_val.AsHeapObject());
         TaggedValue trap = handler->GetNamedProperty("isExtensible");
-        if (trap.IsHeapObject() && trap.AsHeapObject()->IsFunction()) {
-            TaggedValue res = CallFunction(trap, handler_val, { proxy->GetTarget() });
-            return res.ToBoolean();
+        if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return false;
+        if (!trap.IsUndefined() && !trap.IsNull()) {
+            if (!trap.IsHeapObject() || !trap.AsHeapObject()->IsFunction()) {
+                SetTypeException("Proxy 'isExtensible' trap is not a function");
+                return false;
+            }
+            TaggedValue res = CallFunction(trap, handler_val, { tgt_val });
+            if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return false;
+            bool b = res.ToBoolean();
+            bool tgt_ext = true;
+            if (tgt_val.IsHeapObject() && tgt_val.AsHeapObject()->IsProxy()) {
+                tgt_ext = ProxyIsExtensible(static_cast<JSProxy*>(tgt_val.AsHeapObject()));
+                if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return false;
+            } else if (tgt_val.IsHeapObject() && tgt_val.AsHeapObject()->IsJSObject()) {
+                tgt_ext = static_cast<JSObject*>(tgt_val.AsHeapObject())->IsExtensible();
+            }
+            if (b != tgt_ext) {
+                SetTypeException("'isExtensible' on proxy: trap result does not reflect extensibility of proxy target");
+                return false;
+            }
+            return b;
         }
+    }
+    if (tgt_val.IsHeapObject() && tgt_val.AsHeapObject()->IsProxy()) {
+        return ProxyIsExtensible(static_cast<JSProxy*>(tgt_val.AsHeapObject()));
+    }
+    if (tgt_val.IsHeapObject() && tgt_val.AsHeapObject()->IsJSObject()) {
+        return static_cast<JSObject*>(tgt_val.AsHeapObject())->IsExtensible();
     }
     return true;
 }
@@ -1998,16 +2113,17 @@ static TaggedValue Array_filter(TaggedValue this_val, const std::vector<TaggedVa
     for (uint64_t k = 0; k < len; ++k) {
         TaggedValue k_val;
         bool present = false;
-        if (obj->IsArray()) {
-            auto* arr = static_cast<JSArray*>(obj);
-            if (arr->HasElement(k)) {
-                k_val = arr->GetElement(k);
-                present = true;
-            }
+        if (obj->IsArray() && static_cast<JSArray*>(obj)->AccessorCount() == 0 && static_cast<JSArray*>(obj)->HasElement(k)) {
+            k_val = static_cast<JSArray*>(obj)->GetElement(k);
+            present = true;
         } else {
             std::string k_str = std::to_string(k);
-            if (HasProperty(TaggedValue::FromHeapObject(obj), k_str)) {
+            if (obj->IsArray() && !static_cast<JSArray*>(obj)->HasAccessor(k_str) && static_cast<JSArray*>(obj)->HasElement(k)) {
+                k_val = static_cast<JSArray*>(obj)->GetElement(k);
+                present = true;
+            } else if (HasProperty(TaggedValue::FromHeapObject(obj), k_str)) {
                 k_val = GetProperty(TaggedValue::FromHeapObject(obj), k_str);
+                if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return TaggedValue::Undefined();
                 present = true;
             }
         }
@@ -2038,16 +2154,17 @@ static TaggedValue Array_forEach(TaggedValue this_val, const std::vector<TaggedV
     for (uint64_t k = 0; k < len; ++k) {
         TaggedValue k_val;
         bool present = false;
-        if (obj->IsArray()) {
-            auto* arr = static_cast<JSArray*>(obj);
-            if (arr->HasElement(k)) {
-                k_val = arr->GetElement(k);
-                present = true;
-            }
+        if (obj->IsArray() && static_cast<JSArray*>(obj)->AccessorCount() == 0 && static_cast<JSArray*>(obj)->HasElement(k)) {
+            k_val = static_cast<JSArray*>(obj)->GetElement(k);
+            present = true;
         } else {
             std::string k_str = std::to_string(k);
-            if (HasProperty(TaggedValue::FromHeapObject(obj), k_str)) {
+            if (obj->IsArray() && !static_cast<JSArray*>(obj)->HasAccessor(k_str) && static_cast<JSArray*>(obj)->HasElement(k)) {
+                k_val = static_cast<JSArray*>(obj)->GetElement(k);
+                present = true;
+            } else if (HasProperty(TaggedValue::FromHeapObject(obj), k_str)) {
                 k_val = GetProperty(TaggedValue::FromHeapObject(obj), k_str);
+                if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return TaggedValue::Undefined();
                 present = true;
             }
         }
@@ -2228,16 +2345,17 @@ static TaggedValue Array_some(TaggedValue this_val, const std::vector<TaggedValu
     for (uint64_t k = 0; k < len; ++k) {
         TaggedValue k_val;
         bool k_present = false;
-        if (obj->IsArray()) {
-            auto* arr = static_cast<JSArray*>(obj);
-            if (arr->HasElement(k)) {
-                k_val = arr->GetElement(k);
-                k_present = true;
-            }
+        if (obj->IsArray() && static_cast<JSArray*>(obj)->AccessorCount() == 0 && static_cast<JSArray*>(obj)->HasElement(k)) {
+            k_val = static_cast<JSArray*>(obj)->GetElement(k);
+            k_present = true;
         } else {
             std::string k_str = std::to_string(k);
-            if (HasProperty(TaggedValue::FromHeapObject(obj), k_str)) {
+            if (obj->IsArray() && !static_cast<JSArray*>(obj)->HasAccessor(k_str) && static_cast<JSArray*>(obj)->HasElement(k)) {
+                k_val = static_cast<JSArray*>(obj)->GetElement(k);
+                k_present = true;
+            } else if (HasProperty(TaggedValue::FromHeapObject(obj), k_str)) {
                 k_val = GetProperty(TaggedValue::FromHeapObject(obj), k_str);
+                if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return TaggedValue::Undefined();
                 k_present = true;
             }
         }
@@ -2266,16 +2384,17 @@ static TaggedValue Array_every(TaggedValue this_val, const std::vector<TaggedVal
     for (uint64_t k = 0; k < len; ++k) {
         TaggedValue k_val;
         bool k_present = false;
-        if (obj->IsArray()) {
-            auto* arr = static_cast<JSArray*>(obj);
-            if (arr->HasElement(k)) {
-                k_val = arr->GetElement(k);
-                k_present = true;
-            }
+        if (obj->IsArray() && static_cast<JSArray*>(obj)->AccessorCount() == 0 && static_cast<JSArray*>(obj)->HasElement(k)) {
+            k_val = static_cast<JSArray*>(obj)->GetElement(k);
+            k_present = true;
         } else {
             std::string k_str = std::to_string(k);
-            if (HasProperty(TaggedValue::FromHeapObject(obj), k_str)) {
+            if (obj->IsArray() && !static_cast<JSArray*>(obj)->HasAccessor(k_str) && static_cast<JSArray*>(obj)->HasElement(k)) {
+                k_val = static_cast<JSArray*>(obj)->GetElement(k);
+                k_present = true;
+            } else if (HasProperty(TaggedValue::FromHeapObject(obj), k_str)) {
                 k_val = GetProperty(TaggedValue::FromHeapObject(obj), k_str);
+                if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return TaggedValue::Undefined();
                 k_present = true;
             }
         }
@@ -3008,6 +3127,10 @@ static TaggedValue Array_fromAsync(const std::vector<TaggedValue>& args) {
 
 // String Prototype Methods
 static JSString* GetJSStringFromThis(TaggedValue this_val) {
+    if (this_val.IsNull() || this_val.IsUndefined()) {
+        SetTypeException("String.prototype method called on null or undefined");
+        return AllocateRuntime<JSString>("");
+    }
     if (this_val.IsHeapObject()) {
         HeapObject* ho = this_val.AsHeapObject();
         if (ho->IsString()) {
@@ -3027,6 +3150,10 @@ static JSString* GetJSStringFromThis(TaggedValue this_val) {
 }
 
 static std::string GetStringFromThis(TaggedValue this_val) {
+    if (this_val.IsNull() || this_val.IsUndefined()) {
+        SetTypeException("String.prototype method called on null or undefined");
+        return "";
+    }
     if (this_val.IsHeapObject()) {
         HeapObject* ho = this_val.AsHeapObject();
         if (ho->IsString()) {
@@ -3044,7 +3171,18 @@ static std::string GetStringFromThis(TaggedValue this_val) {
 
 static TaggedValue String_charAt(TaggedValue this_val, const std::vector<TaggedValue>& args) {
     JSString* s = GetJSStringFromThis(this_val);
-    int32_t idx = args.empty() ? 0 : (args[0].IsSmi() ? args[0].AsSmi() : static_cast<int32_t>(args[0].AsNumber()));
+    if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return TaggedValue::Undefined();
+    int64_t idx = 0;
+    if (!args.empty()) {
+        if (args[0].IsSmi()) {
+            idx = args[0].AsSmi();
+        } else {
+            double d = 0.0;
+            if (!ToIntegerOrInfinityChecked(args[0], d)) return TaggedValue::Undefined();
+            if (std::isinf(d)) return TaggedValue::FromHeapObject(AllocateRuntime<JSString>(""));
+            idx = static_cast<int64_t>(d);
+        }
+    }
     if (idx >= 0 && static_cast<size_t>(idx) < s->Length()) {
         return TaggedValue::FromHeapObject(s->CharAt(static_cast<uint32_t>(idx)));
     }
@@ -3053,7 +3191,18 @@ static TaggedValue String_charAt(TaggedValue this_val, const std::vector<TaggedV
 
 static TaggedValue String_charCodeAt(TaggedValue this_val, const std::vector<TaggedValue>& args) {
     JSString* s = GetJSStringFromThis(this_val);
-    int32_t idx = args.empty() ? 0 : (args[0].IsSmi() ? args[0].AsSmi() : static_cast<int32_t>(args[0].AsNumber()));
+    if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return TaggedValue::Undefined();
+    int64_t idx = 0;
+    if (!args.empty()) {
+        if (args[0].IsSmi()) {
+            idx = args[0].AsSmi();
+        } else {
+            double d = 0.0;
+            if (!ToIntegerOrInfinityChecked(args[0], d)) return TaggedValue::Undefined();
+            if (std::isinf(d)) return TaggedValue::FromDouble(std::nan(""));
+            idx = static_cast<int64_t>(d);
+        }
+    }
     if (idx >= 0 && static_cast<size_t>(idx) < s->Length()) {
         return TaggedValue::FromSmi(s->CharCodeAt(static_cast<uint32_t>(idx)));
     }
@@ -3062,12 +3211,14 @@ static TaggedValue String_charCodeAt(TaggedValue this_val, const std::vector<Tag
 
 static TaggedValue String_concat(TaggedValue this_val, const std::vector<TaggedValue>& args) {
     JSString* res = GetJSStringFromThis(this_val);
+    if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return TaggedValue::Undefined();
     for (const auto& a : args) {
         JSString* next_str = nullptr;
         if (a.IsHeapObject() && a.AsHeapObject()->IsString()) {
             next_str = static_cast<JSString*>(a.AsHeapObject());
         } else {
             next_str = AllocateRuntime<JSString>(a.ToString());
+            if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return TaggedValue::Undefined();
         }
         res = JSString::Concat(res, next_str);
     }
@@ -3076,16 +3227,42 @@ static TaggedValue String_concat(TaggedValue this_val, const std::vector<TaggedV
 
 static TaggedValue String_indexOf(TaggedValue this_val, const std::vector<TaggedValue>& args) {
     std::string s = GetStringFromThis(this_val);
+    if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return TaggedValue::Undefined();
     std::string search = args.empty() ? "undefined" : args[0].ToString();
-    size_t from = (args.size() > 1 && args[1].IsSmi()) ? static_cast<size_t>(std::max<int32_t>(0, args[1].AsSmi())) : 0;
+    if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return TaggedValue::Undefined();
+    size_t from = 0;
+    if (args.size() > 1) {
+        if (args[1].IsSmi()) {
+            from = static_cast<size_t>(std::max<int32_t>(0, args[1].AsSmi()));
+        } else {
+            double d = 0.0;
+            if (!ToIntegerOrInfinityChecked(args[1], d)) return TaggedValue::Undefined();
+            if (d <= 0.0) from = 0;
+            else if (std::isinf(d) || d >= static_cast<double>(s.size())) from = s.size();
+            else from = static_cast<size_t>(d);
+        }
+    }
     size_t pos = s.find(search, from);
     return TaggedValue::FromSmi(pos != std::string::npos ? static_cast<int32_t>(pos) : -1);
 }
 
 static TaggedValue String_lastIndexOf(TaggedValue this_val, const std::vector<TaggedValue>& args) {
     std::string s = GetStringFromThis(this_val);
+    if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return TaggedValue::Undefined();
     std::string search = args.empty() ? "undefined" : args[0].ToString();
-    size_t from = (args.size() > 1 && args[1].IsSmi()) ? static_cast<size_t>(std::max<int32_t>(0, args[1].AsSmi())) : s.length();
+    if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return TaggedValue::Undefined();
+    size_t from = s.length();
+    if (args.size() > 1 && !args[1].IsUndefined()) {
+        if (args[1].IsSmi()) {
+            from = static_cast<size_t>(std::max<int32_t>(0, args[1].AsSmi()));
+        } else {
+            double d = 0.0;
+            if (!ToIntegerOrInfinityChecked(args[1], d)) return TaggedValue::Undefined();
+            if (d <= 0.0) from = 0;
+            else if (std::isinf(d) || d >= static_cast<double>(s.length())) from = s.length();
+            else from = static_cast<size_t>(d);
+        }
+    }
     if (from > s.length()) from = s.length();
     size_t pos = s.rfind(search, from);
     return TaggedValue::FromSmi(pos != std::string::npos ? static_cast<int32_t>(pos) : -1);
@@ -3093,9 +3270,28 @@ static TaggedValue String_lastIndexOf(TaggedValue this_val, const std::vector<Ta
 
 static TaggedValue String_slice(TaggedValue this_val, const std::vector<TaggedValue>& args) {
     JSString* str = GetJSStringFromThis(this_val);
+    if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return TaggedValue::Undefined();
     int64_t len = static_cast<int64_t>(str->Length());
-    int64_t start = args.size() > 0 ? (args[0].IsSmi() ? args[0].AsSmi() : static_cast<int64_t>(args[0].AsNumber())) : 0;
-    int64_t end = args.size() > 1 ? (args[1].IsSmi() ? args[1].AsSmi() : static_cast<int64_t>(args[1].AsNumber())) : len;
+    int64_t start = 0;
+    if (!args.empty()) {
+        if (args[0].IsSmi()) {
+            start = args[0].AsSmi();
+        } else {
+            double d = 0.0;
+            if (!ToIntegerOrInfinityChecked(args[0], d)) return TaggedValue::Undefined();
+            start = (std::isinf(d) ? (d < 0 ? -len - 1 : len) : static_cast<int64_t>(d));
+        }
+    }
+    int64_t end = len;
+    if (args.size() > 1 && !args[1].IsUndefined()) {
+        if (args[1].IsSmi()) {
+            end = args[1].AsSmi();
+        } else {
+            double d = 0.0;
+            if (!ToIntegerOrInfinityChecked(args[1], d)) return TaggedValue::Undefined();
+            end = (std::isinf(d) ? (d < 0 ? -len - 1 : len) : static_cast<int64_t>(d));
+        }
+    }
 
     if (start < 0) start = std::max<int64_t>(0, len + start);
     else start = std::min<int64_t>(len, start);
@@ -3109,9 +3305,28 @@ static TaggedValue String_slice(TaggedValue this_val, const std::vector<TaggedVa
 
 static TaggedValue String_substring(TaggedValue this_val, const std::vector<TaggedValue>& args) {
     JSString* str = GetJSStringFromThis(this_val);
+    if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return TaggedValue::Undefined();
     int64_t len = static_cast<int64_t>(str->Length());
-    int64_t start = args.size() > 0 ? std::max<int64_t>(0, args[0].IsSmi() ? args[0].AsSmi() : static_cast<int64_t>(args[0].AsNumber())) : 0;
-    int64_t end = args.size() > 1 ? std::max<int64_t>(0, args[1].IsSmi() ? args[1].AsSmi() : static_cast<int64_t>(args[1].AsNumber())) : len;
+    int64_t start = 0;
+    if (!args.empty()) {
+        if (args[0].IsSmi()) {
+            start = std::max<int64_t>(0, args[0].AsSmi());
+        } else {
+            double d = 0.0;
+            if (!ToIntegerOrInfinityChecked(args[0], d)) return TaggedValue::Undefined();
+            start = (d <= 0.0) ? 0 : (std::isinf(d) ? len : static_cast<int64_t>(d));
+        }
+    }
+    int64_t end = len;
+    if (args.size() > 1 && !args[1].IsUndefined()) {
+        if (args[1].IsSmi()) {
+            end = std::max<int64_t>(0, args[1].AsSmi());
+        } else {
+            double d = 0.0;
+            if (!ToIntegerOrInfinityChecked(args[1], d)) return TaggedValue::Undefined();
+            end = (d <= 0.0) ? 0 : (std::isinf(d) ? len : static_cast<int64_t>(d));
+        }
+    }
 
     start = std::min<int64_t>(len, start);
     end = std::min<int64_t>(len, end);
@@ -3895,10 +4110,13 @@ static TaggedValue String_codePointAt(TaggedValue this_val, const std::vector<Ta
         return TaggedValue::Undefined();
     }
     std::string s = this_val.ToString();
+    if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return TaggedValue::Undefined();
     int64_t pos = 0;
     if (!args.empty()) {
-        double d = args[0].ToDouble();
+        double d = 0.0;
+        if (!ToIntegerOrInfinityChecked(args[0], d)) return TaggedValue::Undefined();
         if (std::isnan(d) || d < 0.0) return TaggedValue::Undefined();
+        if (std::isinf(d)) return TaggedValue::Undefined();
         pos = static_cast<int64_t>(d);
     }
     int64_t size = static_cast<int64_t>(s.size());
@@ -3927,12 +4145,14 @@ static TaggedValue String_at(TaggedValue this_val, const std::vector<TaggedValue
         return TaggedValue::Undefined();
     }
     std::string s = this_val.ToString();
+    if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return TaggedValue::Undefined();
     int64_t len = static_cast<int64_t>(s.length());
     int64_t rel_idx = 0;
     if (!args.empty()) {
-        double d = args[0].ToDouble();
-        if (std::isnan(d)) rel_idx = 0;
-        else rel_idx = static_cast<int64_t>(d);
+        double d = 0.0;
+        if (!ToIntegerOrInfinityChecked(args[0], d)) return TaggedValue::Undefined();
+        if (std::isinf(d)) return TaggedValue::Undefined();
+        rel_idx = static_cast<int64_t>(d);
     }
     int64_t k = (rel_idx >= 0) ? rel_idx : (len + rel_idx);
     if (k < 0 || k >= len) return TaggedValue::Undefined();
@@ -8337,10 +8557,30 @@ void Realm::InitializeIntrinsics(Heap& heap) {
             if (src.IsNull() || src.IsUndefined()) continue;
             auto assign_one = [&](const std::string& k, TaggedValue v) -> bool {
                 if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return false;
-                if (target_obj->HasOwnProperty(k) && !target_obj->HasAccessor(k) &&
-                    !(target_obj->GetOwnPropertyAttributes(k) & PropertyAttributes::Writable)) {
-                    SetTypeException("Cannot assign to read only property '" + k + "'");
-                    return false;
+                if (target_obj->HasOwnProperty(k)) {
+                    if (!target_obj->HasAccessor(k) &&
+                        !(target_obj->GetOwnPropertyAttributes(k) & PropertyAttributes::Writable)) {
+                        SetTypeException("Cannot assign to read only property '" + k + "'");
+                        return false;
+                    }
+                } else {
+                    bool proto_has_accessor = false;
+                    JSObject* p = target_obj->GetPrototype();
+                    for (int depth = 0; p && depth < 64; ++depth, p = p->GetPrototype()) {
+                        if (p->HasOwnProperty(k)) {
+                            if (p->HasAccessor(k)) {
+                                proto_has_accessor = true;
+                            } else if (!(p->GetOwnPropertyAttributes(k) & PropertyAttributes::Writable)) {
+                                SetTypeException("Cannot assign to read only property '" + k + "'");
+                                return false;
+                            }
+                            break;
+                        }
+                    }
+                    if (!proto_has_accessor && !target_obj->IsExtensible()) {
+                        SetTypeException("Cannot add property '" + k + "', object is not extensible");
+                        return false;
+                    }
                 }
                 if ((target_obj->IsString() || args[0].IsString()) && !k.empty()) {
                     if (k.find_first_not_of("0123456789") == std::string::npos) {
