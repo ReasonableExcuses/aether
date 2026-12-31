@@ -2098,9 +2098,17 @@ void InitializeDate(Realm& realm) {
 
     date_ctor->AddCapturedRoot(TaggedValue::FromHeapObject(date_proto));
     date_ctor->SetNamedProperty("prototype", TaggedValue::FromHeapObject(date_proto), next_sid);
+    date_ctor->SetOwnPropertyAttributes("prototype", PropertyAttributes::None);
     date_ctor->SetNamedProperty("length", TaggedValue::FromSmi(7), next_sid);
+    date_ctor->SetOwnPropertyAttributes("length", PropertyAttributes::Configurable);
+    for (const char* dp_static : {"now", "parse", "UTC"}) {
+        date_ctor->SetOwnPropertyAttributes(dp_static, PropertyAttributes::Writable | PropertyAttributes::Configurable);
+    }
     date_ctor->SetIsConstructor(true);
     date_proto->SetNamedProperty("constructor", TaggedValue::FromHeapObject(date_ctor), next_sid);
+    for (const auto& k : date_proto->GetOwnPropertyNames()) {
+        date_proto->SetOwnPropertyAttributes(k, PropertyAttributes::Writable | PropertyAttributes::Configurable);
+    }
     realm.GetGlobalObject()->SetNamedProperty("Date", TaggedValue::FromHeapObject(date_ctor), next_sid);
 }
 

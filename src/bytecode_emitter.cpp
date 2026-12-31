@@ -3268,6 +3268,13 @@ JSFunction* BytecodeEmitter::EmitClassDefinition(TClassNode* node, ClassRuntimeI
             compiled_routines_.push_back(std::move(routine));
         }
 
+        if (m->Name() == "__static_block__") {
+            if (out_info) {
+                out_info->static_blocks.push_back(method_fn);
+            }
+            continue;
+        }
+
         if (m->ComputedKey()) {
             if (out_info) {
                 out_info->computed_methods.push_back({m.get(), method_fn});
@@ -3499,6 +3506,23 @@ void BytecodeEmitter::EmitClassRuntimeSetup(TClassNode* node, uint8_t ctor_reg, 
                 bytecode_->EmitU16(next_feedback_slot_++);
             }
         }
+    }
+
+    // 5. Execute static initialization blocks with `this = ctor_fn`
+    for (JSFunction* sb_fn : info.static_blocks) {
+        uint8_t sb_reg = AllocateRegister();
+        uint16_t sb_idx = bytecode_->AddConstant(TaggedValue::FromHeapObject(sb_fn));
+        bytecode_->EmitOpcode(Opcode::LdaConstant);
+        bytecode_->EmitU16(sb_idx);
+        bytecode_->EmitOpcode(Opcode::Star);
+        bytecode_->EmitU8(sb_reg);
+        bytecode_->EmitOpcode(Opcode::CallMethod);
+        bytecode_->EmitU8(sb_reg);
+        bytecode_->EmitU8(ctor_reg);
+        bytecode_->EmitU8(0);
+        bytecode_->EmitU8(0);
+        bytecode_->EmitU16(next_feedback_slot_++);
+        FreeRegister(sb_reg);
     }
 }
 

@@ -224,6 +224,7 @@ private:
         std::vector<std::pair<std::string, Expr*>> computed_inst_keys;
         std::vector<std::pair<FunctionDeclStmt*, JSFunction*>> computed_methods;
         std::vector<size_t> runtime_static_field_indices;
+        std::vector<JSFunction*> static_blocks;
     };
     template <typename TClassNode>
     JSFunction* EmitClassDefinition(TClassNode* node, ClassRuntimeInfo* out_info = nullptr);

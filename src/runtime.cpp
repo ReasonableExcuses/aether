@@ -6579,7 +6579,15 @@ void Realm::InitializeIntrinsics(Heap& heap) {
     promise_ctor->SetNamedProperty("any", TaggedValue::FromHeapObject(make_native("any", &Promise_any)), next_shape_id_);
     promise_ctor->SetNamedProperty("withResolvers", TaggedValue::FromHeapObject(make_native("withResolvers", &Promise_withResolvers)), next_shape_id_);
     promise_ctor->SetNamedProperty("prototype", TaggedValue::FromHeapObject(promise_prototype_), next_shape_id_);
+    promise_ctor->SetOwnPropertyAttributes("prototype", PropertyAttributes::None);
     promise_prototype_->SetNamedProperty("constructor", TaggedValue::FromHeapObject(promise_ctor), next_shape_id_);
+    promise_prototype_->SetOwnPropertyAttributes("constructor", PropertyAttributes::Writable | PropertyAttributes::Configurable);
+    for (const char* p_prop : {"then", "catch", "finally"}) {
+        promise_prototype_->SetOwnPropertyAttributes(p_prop, PropertyAttributes::Writable | PropertyAttributes::Configurable);
+    }
+    for (const char* pc_prop : {"resolve", "reject", "all", "race", "allSettled", "any", "withResolvers"}) {
+        promise_ctor->SetOwnPropertyAttributes(pc_prop, PropertyAttributes::Writable | PropertyAttributes::Configurable);
+    }
 
     // RegExp Prototype & Constructor
     regexp_prototype_->SetNamedProperty("test", TaggedValue::FromHeapObject(make_native("test", &RegExp_test)), next_shape_id_);
@@ -7004,20 +7012,50 @@ void Realm::InitializeIntrinsics(Heap& heap) {
             if (Interpreter::Current()) Interpreter::Current()->SetPendingException(TaggedValue::FromHeapObject(AllocateRuntime<JSError>("TypeError", "Cannot convert undefined or null to object")));
             return TaggedValue::Undefined();
         }
-        TaggedValue target = args[0];
+        JSObject* target_obj = ToObject(args[0]);
+        if (!target_obj) return TaggedValue::Undefined();
+        TaggedValue target = TaggedValue::FromHeapObject(target_obj);
         for (size_t i = 1; i < args.size(); ++i) {
             TaggedValue src = args[i];
+            if (src.IsNull() || src.IsUndefined()) continue;
+            auto assign_one = [&](const std::string& k, TaggedValue v) -> bool {
+                if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return false;
+                if (target_obj->HasOwnProperty(k) && !target_obj->HasAccessor(k) &&
+                    !(target_obj->GetOwnPropertyAttributes(k) & PropertyAttributes::Writable)) {
+                    SetTypeException("Cannot assign to read only property '" + k + "'");
+                    return false;
+                }
+                if ((target_obj->IsString() || args[0].IsString()) && !k.empty()) {
+                    if (k.find_first_not_of("0123456789") == std::string::npos) {
+                        SetTypeException("Cannot assign to read only property '" + k + "'");
+                        return false;
+                    }
+                }
+                SetProperty(target, k, v);
+                if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return false;
+                return true;
+            };
+            if (src.IsHeapObject() && src.AsHeapObject()->IsArray()) {
+                auto* src_arr = static_cast<JSArray*>(src.AsHeapObject());
+                for (size_t idx = 0; idx < src_arr->Length(); ++idx) {
+                    if (!src_arr->HasElement(idx)) continue;
+                    std::string k = std::to_string(idx);
+                    if (!(src_arr->GetOwnPropertyAttributes(k) & PropertyAttributes::Enumerable)) continue;
+                    if (!assign_one(k, src_arr->GetElement(idx))) return TaggedValue::Undefined();
+                }
+            }
             if (src.IsHeapObject() && src.AsHeapObject()->IsJSObject()) {
                 auto* src_obj = static_cast<JSObject*>(src.AsHeapObject());
                 auto keys = src_obj->GetOwnPropertyNames();
                 for (const auto& k : keys) {
                     PropertyAttributes attrs = src_obj->GetOwnPropertyAttributes(k);
                     if (!(attrs & PropertyAttributes::Enumerable)) continue;
-                    SetProperty(target, k, GetProperty(src, k));
+                    TaggedValue v = GetProperty(src, k);
+                    if (!assign_one(k, v)) return TaggedValue::Undefined();
                 }
             }
         }
-        return target;
+        return args[0].IsHeapObject() ? args[0] : target;
     }, 2)), next_shape_id_);
     object_ctor->SetNamedProperty("values", TaggedValue::FromHeapObject(make_native("values", &Object_values, 1)), next_shape_id_);
     object_ctor->SetNamedProperty("entries", TaggedValue::FromHeapObject(make_native("entries", &Object_entries, 1)), next_shape_id_);
@@ -7109,6 +7147,13 @@ void Realm::InitializeIntrinsics(Heap& heap) {
     function_ctor->SetIsConstructor(true);
     function_ctor->SetNamedProperty("name", TaggedValue::FromHeapObject(AllocateRuntime<JSString>("Function")), next_shape_id_);
     function_prototype_->SetNamedProperty("constructor", TaggedValue::FromHeapObject(function_ctor), next_shape_id_);
+    function_prototype_->SetOwnPropertyAttributes("constructor", PropertyAttributes::Writable | PropertyAttributes::Configurable);
+    function_prototype_->SetOwnPropertyAttributes("length", PropertyAttributes::Configurable);
+    function_prototype_->SetOwnPropertyAttributes("name", PropertyAttributes::Configurable);
+    for (const char* fp_prop : {"toString", "call", "apply", "bind"}) {
+        function_prototype_->SetOwnPropertyAttributes(fp_prop, PropertyAttributes::Writable | PropertyAttributes::Configurable);
+    }
+    function_prototype_->SetOwnPropertyAttributes("@@hasInstance", PropertyAttributes::None);
     global_object_->SetNamedProperty("Function", TaggedValue::FromHeapObject(function_ctor), next_shape_id_);
 
     // Proxy Constructor & revocable
@@ -8199,6 +8244,66 @@ void Realm::InitializeIntrinsics(Heap& heap) {
     InitializeAdvancedIntrinsics(*this);
 
     global_object_->SetNamedProperty("$262", TaggedValue::FromHeapObject(host262), next_shape_id_);
+
+    // ES2024 §17: Built-in methods are {writable: true, enumerable: false, configurable: true};
+    // constructor .prototype is {writable: false, enumerable: false, configurable: false};
+    // data constants on Math/Number stay {writable: false, enumerable: false, configurable: false}.
+    auto normalize_builtin = [&](JSObject* obj) {
+        if (!obj) return;
+        for (const auto& k : obj->GetOwnPropertyNames()) {
+            if (obj->HasAccessor(k)) continue;
+            if (k == "prototype") {
+                obj->SetOwnPropertyAttributes(k, PropertyAttributes::None);
+                continue;
+            }
+            if (k == "length" || k == "name") {
+                obj->SetOwnPropertyAttributes(k, PropertyAttributes::Configurable);
+                continue;
+            }
+            TaggedValue v = obj->GetNamedProperty(k);
+            if (v.IsHeapObject() && v.AsHeapObject()->IsFunction()) {
+                obj->SetOwnPropertyAttributes(k, PropertyAttributes::Writable | PropertyAttributes::Configurable);
+            }
+        }
+    };
+    for (const char* gname : {
+        "Object", "Function", "Array", "String", "Number", "Boolean", "BigInt",
+        "Date", "RegExp", "Promise", "Map", "Set", "WeakMap", "WeakSet",
+        "Math", "JSON", "Reflect", "Atomics", "ArrayBuffer", "DataView",
+        "Symbol", "Error", "TypeError", "RangeError", "ReferenceError",
+        "SyntaxError", "EvalError", "URIError", "AggregateError"
+    }) {
+        TaggedValue gv = global_object_->GetNamedProperty(gname);
+        if (gv.IsHeapObject() && gv.AsHeapObject()->IsJSObject()) {
+            auto* gobj = static_cast<JSObject*>(gv.AsHeapObject());
+            normalize_builtin(gobj);
+            TaggedValue pv = gobj->GetNamedProperty("prototype");
+            if (pv.IsHeapObject() && pv.AsHeapObject()->IsJSObject()) {
+                normalize_builtin(static_cast<JSObject*>(pv.AsHeapObject()));
+            }
+        }
+    }
+    // Math & Number numeric constants are non-writable, non-enumerable, non-configurable
+    for (const char* math_const : {"E", "LN10", "LN2", "LOG10E", "LOG2E", "PI", "SQRT1_2", "SQRT2"}) {
+        TaggedValue mv = global_object_->GetNamedProperty("Math");
+        if (mv.IsHeapObject() && mv.AsHeapObject()->IsJSObject()) {
+            auto* mobj = static_cast<JSObject*>(mv.AsHeapObject());
+            if (mobj->HasOwnProperty(math_const)) mobj->SetOwnPropertyAttributes(math_const, PropertyAttributes::None);
+        }
+    }
+    for (const char* num_const : {"EPSILON", "MAX_SAFE_INTEGER", "MAX_VALUE", "MIN_SAFE_INTEGER", "MIN_VALUE", "NaN", "NEGATIVE_INFINITY", "POSITIVE_INFINITY"}) {
+        TaggedValue nv = global_object_->GetNamedProperty("Number");
+        if (nv.IsHeapObject() && nv.AsHeapObject()->IsJSObject()) {
+            auto* nobj = static_cast<JSObject*>(nv.AsHeapObject());
+            if (nobj->HasOwnProperty(num_const)) nobj->SetOwnPropertyAttributes(num_const, PropertyAttributes::None);
+        }
+    }
+    if (array_prototype_) {
+        array_prototype_->SetOwnPropertyAttributes("length", PropertyAttributes::Writable);
+    }
+    if (string_prototype_) {
+        string_prototype_->SetOwnPropertyAttributes("length", PropertyAttributes::None);
+    }
 }
 
 TaggedValue Realm::GetGlobalProperty(std::string_view name) {

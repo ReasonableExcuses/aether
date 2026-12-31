@@ -1924,6 +1924,18 @@ Parser::ParsedClassBody Parser::ParseClassElements(std::string_view super_name) 
             }
         }
 
+        if (is_static && Check(TokenKind::OpenBrace)) {
+            std::unique_ptr<BlockStmt> static_block;
+            {
+                FunctionContextGuard guard(*this, /*is_gen=*/false, /*is_async=*/false);
+                static_block = ParseBlock();
+            }
+            auto sb_fn = std::make_unique<FunctionDeclStmt>("__static_block__", std::vector<std::string>{}, std::move(static_block));
+            sb_fn->SetStatic(true);
+            body.methods.push_back(std::move(sb_fn));
+            continue;
+        }
+
         bool is_async = false;
         if (Check(TokenKind::Async) || (Check(TokenKind::Identifier) && current_token_.text == "async")) {
             Token next = lexer_.PeekToken();
