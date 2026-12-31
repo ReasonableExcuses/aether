@@ -26,6 +26,25 @@ extern "C" void* Aether_JIT_CurrentEnv() {
     return g_jit_current_env;
 }
 
+extern "C" uint64_t Aether_JIT_TryPromoteTier2(const BytecodeArray* bc) {
+    if (!bc || Options::Get().interpreter_only || Options::Get().always_baseline) return 0;
+    if (bc->GetTier2SharedCode()) return 1;
+    if (!OptimizingJIT::CanCompile(*bc)) return 0;
+    if (BackgroundCompiler::IsEnabled() && BackgroundCompiler::Current()) {
+        if (bc->TryBeginTier2Compilation()) {
+            Interpreter* interp = Interpreter::Current();
+            auto fb_snap = interp ? interp->GetFeedbackVector().Snapshot() : nullptr;
+            BackgroundCompiler::Current()->Enqueue(*bc, fb_snap.get());
+        }
+        return 0;
+    }
+    Interpreter* interp = Interpreter::Current();
+    auto opt_code = OptimizingJIT::Compile(*bc, interp ? &interp->GetFeedbackVector() : nullptr);
+    if (!opt_code) return 0;
+    bc->SetTier2Code(std::move(opt_code));
+    return 1;
+}
+
 extern "C" uint64_t Aether_JIT_CheckCleanProtoForKeys(const BytecodeArray* bc, const uint16_t* name_indices, uint32_t count) {
     Realm* realm = Realm::Current();
     if (!bc || !realm) return 0;
@@ -1525,6 +1544,7 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
     const uint8_t* code_start = bytecode.Code().data();
     const uint8_t* pc = start_pc;
     const uint8_t* code_end = code_start + bytecode.Code().size();
+    uint32_t osr_backedge_count = 0;
 
     if (Realm::Current() && Realm::Current()->GetGlobalObject() &&
         frame.GetThis().IsHeapObject() && frame.GetThis().AsHeapObject() == Realm::Current()->GetGlobalObject()) {
@@ -3413,8 +3433,13 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
                 int32_t offset = pc[0] | (pc[1] << 8) | (pc[2] << 16) | (pc[3] << 24);
                 pc += 4;
                 pc += offset;
-                if (offset < 0 && AETHER_UNLIKELY(heap.GCAllowed() && (heap.IsSafepointRequested() || Options::Get().gc_at_safepoints))) {
-                    heap.CollectAtSafepoint();
+                if (offset < 0) {
+                    if (++osr_backedge_count == 4096) {
+                        Aether_JIT_TryPromoteTier2(&bytecode);
+                    }
+                    if (AETHER_UNLIKELY(heap.GCAllowed() && (heap.IsSafepointRequested() || Options::Get().gc_at_safepoints))) {
+                        heap.CollectAtSafepoint();
+                    }
                 }
                 break;
             }

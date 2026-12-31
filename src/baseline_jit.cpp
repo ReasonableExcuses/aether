@@ -8,6 +8,7 @@ extern "C" uint64_t Aether_JIT_LdaGlobal(const uint64_t* name_cell);
 extern "C" uint64_t Aether_JIT_Call(uint64_t callee_raw, const uint64_t* args_ptr, uint32_t count);
 extern "C" uint64_t Aether_JIT_CallMethod(uint64_t callee_raw, uint64_t receiver_raw, const uint64_t* args_ptr, uint32_t count);
 extern "C" void* Aether_JIT_CurrentEnv();
+extern "C" uint64_t Aether_JIT_TryPromoteTier2(const aether::BytecodeArray* bc);
 extern "C" uint64_t Aether_JIT_LdaCurrentContextSlot(uint32_t slot);
 extern "C" uint64_t Aether_JIT_LdaContextSlot(uint32_t depth, uint32_t slot);
 extern "C" uint64_t Aether_JIT_CreateObject();
@@ -260,8 +261,10 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
     const int32_t kFbInObjOff = static_cast<int32_t>(reinterpret_cast<const char*>(&dummy_fb->cached_in_object) - dummy_fb_buf);
 
     MacroAssembler masm;
-    // Reserve extra ascending arg buffer (64 bytes = up to 8 args) at top of frame
-    size_t stack_frame_size = (bytecode.RegisterCount() + 4) * 8 + 96;
+    // Reserve extra ascending arg buffer (64 bytes = up to 8 args) at top of frame, plus 8-byte OSR countdown slot.
+    size_t stack_frame_size = ((bytecode.RegisterCount() + 4) * 8 + 128 + 15) & ~static_cast<size_t>(15);
+    const int32_t kOSRCounterOffset = -(56 + static_cast<int32_t>(stack_frame_size) - 8);
+    const uint32_t kOSRBackedgeThreshold = 4096;
     JITLabel deopt_bailout_label, body_entry_label, self_entry_label;
     // Outer entry (called by BaselineJIT::Invoke): initializes R12 recursion budget & R13 env cache.
     masm.Prologue(stack_frame_size);
@@ -285,8 +288,28 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
     masm.SubRegImm32(X86Reg::R12, 1);
     masm.CmpRegImm32(X86Reg::R12, 0);
     masm.Jcc(Condition::LessOrEqual, deopt_bailout_label);
+    // Hot deep self-recursion: promote to Tier 2 once at depth 20 and unwind into Tier 2 via deopt.
+    {
+        JITLabel no_rec_promote;
+        masm.CmpRegImm32(X86Reg::R12, 512 - 20);
+        masm.Jcc(Condition::NotEqual, no_rec_promote);
+        masm.MovRegReg(X86Reg::R14, kJITArg0Reg);
+        masm.MovRegReg(X86Reg::R15, kJITArg1Reg);
+        masm.SubRspImm32(40);
+        masm.MovRegImm64(kJITArg0Reg, kSelfBytecodeAddr);
+        masm.MovRegImm64(X86Reg::R10, reinterpret_cast<uint64_t>(&Aether_JIT_TryPromoteTier2));
+        masm.CallReg(X86Reg::R10);
+        masm.AddRspImm32(40);
+        masm.TestRegReg(X86Reg::RAX, X86Reg::RAX);
+        masm.Jcc(Condition::NotEqual, deopt_bailout_label);
+        masm.MovRegReg(kJITArg0Reg, X86Reg::R14);
+        masm.MovRegReg(kJITArg1Reg, X86Reg::R15);
+        masm.Bind(no_rec_promote);
+    }
 
     masm.Bind(body_entry_label);
+    masm.MovRegImm32(X86Reg::RAX, kOSRBackedgeThreshold);
+    masm.MovRegToMem(X86Reg::RBP, kOSRCounterOffset, X86Reg::RAX);
 
     // Initialize parameters into virtual register slots
     for (uint32_t i = 0; i < bytecode.ParameterCount(); ++i) {
@@ -1406,6 +1429,24 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
                 int32_t offset = code[pc] | (code[pc + 1] << 8) | (code[pc + 2] << 16) | (code[pc + 3] << 24);
                 pc += 4;
                 size_t target_pc = pc + offset;
+                if (offset < 0) {
+                    JITLabel no_osr;
+                    // sub dword ptr [rbp + kOSRCounterOffset], 1
+                    masm.Emit8(0x83); masm.Emit8(0xAD);
+                    masm.Emit32(static_cast<uint32_t>(kOSRCounterOffset));
+                    masm.Emit8(1);
+                    masm.Jcc(Condition::Greater, no_osr);
+                    masm.MovRegImm32(X86Reg::R10, 0x7FFFFFFF);
+                    masm.MovRegToMem(X86Reg::RBP, kOSRCounterOffset, X86Reg::R10);
+                    masm.Emit8(0x50); // push rax (aligns RSP to 16 bytes)
+                    masm.SubRspImm32(32);
+                    masm.MovRegImm64(kJITArg0Reg, kSelfBytecodeAddr);
+                    masm.MovRegImm64(X86Reg::R10, reinterpret_cast<uint64_t>(&Aether_JIT_TryPromoteTier2));
+                    masm.CallReg(X86Reg::R10);
+                    masm.AddRspImm32(32);
+                    masm.Emit8(0x58); // pop rax
+                    masm.Bind(no_osr);
+                }
                 masm.Jmp(labels[target_pc]);
                 break;
             }
