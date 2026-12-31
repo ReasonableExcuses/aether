@@ -892,7 +892,89 @@ bool ValidateCalendarId(std::string_view raw, std::string& out_id) {
     std::string low = ToLowerAscii(raw);
     if (low == "iso8601") { out_id = "iso8601"; return true; }
     if (low == "gregory") { out_id = "gregory"; return true; }
+    if (low == "buddhist") { out_id = "buddhist"; return true; }
+    if (low == "roc") { out_id = "roc"; return true; }
     ThrowRange("Unsupported calendar: " + std::string(raw));
+    return false;
+}
+
+std::string CalendarEraForIsoYear(std::string_view cal, int64_t iso_y, int64_t& out_era_year) {
+    if (cal == "gregory") {
+        if (iso_y >= 1) { out_era_year = iso_y; return "ce"; }
+        out_era_year = 1 - iso_y; return "bce";
+    }
+    if (cal == "buddhist") {
+        out_era_year = iso_y + 543;
+        return "be";
+    }
+    if (cal == "roc") {
+        if (iso_y >= 1912) { out_era_year = iso_y - 1911; return "roc"; }
+        out_era_year = 1912 - iso_y; return "broc";
+    }
+    return "";
+}
+
+int64_t CalendarDisplayYear(std::string_view cal, int64_t iso_y) {
+    if (cal == "buddhist") return iso_y + 543;
+    if (cal == "roc") return iso_y - 1911;
+    return iso_y;
+}
+
+struct ParsedIso;
+bool ParseIsoString(std::string_view s, ParsedIso& out);
+bool IsTemporalOfKind(TaggedValue v, const char* type_name);
+std::string GetHiddenStr(JSObject* obj, const char* key);
+
+bool ToTemporalCalendarId(TaggedValue v, std::string& out_id) {
+    if (v.IsUndefined()) { out_id = "iso8601"; return true; }
+    if (v.IsHeapObject() && v.AsHeapObject()->IsJSObject()) {
+        auto* o = static_cast<JSObject*>(v.AsHeapObject());
+        if (o->HasOwnProperty("__t_cal__")) {
+            out_id = GetHiddenStr(o, "__t_cal__");
+            return true;
+        }
+        ThrowType("Invalid calendar object");
+        return false;
+    }
+    if (!v.IsString()) {
+        ThrowType("Calendar must be a string or Temporal object");
+        return false;
+    }
+    std::string raw = v.ToString();
+    if (raw.empty()) {
+        ThrowRange("Calendar identifier cannot be empty");
+        return false;
+    }
+    if (ValidateCalendarId(raw, out_id)) return true;
+    // Clear the Unsupported calendar RangeError if raw is actually an ISO-8601 string!
+    if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) {
+        Interpreter::Current()->ClearPendingException();
+    }
+    return false;
+}
+
+bool ValidateAndParseCalendarId(TaggedValue v, std::string& out_id) {
+    if (v.IsUndefined()) { out_id = "iso8601"; return true; }
+    if (v.IsHeapObject() && v.AsHeapObject()->IsJSObject()) {
+        auto* o = static_cast<JSObject*>(v.AsHeapObject());
+        if (o->HasOwnProperty("__t_cal__")) {
+            out_id = GetHiddenStr(o, "__t_cal__");
+            return true;
+        }
+        ThrowType("Invalid calendar object");
+        return false;
+    }
+    if (!v.IsString()) {
+        ThrowType("Calendar must be a string or Temporal object");
+        return false;
+    }
+    std::string raw = v.ToString();
+    std::string low = ToLowerAscii(raw);
+    if (low == "iso8601" || low == "gregory" || low == "buddhist" || low == "roc") {
+        out_id = low;
+        return true;
+    }
+    ThrowRange("Unsupported calendar: " + raw);
     return false;
 }
 
@@ -1540,8 +1622,21 @@ bool ToPlainDate(TaggedValue v, TaggedValue opts, IsoDate& out, std::string& out
         TaggedValue cv = o->GetNamedProperty("calendar");
         if (HasExc()) return false;
         if (!cv.IsUndefined()) {
-            std::string cs;
-            if (!ToStringStrict(cv, cs) || !ValidateCalendarId(cs, out_cal)) return false;
+            if (!ValidateAndParseCalendarId(cv, out_cal)) {
+                if (cv.IsString()) {
+                    std::string cs = cv.ToString();
+                    if (Interpreter::Current()) Interpreter::Current()->ClearPendingException();
+                    ParsedIso cp;
+                    if (ParseIsoString(cs, cp) && cp.has_date && ValidateCalendarId(cp.calendar, out_cal)) {
+                        // extracted calendar from ISO string
+                    } else {
+                        if (!HasExc()) ThrowRange("Unsupported calendar: " + cs);
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+            }
         }
         TaggedValue yv = o->GetNamedProperty("year");
         if (HasExc()) return false;
@@ -1993,13 +2088,18 @@ void InitializeTemporal(Realm& realm) {
         auto* o = RequireTemporal(self, "PlainDate", "calendarId"); return o ? TaggedValue::FromHeapObject(AllocateRuntime<JSString>(GetHiddenStr(o, "__t_cal__"))) : TaggedValue::Undefined();
     }, sid);
     DefGetter(pd_proto, "era", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue {
-        return RequireTemporal(self, "PlainDate", "era") ? TaggedValue::Undefined() : TaggedValue::Undefined();
+        auto* o = RequireTemporal(self, "PlainDate", "era"); if (!o) return TaggedValue::Undefined();
+        int64_t ey = 0; std::string era = CalendarEraForIsoYear(GetHiddenStr(o, "__t_cal__"), GetHiddenInt(o, "__t_y__"), ey);
+        return era.empty() ? TaggedValue::Undefined() : TaggedValue::FromHeapObject(AllocateRuntime<JSString>(era));
     }, sid);
     DefGetter(pd_proto, "eraYear", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue {
-        return RequireTemporal(self, "PlainDate", "eraYear") ? TaggedValue::Undefined() : TaggedValue::Undefined();
+        auto* o = RequireTemporal(self, "PlainDate", "eraYear"); if (!o) return TaggedValue::Undefined();
+        int64_t ey = 0; std::string era = CalendarEraForIsoYear(GetHiddenStr(o, "__t_cal__"), GetHiddenInt(o, "__t_y__"), ey);
+        return era.empty() ? TaggedValue::Undefined() : TaggedValue::FromSmi(static_cast<int32_t>(ey));
     }, sid);
     DefGetter(pd_proto, "year", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue {
-        auto* o = RequireTemporal(self, "PlainDate", "year"); return o ? TaggedValue::FromSmi(static_cast<int32_t>(GetHiddenInt(o, "__t_y__"))) : TaggedValue::Undefined();
+        auto* o = RequireTemporal(self, "PlainDate", "year"); if (!o) return TaggedValue::Undefined();
+        return TaggedValue::FromSmi(static_cast<int32_t>(CalendarDisplayYear(GetHiddenStr(o, "__t_cal__"), GetHiddenInt(o, "__t_y__"))));
     }, sid);
     DefGetter(pd_proto, "month", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue {
         auto* o = RequireTemporal(self, "PlainDate", "month"); return o ? TaggedValue::FromSmi(static_cast<int32_t>(GetHiddenInt(o, "__t_m__"))) : TaggedValue::Undefined();
@@ -2786,6 +2886,79 @@ void InitializeTemporal(Realm& realm) {
     };
     DefMethod(dur_proto, "add", 1, [dur_add](TaggedValue s, const std::vector<TaggedValue>& a) { return dur_add(s, a, 1); }, sid);
     DefMethod(dur_proto, "subtract", 1, [dur_add](TaggedValue s, const std::vector<TaggedValue>& a) { return dur_add(s, a, -1); }, sid);
+    DefMethod(dur_proto, "round", 1, [](TaggedValue self, const std::vector<TaggedValue>& args) -> TaggedValue {
+        auto* o = RequireTemporal(self, "Duration", "round"); if (!o) return TaggedValue::Undefined();
+        if (args.empty() || args[0].IsUndefined()) { ThrowType("Duration.round requires unit or options"); return TaggedValue::Undefined(); }
+        std::string su, lu = "auto", mode = "halfExpand";
+        int64_t inc = 1;
+        bool has_su = false, has_lu = false;
+        if (args[0].IsString()) {
+            su = args[0].ToString(); has_su = true;
+        } else if (args[0].IsHeapObject() && args[0].AsHeapObject()->IsJSObject()) {
+            auto* opt = static_cast<JSObject*>(args[0].AsHeapObject());
+            TaggedValue luv = opt->GetNamedProperty("largestUnit"); if (HasExc()) return TaggedValue::Undefined();
+            if (!luv.IsUndefined()) { if (!ToStringStrict(luv, lu)) return TaggedValue::Undefined(); has_lu = true; }
+            TaggedValue riv = opt->GetNamedProperty("roundingIncrement"); if (HasExc()) return TaggedValue::Undefined();
+            if (!riv.IsUndefined()) {
+                double rd = riv.ToDouble();
+                if (!std::isfinite(rd) || std::trunc(rd) < 1.0 || std::trunc(rd) > 1000000000.0) {
+                    ThrowRange("Invalid roundingIncrement"); return TaggedValue::Undefined();
+                }
+                inc = static_cast<int64_t>(std::trunc(rd));
+            }
+            TaggedValue rmv = opt->GetNamedProperty("roundingMode"); if (HasExc()) return TaggedValue::Undefined();
+            if (!rmv.IsUndefined()) {
+                if (!ToStringStrict(rmv, mode) || !ValidateRoundingMode(mode)) {
+                    if (!HasExc()) ThrowRange("Invalid roundingMode"); return TaggedValue::Undefined();
+                }
+            }
+            TaggedValue suv = opt->GetNamedProperty("smallestUnit"); if (HasExc()) return TaggedValue::Undefined();
+            if (!suv.IsUndefined()) { if (!ToStringStrict(suv, su)) return TaggedValue::Undefined(); has_su = true; }
+            if (!has_su && !has_lu) { ThrowRange("Duration.round requires smallestUnit or largestUnit"); return TaggedValue::Undefined(); }
+        } else {
+            ThrowType("Invalid Duration.round argument"); return TaggedValue::Undefined();
+        }
+        int64_t s_ns = has_su ? UnitToNs(su) : 1LL;
+        if (has_su && s_ns == 0) { ThrowRange("Invalid smallestUnit for Duration.round"); return TaggedValue::Undefined(); }
+        int64_t l_ns = (has_lu && lu != "auto") ? UnitToNs(lu) : 0;
+        if (has_lu && lu != "auto" && l_ns == 0) { ThrowRange("Invalid largestUnit for Duration.round"); return TaggedValue::Undefined(); }
+        DurationRec a = ExtractDuration(o);
+        if (a.years != 0 || a.months != 0 || a.weeks != 0) {
+            if (!has_su && has_lu) return TaggedValue::FromHeapObject(MakeDuration(a));
+            ThrowRange("Calendar units in Duration.round require relativeTo");
+            return TaggedValue::Undefined();
+        }
+        if (l_ns == 0) {
+            if (a.days != 0) l_ns = kNsPerDay;
+            else if (a.hours != 0) l_ns = kNsPerHour;
+            else if (a.minutes != 0) l_ns = kNsPerMin;
+            else if (a.seconds != 0) l_ns = kNsPerSec;
+            else if (a.ms != 0) l_ns = kNsPerMs;
+            else if (a.us != 0) l_ns = kNsPerUs;
+            else l_ns = 1LL;
+        }
+        if (has_su && l_ns < s_ns) l_ns = s_ns;
+        double ns_a = a.days * 86400e9 + a.hours * 3600e9 + a.minutes * 60e9 + a.seconds * 1e9 + a.ms * 1e6 + a.us * 1e3 + a.ns;
+        int64_t total_ns = RoundNs(static_cast<int64_t>(std::llround(ns_a)), s_ns * inc, mode);
+        int64_t sgn = total_ns < 0 ? -1 : 1;
+        uint64_t mag = static_cast<uint64_t>(sgn * total_ns);
+        DurationRec r;
+        auto take = [&](int64_t unit_ns, double& dst) {
+            if (l_ns >= unit_ns) {
+                dst = static_cast<double>(sgn) * static_cast<double>(mag / static_cast<uint64_t>(unit_ns));
+                mag %= static_cast<uint64_t>(unit_ns);
+            }
+        };
+        take(kNsPerDay, r.days);
+        take(kNsPerHour, r.hours);
+        take(kNsPerMin, r.minutes);
+        take(kNsPerSec, r.seconds);
+        take(kNsPerMs, r.ms);
+        take(kNsPerUs, r.us);
+        r.ns = static_cast<double>(sgn) * static_cast<double>(mag);
+        return TaggedValue::FromHeapObject(MakeDuration(r));
+    }, sid);
+
     DefMethod(dur_proto, "total", 1, [](TaggedValue self, const std::vector<TaggedValue>& args) -> TaggedValue {
         auto* o = RequireTemporal(self, "Duration", "total"); if (!o) return TaggedValue::Undefined();
         std::string unit;
@@ -3086,6 +3259,95 @@ void InitializeTemporal(Realm& realm) {
     };
     DefMethod(zdt_proto, "add", 1, [zdt_add](TaggedValue s, const std::vector<TaggedValue>& a) { return zdt_add(s, a, 1); }, sid);
     DefMethod(zdt_proto, "subtract", 1, [zdt_add](TaggedValue s, const std::vector<TaggedValue>& a) { return zdt_add(s, a, -1); }, sid);
+    auto zdt_diff = [](TaggedValue self, const std::vector<TaggedValue>& args, bool until) -> TaggedValue {
+        auto* o = RequireTemporal(self, "ZonedDateTime", until ? "until" : "since"); if (!o) return TaggedValue::Undefined();
+        EpochNs other; std::string otz, ocal;
+        if (!ToZonedDateTime(args.empty() ? TaggedValue::Undefined() : args[0], TaggedValue::Undefined(), other, otz, ocal)) return TaggedValue::Undefined();
+        if (GetHiddenStr(o, "__t_cal__") != ocal) { ThrowRange("Mismatched calendars"); return TaggedValue::Undefined(); }
+        EpochNs self_e = ExtractEpochNs(o);
+        double diff_ns = until ? other.DiffNsDouble(self_e) : self_e.DiffNsDouble(other);
+        double sgn = diff_ns < 0 ? -1.0 : 1.0;
+        double mag = std::abs(diff_ns);
+        DurationRec dur;
+        dur.hours = sgn * std::floor(mag / 3600e9); double rem = mag - std::floor(mag / 3600e9) * 3600e9;
+        dur.minutes = sgn * std::floor(rem / 60e9); rem -= std::floor(rem / 60e9) * 60e9;
+        dur.seconds = sgn * std::floor(rem / 1e9); rem -= std::floor(rem / 1e9) * 1e9;
+        dur.ms = sgn * std::floor(rem / 1e6); rem -= std::floor(rem / 1e6) * 1e6;
+        dur.us = sgn * std::floor(rem / 1e3); rem -= std::floor(rem / 1e3) * 1e3;
+        dur.ns = sgn * rem;
+        return TaggedValue::FromHeapObject(MakeDuration(dur));
+    };
+    DefMethod(zdt_proto, "since", 1, [zdt_diff](TaggedValue s, const std::vector<TaggedValue>& a) { return zdt_diff(s, a, false); }, sid);
+    DefMethod(zdt_proto, "until", 1, [zdt_diff](TaggedValue s, const std::vector<TaggedValue>& a) { return zdt_diff(s, a, true); }, sid);
+    DefMethod(zdt_proto, "round", 1, [](TaggedValue self, const std::vector<TaggedValue>& args) -> TaggedValue {
+        auto* o = RequireTemporal(self, "ZonedDateTime", "round"); if (!o) return TaggedValue::Undefined();
+        if (args.empty() || args[0].IsUndefined()) { ThrowType("ZonedDateTime.round requires smallestUnit"); return TaggedValue::Undefined(); }
+        std::string su, mode = "halfExpand"; int64_t inc = 1;
+        if (args[0].IsString()) su = args[0].ToString();
+        else if (args[0].IsHeapObject() && args[0].AsHeapObject()->IsJSObject()) {
+            auto* opt = static_cast<JSObject*>(args[0].AsHeapObject());
+            TaggedValue suv = opt->GetNamedProperty("smallestUnit"); if (HasExc()) return TaggedValue::Undefined();
+            if (suv.IsUndefined() || !ToStringStrict(suv, su)) { if (!HasExc()) ThrowRange("smallestUnit required"); return TaggedValue::Undefined(); }
+            TaggedValue rmv = opt->GetNamedProperty("roundingMode"); if (HasExc()) return TaggedValue::Undefined();
+            if (!rmv.IsUndefined() && (!ToStringStrict(rmv, mode) || !ValidateRoundingMode(mode))) {
+                if (!HasExc()) ThrowRange("Invalid roundingMode"); return TaggedValue::Undefined();
+            }
+            TaggedValue riv = opt->GetNamedProperty("roundingIncrement"); if (HasExc()) return TaggedValue::Undefined();
+            if (!riv.IsUndefined()) {
+                double rd = riv.ToDouble();
+                if (!std::isfinite(rd) || std::trunc(rd) < 1.0) { ThrowRange("Invalid roundingIncrement"); return TaggedValue::Undefined(); }
+                inc = static_cast<int64_t>(std::trunc(rd));
+            }
+        } else { ThrowType("Invalid ZonedDateTime.round argument"); return TaggedValue::Undefined(); }
+        int64_t uns = UnitToNs(su);
+        if (uns == 0 || uns > kNsPerDay) { ThrowRange("Invalid smallestUnit for ZonedDateTime.round"); return TaggedValue::Undefined(); }
+        EpochNs e = ExtractEpochNs(o);
+        std::string tz = GetHiddenStr(o, "__t_tz__");
+        int64_t off = GetTimeZoneOffsetNs(tz, e);
+        EpochNs local = e.AddOffset(off);
+        EpochNs rounded = EpochNs::FromDaysAndNs(local.days, RoundNs(local.ns_in_day, uns * inc, mode)).AddOffset(-off);
+        if (!rounded.WithinInstantLimits()) { ThrowRange("ZonedDateTime outside limits"); return TaggedValue::Undefined(); }
+        return TaggedValue::FromHeapObject(MakeZonedDateTime(rounded, tz, GetHiddenStr(o, "__t_cal__")));
+    }, sid);
+    DefMethod(zdt_proto, "with", 1, [](TaggedValue self, const std::vector<TaggedValue>& args) -> TaggedValue {
+        auto* o = RequireTemporal(self, "ZonedDateTime", "with"); if (!o) return TaggedValue::Undefined();
+        if (args.empty() || !args[0].IsHeapObject() || !args[0].AsHeapObject()->IsJSObject()) {
+            ThrowType("ZonedDateTime.with requires an object"); return TaggedValue::Undefined();
+        }
+        std::string overflow; if (!ReadOverflowOption(args.size() > 1 ? args[1] : TaggedValue::Undefined(), overflow)) return TaggedValue::Undefined();
+        auto* bag = static_cast<JSObject*>(args[0].AsHeapObject());
+        std::string tz = GetHiddenStr(o, "__t_tz__");
+        IsoDateTime dt = EpochToLocalDateTime(ExtractEpochNs(o), tz);
+        TaggedValue yv = bag->GetNamedProperty("year"); if (HasExc()) return TaggedValue::Undefined();
+        if (!yv.IsUndefined() && !ToIntegerWithTruncation(yv, dt.date.year)) return TaggedValue::Undefined();
+        TaggedValue mv = bag->GetNamedProperty("month"); if (HasExc()) return TaggedValue::Undefined();
+        if (!mv.IsUndefined()) { int64_t m64 = 0; if (!ToIntegerWithTruncation(mv, m64)) return TaggedValue::Undefined(); dt.date.month = static_cast<int32_t>(m64); }
+        TaggedValue dv = bag->GetNamedProperty("day"); if (HasExc()) return TaggedValue::Undefined();
+        if (!dv.IsUndefined()) { int64_t d64 = 0; if (!ToIntegerWithTruncation(dv, d64)) return TaggedValue::Undefined(); dt.date.day = static_cast<int32_t>(d64); }
+        auto rt = [&](const char* k, int32_t& dst) -> bool {
+            TaggedValue v = bag->GetNamedProperty(k); if (HasExc()) return false;
+            if (!v.IsUndefined()) { int64_t iv = 0; if (!ToIntegerWithTruncation(v, iv)) return false; dst = static_cast<int32_t>(iv); }
+            return true;
+        };
+        if (!rt("hour", dt.time.hour) || !rt("minute", dt.time.minute) || !rt("second", dt.time.second) ||
+            !rt("millisecond", dt.time.ms) || !rt("microsecond", dt.time.us) || !rt("nanosecond", dt.time.ns)) return TaggedValue::Undefined();
+        if (!RegulateDate(dt.date, overflow) || !RegulateTime(dt.time, overflow)) return TaggedValue::Undefined();
+        EpochNs ne = GetEpochNsForDateTime(tz, dt);
+        if (HasExc() || !ne.WithinInstantLimits()) { if (!HasExc()) ThrowRange("Out of range"); return TaggedValue::Undefined(); }
+        return TaggedValue::FromHeapObject(MakeZonedDateTime(ne, tz, GetHiddenStr(o, "__t_cal__")));
+    }, sid);
+    DefMethod(zdt_proto, "getTimeZoneTransition", 1, [](TaggedValue self, const std::vector<TaggedValue>& args) -> TaggedValue {
+        auto* o = RequireTemporal(self, "ZonedDateTime", "getTimeZoneTransition"); if (!o) return TaggedValue::Undefined();
+        std::string dir;
+        if (args.empty() || args[0].IsUndefined()) { ThrowType("direction is required"); return TaggedValue::Undefined(); }
+        if (args[0].IsString()) dir = args[0].ToString();
+        else if (args[0].IsHeapObject() && args[0].AsHeapObject()->IsJSObject()) {
+            TaggedValue dv = GetProperty(args[0], "direction"); if (HasExc()) return TaggedValue::Undefined();
+            if (dv.IsUndefined() || !ToStringStrict(dv, dir)) { if (!HasExc()) ThrowRange("direction required"); return TaggedValue::Undefined(); }
+        } else { ThrowType("Invalid direction argument"); return TaggedValue::Undefined(); }
+        if (dir != "next" && dir != "previous") { ThrowRange("Invalid direction: " + dir); return TaggedValue::Undefined(); }
+        return TaggedValue::Null();
+    }, sid);
     auto* zdt_ctor = AllocateRuntime<JSNativeFunction>("ZonedDateTime", [](const std::vector<TaggedValue>& args) -> TaggedValue {
         if (!RequireNew("ZonedDateTime")) return TaggedValue::Undefined();
         EpochNs e; if (!ToEpochNsFromValue(args.size() > 0 ? args[0] : TaggedValue::Undefined(), e)) return TaggedValue::Undefined();
