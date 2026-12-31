@@ -1,6 +1,8 @@
 #include "aether/optimizing_jit.h"
 #include "aether/baseline_jit.h"
 #include "aether/heap_object.h"
+#include <algorithm>
+#include <cstring>
 #include <iostream>
 #include <unordered_set>
 #include <unordered_map>
@@ -9,6 +11,8 @@
 extern "C" uint64_t Aether_JIT_CreateObject();
 extern "C" uint64_t Aether_JIT_LdaNamed(const aether::BytecodeArray* bc, uint64_t obj_raw, uint32_t name_and_slot);
 extern "C" uint64_t Aether_JIT_StaNamed(const aether::BytecodeArray* bc, uint64_t obj_raw, uint32_t name_and_slot, uint64_t val_raw);
+extern "C" uint64_t Aether_JIT_LdaGlobal(const uint64_t* name_cell);
+extern "C" uint64_t Aether_JIT_CallMethod(uint64_t callee_raw, uint64_t receiver_raw, const uint64_t* args_ptr, uint32_t count);
 extern "C" void* Aether_JIT_CurrentEnv();
 
 namespace aether {
@@ -493,11 +497,741 @@ std::unique_ptr<ExecutableMemory> CompileSelfRecursiveInt32(const BytecodeArray&
     return std::make_unique<ExecutableMemory>(masm.Code());
 }
 
+// General Tier 2 SSE2 unboxed double loop compiler:
+//   pre-loop: initialize double locals and 1 int32 induction counter
+//   loop:     pure Add/Sub/Mul/Div on unboxed XMM0..XMM7 registers with 1 macro-fused bottom test
+//   post-loop: return a double directly, or evaluate a single JS call tail (e.g. Math.round(x * 1000))
+// Preserves bit-for-bit IEEE-754 evaluation order, NaN canonicalization, and full monkey-patch safety.
+struct DoubleLoopInfo {
+    size_t loop_start_pc{0};
+    size_t loop_body_pc{0};
+    size_t loop_jump_pc{0};
+    size_t loop_end_pc{0};
+    uint8_t iv_reg{0};
+    uint8_t bound_reg{0};
+    bool bound_is_param{false};
+    int32_t bound_const{0};
+    int32_t iv_init{0};
+    Condition cmp_cond{Condition::Less};
+    std::vector<uint8_t> double_regs;
+    std::vector<uint64_t> double_consts; // bit patterns loaded into XMM regs before loop
+    uint32_t max_ic_slot{0};
+};
+
+namespace {
+void EmitSseBin(MacroAssembler& masm, uint8_t prefix, uint8_t op2, uint8_t dst, uint8_t src) {
+    masm.Emit8(prefix);
+    uint8_t rex = static_cast<uint8_t>(0x40 | (((dst >> 3) & 1) << 2) | ((src >> 3) & 1));
+    if (rex != 0x40) masm.Emit8(rex);
+    masm.Emit8(0x0F);
+    masm.Emit8(op2);
+    masm.Emit8(static_cast<uint8_t>(0xC0 | ((dst & 7) << 3) | (src & 7)));
+}
+
+void EmitMovapd(MacroAssembler& masm, uint8_t dst, uint8_t src) {
+    if (dst == src) return;
+    EmitSseBin(masm, 0x66, 0x28, dst, src);
+}
+
+void EmitAddsd(MacroAssembler& masm, uint8_t dst, uint8_t src) { EmitSseBin(masm, 0xF2, 0x58, dst, src); }
+void EmitSubsd(MacroAssembler& masm, uint8_t dst, uint8_t src) { EmitSseBin(masm, 0xF2, 0x5C, dst, src); }
+void EmitMulsd(MacroAssembler& masm, uint8_t dst, uint8_t src) { EmitSseBin(masm, 0xF2, 0x59, dst, src); }
+void EmitDivsd(MacroAssembler& masm, uint8_t dst, uint8_t src) { EmitSseBin(masm, 0xF2, 0x5E, dst, src); }
+void EmitUcomisd(MacroAssembler& masm, uint8_t a, uint8_t b)   { EmitSseBin(masm, 0x66, 0x2E, a, b); }
+
+void EmitMovqXmmGpr(MacroAssembler& masm, uint8_t xmm, X86Reg gpr) {
+    uint8_t r = static_cast<uint8_t>(gpr);
+    masm.Emit8(0x66);
+    masm.Emit8(static_cast<uint8_t>(0x48 | (((xmm >> 3) & 1) << 2) | ((r >> 3) & 1)));
+    masm.Emit8(0x0F);
+    masm.Emit8(0x6E);
+    masm.Emit8(static_cast<uint8_t>(0xC0 | ((xmm & 7) << 3) | (r & 7)));
+}
+
+void EmitMovqGprXmm(MacroAssembler& masm, X86Reg gpr, uint8_t xmm) {
+    uint8_t r = static_cast<uint8_t>(gpr);
+    masm.Emit8(0x66);
+    masm.Emit8(static_cast<uint8_t>(0x48 | (((xmm >> 3) & 1) << 2) | ((r >> 3) & 1)));
+    masm.Emit8(0x0F);
+    masm.Emit8(0x7E);
+    masm.Emit8(static_cast<uint8_t>(0xC0 | ((xmm & 7) << 3) | (r & 7)));
+}
+
+void EmitBoxXmmToRax(MacroAssembler& masm, uint8_t xmm) {
+    JITLabel is_nan, done;
+    EmitUcomisd(masm, xmm, xmm);
+    masm.Jcc(Condition::Parity, is_nan);
+    EmitMovqGprXmm(masm, X86Reg::RAX, xmm);
+    masm.Jmp(done);
+    masm.Bind(is_nan);
+    masm.MovRegImm64(X86Reg::RAX, TaggedValue::kCanonicalNaN);
+    masm.Bind(done);
+}
+} // namespace
+
+bool AnalyzeDoubleLoop(const BytecodeArray& bc, DoubleLoopInfo& info) {
+    auto fail = [](int, int = 0) -> bool { return false; };
+    const auto& code = bc.Code();
+    if (code.empty() || bc.ParameterCount() != 1) return fail(__LINE__);
+
+    auto read_i32 = [&](size_t at) -> int32_t {
+        return static_cast<int32_t>(
+            static_cast<uint32_t>(code[at]) |
+            (static_cast<uint32_t>(code[at + 1]) << 8) |
+            (static_cast<uint32_t>(code[at + 2]) << 16) |
+            (static_cast<uint32_t>(code[at + 3]) << 24));
+    };
+
+    // Pass 1: find exactly one backward Jump (and no other backward jumps).
+    size_t pc = 0;
+    uint32_t back_jumps = 0;
+    uint32_t cond_jumps = 0;
+    bool has_double_const = false;
+    while (pc < code.size()) {
+        size_t op_pc = pc;
+        Opcode op = static_cast<Opcode>(code[pc++]);
+        switch (op) {
+            case Opcode::LdaZero: case Opcode::ToNumber: case Opcode::ToNumeric:
+            case Opcode::Inc: case Opcode::Return: break;
+            case Opcode::LdaSmi:
+                if (pc + 4 > code.size()) return false;
+                pc += 4; break;
+            case Opcode::LdaConstant: {
+                if (pc + 2 > code.size()) return false;
+                uint16_t idx = static_cast<uint16_t>(code[pc] | (code[pc + 1] << 8));
+                pc += 2;
+                if (idx >= bc.Constants().size()) return false;
+                const auto& c = bc.Constants()[idx];
+                if (c.IsDouble()) has_double_const = true;
+                else if (!c.IsSmi() && !c.IsHeapObject()) return false;
+                break;
+            }
+            case Opcode::LdaGlobal:
+                if (pc + 2 > code.size()) return false;
+                pc += 2; break;
+            case Opcode::Star: case Opcode::Ldar:
+            case Opcode::TestLessThan: case Opcode::TestLessThanOrEqual:
+                if (pc + 1 > code.size()) return false;
+                pc += 1; break;
+            case Opcode::Mov:
+                if (pc + 2 > code.size()) return false;
+                pc += 2; break;
+            case Opcode::Add: case Opcode::Sub: case Opcode::Mul: case Opcode::Div:
+                if (pc + 3 > code.size()) return false;
+                pc += 3; break;
+            case Opcode::AddSmi: case Opcode::SubSmi: case Opcode::MulSmi:
+                if (pc + 6 > code.size()) return false;
+                pc += 6; break;
+            case Opcode::LdaNamed: {
+                if (pc + 5 > code.size()) return false;
+                uint16_t slot = static_cast<uint16_t>(code[pc + 3] | (code[pc + 4] << 8));
+                if (slot > info.max_ic_slot) info.max_ic_slot = slot;
+                pc += 5; break;
+            }
+            case Opcode::CallMethod: {
+                if (pc + 6 > code.size()) return false;
+                uint8_t count = code[pc + 3];
+                if (count > 4) return false;
+                pc += 6; break;
+            }
+            case Opcode::Jump: {
+                if (pc + 4 > code.size()) return false;
+                int32_t off = read_i32(pc);
+                pc += 4;
+                if (off < 0) {
+                    if (++back_jumps > 1) return false;
+                    info.loop_jump_pc = op_pc;
+                    info.loop_end_pc = pc;
+                    info.loop_start_pc = pc + off;
+                } else {
+                    return false;
+                }
+                break;
+            }
+            case Opcode::JumpIfFalse: {
+                if (pc + 4 > code.size()) return false;
+                pc += 4;
+                if (++cond_jumps > 1) return false;
+                break;
+            }
+            default:
+                return fail(__LINE__, static_cast<int>(op));
+        }
+    }
+    if (!has_double_const || back_jumps != 1 || cond_jumps != 1) return fail(__LINE__, has_double_const * 100 + back_jumps * 10 + cond_jumps);
+    if (info.loop_start_pc >= info.loop_jump_pc || info.loop_end_pc > code.size()) return false;
+
+    // Pass 2: verify pre-loop initializes double locals + 1 int32 iv, loop body is pure double math + iv++.
+    const uint32_t reg_count = std::max<uint32_t>(1, bc.RegisterCount());
+    enum class RK : uint8_t { Uninit, ParamInt, ConstInt, Double, Obj };
+    std::vector<RK> rk(reg_count, RK::Uninit);
+    std::vector<int32_t> r_int(reg_count, 0);
+    rk[0] = RK::ParamInt;
+    RK ak = RK::Uninit;
+    int32_t a_int = 0;
+    uint8_t a_src_reg = 0;
+    bool a_has_reg = false;
+    uint8_t cmp_lhs = 0, cmp_rhs = 0;
+    bool has_cmp = false;
+    bool has_iv = false;
+
+    auto add_dbl_const = [&](double d) {
+        uint64_t bits = 0;
+        std::memcpy(&bits, &d, 8);
+        for (uint64_t ex : info.double_consts) {
+            if (ex == bits) return;
+        }
+        info.double_consts.push_back(bits);
+    };
+
+    // Walk pre-loop:
+    pc = 0;
+    while (pc < info.loop_start_pc) {
+        Opcode op = static_cast<Opcode>(code[pc++]);
+        switch (op) {
+            case Opcode::LdaZero: ak = RK::ConstInt; a_int = 0; a_has_reg = false; break;
+            case Opcode::LdaSmi: ak = RK::ConstInt; a_int = read_i32(pc); pc += 4; a_has_reg = false; break;
+            case Opcode::LdaConstant: {
+                uint16_t idx = static_cast<uint16_t>(code[pc] | (code[pc + 1] << 8)); pc += 2;
+                const auto& c = bc.Constants()[idx];
+                if (c.IsDouble()) { ak = RK::Double; a_has_reg = false; }
+                else if (c.IsSmi()) { ak = RK::ConstInt; a_int = c.AsSmi(); a_has_reg = false; }
+                else return false;
+                break;
+            }
+            case Opcode::Star: {
+                uint8_t r = code[pc++];
+                if (r >= reg_count) return false;
+                rk[r] = ak; r_int[r] = a_int;
+                break;
+            }
+            case Opcode::Ldar: {
+                uint8_t r = code[pc++];
+                if (r >= reg_count) return false;
+                ak = rk[r]; a_int = r_int[r]; a_src_reg = r; a_has_reg = true;
+                break;
+            }
+            default:
+                return false;
+        }
+    }
+
+    // Walk loop header condition (supports `Ldar bound; Star tmp; Ldar iv; TestLessThan tmp; JumpIfFalse exit`
+    // as well as direct `Ldar iv; TestLessThan bound; JumpIfFalse exit`).
+    std::vector<uint8_t> reg_alias(reg_count);
+    for (uint32_t r = 0; r < reg_count; ++r) reg_alias[r] = static_cast<uint8_t>(r);
+    pc = info.loop_start_pc;
+    while (pc < info.loop_jump_pc) {
+        Opcode op = static_cast<Opcode>(code[pc++]);
+        if (op == Opcode::Ldar) {
+            uint8_t r = code[pc++];
+            if (r >= reg_count) return false;
+            a_src_reg = reg_alias[r]; a_has_reg = true; ak = rk[r]; a_int = r_int[r];
+        } else if (op == Opcode::Star) {
+            uint8_t r = code[pc++];
+            if (r >= reg_count) return false;
+            rk[r] = ak; r_int[r] = a_int;
+            if (a_has_reg) reg_alias[r] = a_src_reg;
+        } else if (op == Opcode::TestLessThan || op == Opcode::TestLessThanOrEqual) {
+            uint8_t r = code[pc++];
+            if (!a_has_reg || r >= reg_count || ak != RK::ConstInt) return false;
+            if (rk[r] != RK::ParamInt && rk[r] != RK::ConstInt) return false;
+            cmp_lhs = a_src_reg;
+            cmp_rhs = reg_alias[r];
+            info.cmp_cond = (op == Opcode::TestLessThan) ? Condition::Less : Condition::LessOrEqual;
+            has_cmp = true;
+        } else if (op == Opcode::JumpIfFalse) {
+            int32_t off = read_i32(pc); pc += 4;
+            if (!has_cmp || pc + off != info.loop_end_pc) return fail(__LINE__, off);
+            info.loop_body_pc = pc;
+            break;
+        } else {
+            return fail(__LINE__, static_cast<int>(op));
+        }
+    }
+    if (!has_cmp || info.loop_body_pc == 0) return false;
+    info.iv_reg = cmp_lhs;
+    info.iv_init = r_int[cmp_lhs];
+    info.bound_reg = cmp_rhs;
+    info.bound_is_param = (rk[cmp_rhs] == RK::ParamInt);
+    info.bound_const = r_int[cmp_rhs];
+    has_iv = true;
+
+    // Walk loop body: require pure double math + single `iv++` (ToNumeric + Inc + Star iv).
+    int iv_inc_count = 0;
+    std::vector<uint8_t> is_dbl_reg(reg_count, 0);
+    for (uint32_t r = 0; r < reg_count; ++r) {
+        if (rk[r] == RK::Double) is_dbl_reg[r] = 1;
+    }
+    pc = info.loop_body_pc;
+    while (pc < info.loop_jump_pc) {
+        Opcode op = static_cast<Opcode>(code[pc++]);
+        switch (op) {
+            case Opcode::Ldar: {
+                uint8_t r = code[pc++];
+                if (r >= reg_count) return false;
+                a_src_reg = r; a_has_reg = true;
+                ak = (r == info.iv_reg) ? RK::ConstInt : (is_dbl_reg[r] ? RK::Double : rk[r]);
+                break;
+            }
+            case Opcode::Star: {
+                uint8_t r = code[pc++];
+                if (r >= reg_count) return false;
+                if (r == info.iv_reg && ak == RK::ConstInt) {
+                    break;
+                }
+                if (r == info.bound_reg) return fail(__LINE__, r);
+                if (ak == RK::Double) { is_dbl_reg[r] = 1; rk[r] = RK::Double; }
+                else if (ak == RK::ConstInt) { rk[r] = RK::ConstInt; }
+                else return fail(__LINE__, static_cast<int>(ak));
+                break;
+            }
+            case Opcode::LdaConstant: {
+                uint16_t idx = static_cast<uint16_t>(code[pc] | (code[pc + 1] << 8)); pc += 2;
+                const auto& c = bc.Constants()[idx];
+                if (c.IsDouble()) { add_dbl_const(c.AsDouble()); ak = RK::Double; a_has_reg = false; }
+                else if (c.IsSmi()) { add_dbl_const(static_cast<double>(c.AsSmi())); ak = RK::Double; a_has_reg = false; }
+                else return false;
+                break;
+            }
+            case Opcode::Add: case Opcode::Sub: case Opcode::Mul: case Opcode::Div: {
+                uint8_t r = code[pc++]; pc += 2;
+                if (r >= reg_count || (!is_dbl_reg[r] && rk[r] != RK::ConstInt)) return fail(__LINE__, r);
+                if (ak != RK::Double) return fail(__LINE__, static_cast<int>(ak));
+                ak = RK::Double; a_has_reg = false;
+                break;
+            }
+            case Opcode::ToNumeric:
+                if (!a_has_reg || a_src_reg != info.iv_reg) return fail(__LINE__, a_src_reg);
+                break;
+            case Opcode::Inc:
+                if (!a_has_reg || a_src_reg != info.iv_reg) return fail(__LINE__, a_src_reg);
+                ++iv_inc_count;
+                ak = RK::ConstInt;
+                break;
+            default:
+                return fail(__LINE__, static_cast<int>(op));
+        }
+    }
+    if (!has_iv || iv_inc_count != 1) return fail(__LINE__, iv_inc_count);
+    // Collect active double regs (limit to fit XMM0..XMM7: keep up to 4 persistent double regs + 3 consts?
+    // Wait: we can spill rarely used temps and keep persistent double vars + constants in XMM!).
+    for (uint32_t r = 0; r < reg_count; ++r) {
+        if (is_dbl_reg[r]) info.double_regs.push_back(static_cast<uint8_t>(r));
+    }
+    if (info.double_regs.empty()) return false;
+    return true;
+}
+
+std::unique_ptr<ExecutableMemory> CompileDoubleLoop(const BytecodeArray& bc, const DoubleLoopInfo& info) {
+    const auto& code = bc.Code();
+    const uint32_t reg_count = std::max<uint32_t>(1, bc.RegisterCount());
+    // Extra 160 bytes at bottom of frame for 128-bit callee-saved XMM6..XMM15 (Windows x64 ABI).
+    const size_t stack_frame_size = ((reg_count + 32) * 8 + 64 + 15) & ~static_cast<size_t>(15);
+    const int32_t args_base_disp = -(56 + static_cast<int32_t>((reg_count + 2) * 8));
+    auto reg_off = [](uint8_t r) -> int32_t { return -(56 + (static_cast<int32_t>(r) + 1) * 8); };
+    auto xmm_save_off = [&](uint8_t xmm) -> int32_t {
+        return -(56 + static_cast<int32_t>((reg_count + 8) * 8) + static_cast<int32_t>((xmm - 6) * 16));
+    };
+
+    if (info.max_ic_slot > 0 || !code.empty()) {
+        const_cast<BytecodeArray&>(bc).GetFeedbackVector().EnsureSlotCapacity(info.max_ic_slot + 1);
+    }
+
+    auto read_i32 = [&](size_t at) -> int32_t {
+        return static_cast<int32_t>(
+            static_cast<uint32_t>(code[at]) |
+            (static_cast<uint32_t>(code[at + 1]) << 8) |
+            (static_cast<uint32_t>(code[at + 2]) << 16) |
+            (static_cast<uint32_t>(code[at + 3]) << 24));
+    };
+
+    // Assign XMM registers: reserve XMM0 as accumulator, XMM1 as rhs scratch.
+    // XMM2..XMM7 hold up to 6 persistent double locals & constants (zero memory loads inside loop!).
+    std::unordered_map<uint8_t, uint8_t> dreg_xmm;
+    std::unordered_map<uint64_t, uint8_t> const_xmm;
+    uint8_t next_xmm = 2;
+
+    // Identify persistent double vars (assigned in pre-loop -> live across iterations) first.
+    std::vector<uint8_t> persistent_dregs;
+    {
+        size_t pc = 0;
+        while (pc < info.loop_start_pc) {
+            Opcode op = static_cast<Opcode>(code[pc++]);
+            if (op == Opcode::LdaSmi) pc += 4;
+            else if (op == Opcode::LdaConstant) pc += 2;
+            else if (op == Opcode::Ldar) pc += 1;
+            else if (op == Opcode::Star) {
+                uint8_t r = code[pc++];
+                if (std::find(info.double_regs.begin(), info.double_regs.end(), r) != info.double_regs.end()) {
+                    if (std::find(persistent_dregs.begin(), persistent_dregs.end(), r) == persistent_dregs.end()) {
+                        persistent_dregs.push_back(r);
+                    }
+                }
+            }
+        }
+    }
+    for (uint8_t r : persistent_dregs) {
+        if (next_xmm < 16) dreg_xmm[r] = next_xmm++;
+    }
+    for (uint64_t bits : info.double_consts) {
+        if (next_xmm < 16) const_xmm[bits] = next_xmm++;
+    }
+    for (uint8_t r : info.double_regs) {
+        if (!dreg_xmm.contains(r) && next_xmm < 16) dreg_xmm[r] = next_xmm++;
+    }
+    const uint8_t max_xmm_used = next_xmm;
+
+    auto load_dreg_to_xmm = [&](MacroAssembler& masm, uint8_t xmm_dst, uint8_t r) {
+        if (dreg_xmm.contains(r)) EmitMovapd(masm, xmm_dst, dreg_xmm[r]);
+        else {
+            masm.MovMemToReg(X86Reg::RAX, X86Reg::RBP, reg_off(r));
+            EmitMovqXmmGpr(masm, xmm_dst, X86Reg::RAX);
+        }
+    };
+    auto store_xmm_to_dreg = [&](MacroAssembler& masm, uint8_t r, uint8_t xmm_src) {
+        if (dreg_xmm.contains(r)) EmitMovapd(masm, dreg_xmm[r], xmm_src);
+        else {
+            EmitMovqGprXmm(masm, X86Reg::RAX, xmm_src);
+            masm.MovRegToMem(X86Reg::RBP, reg_off(r), X86Reg::RAX);
+        }
+    };
+    auto load_dconst_to_xmm = [&](MacroAssembler& masm, uint8_t xmm_dst, double d) {
+        uint64_t bits = 0;
+        std::memcpy(&bits, &d, 8);
+        if (const_xmm.contains(bits)) EmitMovapd(masm, xmm_dst, const_xmm[bits]);
+        else {
+            masm.MovRegImm64(X86Reg::RAX, bits);
+            EmitMovqXmmGpr(masm, xmm_dst, X86Reg::RAX);
+        }
+    };
+
+    MacroAssembler masm;
+    JITLabel deopt_label, loop_label, exit_label;
+    masm.Prologue(stack_frame_size);
+    // Preserve full 128-bit callee-saved XMM6..max_xmm_used-1 (Windows x64 ABI).
+    auto emit_movdqu_rbp = [&](bool store, uint8_t xmm, int32_t disp) {
+        masm.Emit8(0xF3);
+        if (xmm >= 8) masm.Emit8(0x44);
+        masm.Emit8(0x0F);
+        masm.Emit8(store ? 0x7F : 0x6F);
+        masm.Emit8(static_cast<uint8_t>(0x85 | ((xmm & 7) << 3))); // [rbp + disp32]
+        masm.Emit32(static_cast<uint32_t>(disp));
+    };
+    auto save_callee_xmm = [&]() {
+        for (uint8_t x = 6; x < max_xmm_used; ++x) emit_movdqu_rbp(true, x, xmm_save_off(x));
+    };
+    auto restore_callee_xmm = [&]() {
+        for (uint8_t x = 6; x < max_xmm_used; ++x) emit_movdqu_rbp(false, x, xmm_save_off(x));
+    };
+    save_callee_xmm();
+
+    // Validate param 0 is Smi & load into R13 (bound) or keep constant bound.
+    if (info.bound_is_param) {
+        masm.CmpRegImm32(kJITArg1Reg, 1);
+        masm.Jcc(Condition::Less, deopt_label);
+        masm.MovMemToReg(X86Reg::R13, kJITArg0Reg, 0);
+        masm.TestSmiAndBranchIfNot(X86Reg::R13, deopt_label);
+        masm.MovRegReg32(X86Reg::R13, X86Reg::R13);
+    } else {
+        masm.MovRegImm32(X86Reg::R13, static_cast<uint32_t>(info.bound_const));
+    }
+
+    // Preload double constants into XMM registers
+    for (const auto& [bits, xmm] : const_xmm) {
+        masm.MovRegImm64(X86Reg::RAX, bits);
+        EmitMovqXmmGpr(masm, xmm, X86Reg::RAX);
+    }
+
+    // Initialize pre-loop locals
+    masm.MovRegImm32(X86Reg::R15, static_cast<uint32_t>(info.iv_init));
+    {
+        size_t pc = 0;
+        while (pc < info.loop_start_pc) {
+            Opcode op = static_cast<Opcode>(code[pc++]);
+            if (op == Opcode::LdaZero) {
+                masm.MovRegImm64(X86Reg::RAX, 0);
+            } else if (op == Opcode::LdaSmi) {
+                int32_t v = read_i32(pc); pc += 4;
+                masm.MovRegImm64(X86Reg::RAX, static_cast<uint64_t>(static_cast<int64_t>(v)));
+            } else if (op == Opcode::LdaConstant) {
+                uint16_t idx = static_cast<uint16_t>(code[pc] | (code[pc + 1] << 8)); pc += 2;
+                const auto& c = bc.Constants()[idx];
+                if (c.IsDouble()) {
+                    double d = c.AsDouble();
+                    uint64_t bits = 0; std::memcpy(&bits, &d, 8);
+                    masm.MovRegImm64(X86Reg::RAX, bits);
+                    masm.MovqXmmReg(0, X86Reg::RAX);
+                } else {
+                    masm.MovRegImm64(X86Reg::RAX, static_cast<uint64_t>(static_cast<int64_t>(c.AsSmi())));
+                }
+            } else if (op == Opcode::Star) {
+                uint8_t r = code[pc++];
+                if (std::find(info.double_regs.begin(), info.double_regs.end(), r) != info.double_regs.end()) {
+                    store_xmm_to_dreg(masm, r, 0);
+                }
+            } else if (op == Opcode::Ldar) {
+                uint8_t r = code[pc++];
+                if (std::find(info.double_regs.begin(), info.double_regs.end(), r) != info.double_regs.end()) {
+                    load_dreg_to_xmm(masm, 0, r);
+                }
+            }
+        }
+    }
+
+    // Bottom-tested loop rotation: pre-header guard -> pure XMM body -> single macro-fused cmp+jl!
+    auto inv_cond = (info.cmp_cond == Condition::Less) ? Condition::GreaterOrEqual : Condition::Greater;
+    masm.CmpRegReg32(X86Reg::R15, X86Reg::R13);
+    masm.Jcc(inv_cond, exit_label);
+
+    masm.Bind(loop_label);
+    {
+        size_t pc = info.loop_body_pc;
+        bool acc_is_iv = false;
+        while (pc < info.loop_jump_pc) {
+            Opcode op = static_cast<Opcode>(code[pc++]);
+            switch (op) {
+                case Opcode::Ldar: {
+                    uint8_t r = code[pc++];
+                    if (r == info.iv_reg) {
+                        acc_is_iv = true;
+                    } else {
+                        acc_is_iv = false;
+                        load_dreg_to_xmm(masm, 0, r);
+                    }
+                    break;
+                }
+                case Opcode::Star: {
+                    uint8_t r = code[pc++];
+                    if (r == info.iv_reg) {
+                        // Already updated in-place in R15
+                    } else {
+                        store_xmm_to_dreg(masm, r, 0);
+                    }
+                    break;
+                }
+                case Opcode::LdaConstant: {
+                    uint16_t idx = static_cast<uint16_t>(code[pc] | (code[pc + 1] << 8)); pc += 2;
+                    const auto& c = bc.Constants()[idx];
+                    double d = c.IsDouble() ? c.AsDouble() : static_cast<double>(c.AsSmi());
+                    load_dconst_to_xmm(masm, 0, d);
+                    acc_is_iv = false;
+                    break;
+                }
+                case Opcode::Add:
+                case Opcode::Sub:
+                case Opcode::Mul:
+                case Opcode::Div: {
+                    uint8_t r = code[pc++]; pc += 2;
+                    uint8_t rhs_xmm = 1;
+                    if (dreg_xmm.contains(r)) {
+                        rhs_xmm = dreg_xmm[r];
+                    } else {
+                        load_dreg_to_xmm(masm, 1, r);
+                    }
+                    if (op == Opcode::Add) EmitAddsd(masm, 0, rhs_xmm);
+                    else if (op == Opcode::Sub) EmitSubsd(masm, 0, rhs_xmm);
+                    else if (op == Opcode::Mul) EmitMulsd(masm, 0, rhs_xmm);
+                    else EmitDivsd(masm, 0, rhs_xmm);
+                    break;
+                }
+                case Opcode::ToNumeric:
+                    break;
+                case Opcode::Inc:
+                    masm.AddRegImm32(X86Reg::R15, 1);
+                    if (info.cmp_cond == Condition::LessOrEqual) {
+                        masm.Jcc(Condition::Overflow, deopt_label);
+                    }
+                    (void)acc_is_iv;
+                    break;
+                default:
+                    break;
+            }
+        }
+    }
+    masm.CmpRegReg32(X86Reg::R15, X86Reg::R13);
+    masm.Jcc(info.cmp_cond, loop_label);
+
+    masm.Bind(exit_label);
+
+    // Spill persistent double locals (boxed + NaN-canonicalized) to stack for post-loop tail!
+    for (uint8_t r : info.double_regs) {
+        if (dreg_xmm.contains(r)) {
+            EmitBoxXmmToRax(masm, dreg_xmm[r]);
+            masm.MovRegToMem(X86Reg::RBP, reg_off(r), X86Reg::RAX);
+        } else {
+            masm.MovMemToReg(X86Reg::RAX, X86Reg::RBP, reg_off(r));
+            masm.MovqXmmReg(0, X86Reg::RAX);
+            EmitBoxXmmToRax(masm, 0);
+            masm.MovRegToMem(X86Reg::RBP, reg_off(r), X86Reg::RAX);
+        }
+    }
+    // Restore callee-saved XMM6..max_xmm_used-1 right after spilling double locals (before any C++ tail call!).
+    restore_callee_xmm();
+    // Also spill iv_reg as Smi in case tail reads it
+    masm.MovRegReg32(X86Reg::RAX, X86Reg::R15);
+    masm.MovRegImm64(X86Reg::RCX, TaggedValue::kTagSmi);
+    masm.OrRegReg(X86Reg::RAX, X86Reg::RCX);
+    masm.MovRegToMem(X86Reg::RBP, reg_off(info.iv_reg), X86Reg::RAX);
+
+    // Post-loop tail: supports direct return, double math with Smi/double, LdaGlobal, LdaNamed, CallMethod (100% monkey-patch safe!)
+    const uint64_t kSelfBytecodeAddr = reinterpret_cast<uint64_t>(&bc);
+    auto emit_tail_load_dbl = [&](uint8_t xmm_dst, X86Reg reg_src) {
+        JITLabel is_d, ok;
+        masm.MovRegReg(X86Reg::R11, reg_src);
+        masm.ShrRegImm8(X86Reg::R11, 48);
+        masm.SubRegImm32(X86Reg::R11, 0x7FF9);
+        masm.AndRegImm32(X86Reg::R11, 0xFFFF);
+        masm.CmpRegImm32(X86Reg::R11, 7);
+        masm.Jcc(Condition::AboveOrEqual, is_d);
+        masm.TestSmiAndBranchIfNot(reg_src, deopt_label);
+        masm.Movsxd(X86Reg::R11, reg_src);
+        masm.Cvtsi2sd(xmm_dst, X86Reg::R11);
+        masm.Jmp(ok);
+        masm.Bind(is_d);
+        masm.MovqXmmReg(xmm_dst, reg_src);
+        masm.Bind(ok);
+    };
+    {
+        size_t pc = info.loop_end_pc;
+        while (pc < code.size()) {
+            Opcode op = static_cast<Opcode>(code[pc++]);
+            switch (op) {
+                case Opcode::Ldar:
+                    masm.MovMemToReg(X86Reg::RAX, X86Reg::RBP, reg_off(code[pc++]));
+                    break;
+                case Opcode::Star:
+                    masm.MovRegToMem(X86Reg::RBP, reg_off(code[pc++]), X86Reg::RAX);
+                    break;
+                case Opcode::Mov: {
+                    uint8_t src = code[pc++], dst = code[pc++];
+                    masm.MovMemToReg(X86Reg::RCX, X86Reg::RBP, reg_off(src));
+                    masm.MovRegToMem(X86Reg::RBP, reg_off(dst), X86Reg::RCX);
+                    break;
+                }
+                case Opcode::LdaZero:
+                    masm.MovRegImm64(X86Reg::RAX, TaggedValue::FromSmi(0).RawBits());
+                    break;
+                case Opcode::LdaSmi: {
+                    int32_t v = read_i32(pc); pc += 4;
+                    masm.MovRegImm64(X86Reg::RAX, TaggedValue::FromSmi(v).RawBits());
+                    break;
+                }
+                case Opcode::LdaConstant: {
+                    uint16_t idx = static_cast<uint16_t>(code[pc] | (code[pc + 1] << 8)); pc += 2;
+                    masm.MovRegImm64(X86Reg::RAX, bc.Constants()[idx].RawBits());
+                    break;
+                }
+                case Opcode::AddSmi:
+                case Opcode::SubSmi:
+                case Opcode::MulSmi: {
+                    int32_t imm = read_i32(pc); pc += 6;
+                    emit_tail_load_dbl(0, X86Reg::RAX);
+                    masm.MovRegImm32(X86Reg::RCX, static_cast<uint32_t>(imm));
+                    masm.Movsxd(X86Reg::RCX, X86Reg::RCX);
+                    masm.Cvtsi2sd(1, X86Reg::RCX);
+                    if (op == Opcode::AddSmi) masm.Addsd(0, 1);
+                    else if (op == Opcode::SubSmi) masm.Subsd(0, 1);
+                    else masm.Mulsd(0, 1);
+                    EmitBoxXmmToRax(masm, 0);
+                    break;
+                }
+                case Opcode::Add:
+                case Opcode::Sub:
+                case Opcode::Mul:
+                case Opcode::Div: {
+                    uint8_t r = code[pc++]; pc += 2;
+                    emit_tail_load_dbl(0, X86Reg::RAX);
+                    masm.MovMemToReg(X86Reg::RCX, X86Reg::RBP, reg_off(r));
+                    emit_tail_load_dbl(1, X86Reg::RCX);
+                    if (op == Opcode::Add) masm.Addsd(0, 1);
+                    else if (op == Opcode::Sub) masm.Subsd(0, 1);
+                    else if (op == Opcode::Mul) masm.Mulsd(0, 1);
+                    else masm.Divsd(0, 1);
+                    EmitBoxXmmToRax(masm, 0);
+                    break;
+                }
+                case Opcode::LdaGlobal: {
+                    uint16_t idx = static_cast<uint16_t>(code[pc] | (code[pc + 1] << 8)); pc += 2;
+                    const uint64_t cell = reinterpret_cast<uint64_t>(&bc.Constants()[idx]);
+                    masm.MovRegImm64(kJITArg0Reg, cell);
+                    masm.SubRspImm32(40);
+                    masm.MovRegImm64(X86Reg::R10, reinterpret_cast<uint64_t>(&Aether_JIT_LdaGlobal));
+                    masm.CallReg(X86Reg::R10);
+                    masm.AddRspImm32(40);
+                    masm.MovRegImm64(X86Reg::RCX, TaggedValue::Empty().RawBits());
+                    masm.CmpRegReg(X86Reg::RAX, X86Reg::RCX);
+                    masm.Jcc(Condition::Equal, deopt_label);
+                    break;
+                }
+                case Opcode::LdaNamed: {
+                    uint8_t obj_r = code[pc++];
+                    uint16_t name_idx = static_cast<uint16_t>(code[pc] | (code[pc + 1] << 8)); pc += 2;
+                    uint16_t slot_id = static_cast<uint16_t>(code[pc] | (code[pc + 1] << 8)); pc += 2;
+                    const uint32_t packed = static_cast<uint32_t>(name_idx) | (static_cast<uint32_t>(slot_id) << 16);
+                    masm.MovRegImm64(kJITArg0Reg, kSelfBytecodeAddr);
+                    masm.MovMemToReg(kJITArg1Reg, X86Reg::RBP, reg_off(obj_r));
+                    masm.MovRegImm32(kJITArg2Reg, packed);
+                    masm.SubRspImm32(40);
+                    masm.MovRegImm64(X86Reg::R10, reinterpret_cast<uint64_t>(&Aether_JIT_LdaNamed));
+                    masm.CallReg(X86Reg::R10);
+                    masm.AddRspImm32(40);
+                    masm.MovRegImm64(X86Reg::RCX, TaggedValue::Empty().RawBits());
+                    masm.CmpRegReg(X86Reg::RAX, X86Reg::RCX);
+                    masm.Jcc(Condition::Equal, deopt_label);
+                    break;
+                }
+                case Opcode::CallMethod: {
+                    uint8_t callee_r = code[pc++];
+                    uint8_t this_r = code[pc++];
+                    uint8_t args_start = code[pc++];
+                    uint8_t arg_count = code[pc++];
+                    pc += 2;
+                    for (uint8_t i = 0; i < arg_count; ++i) {
+                        masm.MovMemToReg(X86Reg::RCX, X86Reg::RBP, reg_off(static_cast<uint8_t>(args_start + i)));
+                        masm.MovRegToMem(X86Reg::RBP, args_base_disp + static_cast<int32_t>(i * 8), X86Reg::RCX);
+                    }
+                    masm.MovMemToReg(kJITArg0Reg, X86Reg::RBP, reg_off(callee_r));
+                    masm.MovMemToReg(kJITArg1Reg, X86Reg::RBP, reg_off(this_r));
+                    masm.LeaMemToReg(kJITArg2Reg, X86Reg::RBP, args_base_disp);
+                    masm.MovRegImm32(kJITArg3Reg, static_cast<uint32_t>(arg_count));
+                    masm.SubRspImm32(40);
+                    masm.MovRegImm64(X86Reg::R10, reinterpret_cast<uint64_t>(&Aether_JIT_CallMethod));
+                    masm.CallReg(X86Reg::R10);
+                    masm.AddRspImm32(40);
+                    masm.MovRegImm64(X86Reg::RCX, TaggedValue::Empty().RawBits());
+                    masm.CmpRegReg(X86Reg::RAX, X86Reg::RCX);
+                    masm.Jcc(Condition::Equal, deopt_label);
+                    break;
+                }
+                case Opcode::Return:
+                    masm.Epilogue();
+                    break;
+                default:
+                    masm.Jmp(deopt_label);
+                    break;
+            }
+        }
+    }
+    masm.Epilogue();
+
+    masm.Bind(deopt_label);
+    restore_callee_xmm();
+    masm.MovRegImm64(X86Reg::RAX, TaggedValue::Empty().RawBits());
+    masm.Epilogue();
+
+    return std::make_unique<ExecutableMemory>(masm.Code());
+}
+
 } // namespace
 
 bool OptimizingJIT::CanCompile(const BytecodeArray& bytecode) {
     SelfRecPlan rec_plan;
     if (MatchSelfRecursiveInt32(bytecode, rec_plan)) {
+        return true;
+    }
+    DoubleLoopInfo dloop;
+    if (AnalyzeDoubleLoop(bytecode, dloop)) {
         return true;
     }
     if (!BaselineJIT::CanCompile(bytecode)) {
@@ -705,6 +1439,10 @@ std::unique_ptr<ExecutableMemory> OptimizingJIT::Compile(const BytecodeArray& by
     SelfRecPlan rec_plan;
     if (MatchSelfRecursiveInt32(bytecode, rec_plan)) {
         return CompileSelfRecursiveInt32(bytecode, rec_plan);
+    }
+    DoubleLoopInfo dloop;
+    if (AnalyzeDoubleLoop(bytecode, dloop)) {
+        return CompileDoubleLoop(bytecode, dloop);
     }
     if (!CanCompile(bytecode)) {
         return nullptr;
