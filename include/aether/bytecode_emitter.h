@@ -148,6 +148,7 @@ private:
     uint16_t next_feedback_slot_{0};
     void* current_module_{nullptr};
     bool is_strict_{false};
+    bool is_async_{false};
     bool uses_arguments_{false};
 
     // Function lookup

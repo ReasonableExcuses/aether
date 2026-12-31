@@ -520,6 +520,7 @@ std::unique_ptr<BytecodeArray> BytecodeEmitter::EmitFunction(FunctionDeclStmt* f
     if (func->Body() && HasUseStrictDirective(func->Body()->Statements())) {
         is_strict_ = true;
     }
+    is_async_ = func->IsAsync();
 
     formal_params_ = func->Params();
     has_complex_params_ = func->HasRest();
@@ -2895,6 +2896,7 @@ void BytecodeEmitter::VisitFunctionExpr(FunctionExpr* node) {
     BytecodeEmitter sub_emitter;
     sub_emitter.parent_emitter_ = this;
     sub_emitter.is_strict_ = is_strict_ || (node->Body() && HasUseStrictDirective(node->Body()->Statements()));
+    sub_emitter.is_async_ = node->IsAsync();
     sub_emitter.formal_params_ = node->Params();
     sub_emitter.has_complex_params_ = node->HasRest();
     for (const auto& d : node->ParamDefaults()) {
@@ -4214,16 +4216,33 @@ void BytecodeEmitter::VisitYield(YieldExpr* node) {
     bytecode_->EmitOpcode(Opcode::Star);
     bytecode_->EmitU8(src_reg);
 
-    uint16_t iter_sym_idx = bytecode_->AddConstant(TaggedValue::FromHeapObject(InternString("@@iterator")));
-    uint16_t slot1 = next_feedback_slot_++;
-    bytecode_->EmitOpcode(Opcode::LdaNamed);
-    bytecode_->EmitU8(src_reg);
-    bytecode_->EmitU16(iter_sym_idx);
-    bytecode_->EmitU16(slot1);
-
     uint8_t iter_fn_reg = AllocateRegister();
-    bytecode_->EmitOpcode(Opcode::Star);
-    bytecode_->EmitU8(iter_fn_reg);
+    if (is_async_) {
+        uint16_t async_iter_sym_idx = bytecode_->AddConstant(TaggedValue::FromHeapObject(InternString("@@asyncIterator")));
+        bytecode_->EmitOpcode(Opcode::LdaNamed);
+        bytecode_->EmitU8(src_reg);
+        bytecode_->EmitU16(async_iter_sym_idx);
+        bytecode_->EmitU16(next_feedback_slot_++);
+        Label have_iter_fn;
+        EmitJump(Opcode::JumpIfNotNullish, have_iter_fn);
+        uint16_t iter_sym_idx = bytecode_->AddConstant(TaggedValue::FromHeapObject(InternString("@@iterator")));
+        bytecode_->EmitOpcode(Opcode::LdaNamed);
+        bytecode_->EmitU8(src_reg);
+        bytecode_->EmitU16(iter_sym_idx);
+        bytecode_->EmitU16(next_feedback_slot_++);
+        Bind(have_iter_fn);
+        bytecode_->EmitOpcode(Opcode::Star);
+        bytecode_->EmitU8(iter_fn_reg);
+    } else {
+        uint16_t iter_sym_idx = bytecode_->AddConstant(TaggedValue::FromHeapObject(InternString("@@iterator")));
+        uint16_t slot1 = next_feedback_slot_++;
+        bytecode_->EmitOpcode(Opcode::LdaNamed);
+        bytecode_->EmitU8(src_reg);
+        bytecode_->EmitU16(iter_sym_idx);
+        bytecode_->EmitU16(slot1);
+        bytecode_->EmitOpcode(Opcode::Star);
+        bytecode_->EmitU8(iter_fn_reg);
+    }
 
     uint16_t slot2 = next_feedback_slot_++;
     bytecode_->EmitOpcode(Opcode::CallMethod);
@@ -4263,6 +4282,10 @@ void BytecodeEmitter::VisitYield(YieldExpr* node) {
     bytecode_->EmitU8(0);
     bytecode_->EmitU16(slot4);
 
+    if (is_async_) {
+        bytecode_->EmitOpcode(Opcode::Await);
+    }
+
     uint8_t step_reg = AllocateRegister();
     bytecode_->EmitOpcode(Opcode::Star);
     bytecode_->EmitU8(step_reg);
@@ -4281,6 +4304,10 @@ void BytecodeEmitter::VisitYield(YieldExpr* node) {
     bytecode_->EmitU16(value_idx);
     bytecode_->EmitU16(slot6);
 
+    if (is_async_) {
+        bytecode_->EmitOpcode(Opcode::Await);
+    }
+
     bytecode_->EmitOpcode(Opcode::Yield);
     EmitJump(Opcode::Jump, loop_head);
 
@@ -4290,6 +4317,10 @@ void BytecodeEmitter::VisitYield(YieldExpr* node) {
     bytecode_->EmitU8(step_reg);
     bytecode_->EmitU16(value_idx);
     bytecode_->EmitU16(slot7);
+
+    if (is_async_) {
+        bytecode_->EmitOpcode(Opcode::Await);
+    }
 
     FreeRegister(step_reg);
     FreeRegister(next_fn_reg);

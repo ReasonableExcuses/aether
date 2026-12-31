@@ -497,6 +497,18 @@ std::unique_ptr<Stmt> Parser::ParseStatement() {
         Token id_tok = Advance();
         if (Check(TokenKind::Colon)) {
             Advance(); // consume ':'
+            if (id_tok.has_escape && IsReservedWord(id_tok.text)) {
+                throw std::runtime_error("SyntaxError: Escaped characters not allowed in reserved words");
+            }
+            if (id_tok.text == "await" && (in_async_ || is_module_)) {
+                throw std::runtime_error("SyntaxError: 'await' is a reserved identifier in this context");
+            }
+            if (id_tok.text == "yield" && (in_generator_ || strict_mode_ || is_module_)) {
+                throw std::runtime_error("SyntaxError: 'yield' is a reserved identifier in this context");
+            }
+            if (IsStrictReservedWord(id_tok.text) && (strict_mode_ || is_module_)) {
+                throw std::runtime_error("SyntaxError: Unexpected strict reserved word as label");
+            }
             for (const auto& l : active_labels_) {
                 if (l.name == id_tok.text) {
                     throw std::runtime_error("SyntaxError: Label '" + id_tok.text + "' has already been declared");
@@ -2359,8 +2371,19 @@ std::unique_ptr<Expr> Parser::ParsePrefix(Precedence precedence) {
             return std::make_unique<SpreadExpr>(ParseExpression());
         }
         case TokenKind::Identifier: {
-            if (tok.has_escape && IsReservedWord(tok.text)) {
-                throw std::runtime_error("SyntaxError: Escaped characters not allowed in reserved words");
+            if (tok.has_escape) {
+                if (IsReservedWord(tok.text)) {
+                    throw std::runtime_error("SyntaxError: Escaped characters not allowed in reserved words");
+                }
+                if (tok.text == "await" && (in_async_ || is_module_)) {
+                    throw std::runtime_error("SyntaxError: 'await' is a reserved identifier in this context");
+                }
+                if (tok.text == "yield" && (in_generator_ || strict_mode_ || is_module_)) {
+                    throw std::runtime_error("SyntaxError: 'yield' is a reserved identifier in this context");
+                }
+                if (IsStrictReservedWord(tok.text) && (strict_mode_ || is_module_)) {
+                    throw std::runtime_error("SyntaxError: Unexpected strict reserved word");
+                }
             }
             if (Check(TokenKind::Arrow)) {
                 if (precedence > Precedence::Assignment) {
