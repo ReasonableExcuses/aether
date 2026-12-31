@@ -4523,34 +4523,276 @@ static TaggedValue Set_ctor(const std::vector<TaggedValue>& args) {
     return TaggedValue::FromHeapObject(s);
 }
 
+static TaggedValue CanonicalizeSetKey(TaggedValue v) {
+    if (v.IsDouble() && v.AsDouble() == 0.0) {
+        return TaggedValue::FromSmi(0);
+    }
+    return v;
+}
+
+static JSSet* RequireSetReceiver(TaggedValue this_val, const char* method_name) {
+    if (!this_val.IsHeapObject() || !this_val.AsHeapObject()->IsSet()) {
+        SetTypeException(std::string("Method Set.prototype.") + method_name + " called on incompatible receiver");
+        return nullptr;
+    }
+    return static_cast<JSSet*>(this_val.AsHeapObject());
+}
+
 static TaggedValue Set_add(TaggedValue this_val, const std::vector<TaggedValue>& args) {
-    if (!this_val.IsHeapObject() || !this_val.AsHeapObject()->IsSet()) return this_val;
-    auto* s = static_cast<JSSet*>(this_val.AsHeapObject());
+    JSSet* s = RequireSetReceiver(this_val, "add");
+    if (!s) return TaggedValue::Undefined();
     TaggedValue v = args.size() > 0 ? args[0] : TaggedValue::Undefined();
-    s->Add(v);
+    s->Add(CanonicalizeSetKey(v));
     return this_val;
 }
 
 static TaggedValue Set_has(TaggedValue this_val, const std::vector<TaggedValue>& args) {
-    if (!this_val.IsHeapObject() || !this_val.AsHeapObject()->IsSet()) return TaggedValue::FromBoolean(false);
-    auto* s = static_cast<JSSet*>(this_val.AsHeapObject());
+    JSSet* s = RequireSetReceiver(this_val, "has");
+    if (!s) return TaggedValue::Undefined();
     TaggedValue v = args.size() > 0 ? args[0] : TaggedValue::Undefined();
-    return TaggedValue::FromBoolean(s->Has(v));
+    return TaggedValue::FromBoolean(s->Has(CanonicalizeSetKey(v)));
 }
 
 static TaggedValue Set_delete(TaggedValue this_val, const std::vector<TaggedValue>& args) {
-    if (!this_val.IsHeapObject() || !this_val.AsHeapObject()->IsSet()) return TaggedValue::FromBoolean(false);
-    auto* s = static_cast<JSSet*>(this_val.AsHeapObject());
+    JSSet* s = RequireSetReceiver(this_val, "delete");
+    if (!s) return TaggedValue::Undefined();
     TaggedValue v = args.size() > 0 ? args[0] : TaggedValue::Undefined();
-    return TaggedValue::FromBoolean(s->Delete(v));
+    return TaggedValue::FromBoolean(s->Delete(CanonicalizeSetKey(v)));
 }
 
 static TaggedValue Set_clear(TaggedValue this_val, const std::vector<TaggedValue>& args) {
     (void)args;
-    if (!this_val.IsHeapObject() || !this_val.AsHeapObject()->IsSet()) return TaggedValue::Undefined();
-    auto* s = static_cast<JSSet*>(this_val.AsHeapObject());
+    JSSet* s = RequireSetReceiver(this_val, "clear");
+    if (!s) return TaggedValue::Undefined();
     s->Clear();
     return TaggedValue::Undefined();
+}
+
+// ES2025 Set Methods (TC39 §24.2.1.2 GetSetRecord + 7 prototype methods)
+namespace {
+struct SetRecord {
+    TaggedValue set_obj;
+    double size{0.0};
+    TaggedValue has_fn;
+    TaggedValue keys_fn;
+};
+
+static bool HasPendingExc() {
+    return Interpreter::Current() && Interpreter::Current()->HasPendingException();
+}
+
+static JSSet* MakeNewSet() {
+    auto* out = AllocateRuntime<JSSet>(Realm::Current() ? Realm::Current()->GetRootShape() : nullptr);
+    if (Realm::Current() && Realm::Current()->GetSetPrototype()) {
+        out->SetPrototype(Realm::Current()->GetSetPrototype());
+    }
+    return out;
+}
+
+static bool GetSetRecord(TaggedValue obj, SetRecord& rec) {
+    if (!obj.IsHeapObject() || (!obj.AsHeapObject()->IsJSObject() && !obj.AsHeapObject()->IsProxy())) {
+        SetTypeException("Set operation argument must be an object");
+        return false;
+    }
+    TaggedValue raw_size = GetProperty(obj, "size");
+    if (HasPendingExc()) return false;
+    if (raw_size.IsSymbol() || raw_size.IsBigInt()) {
+        SetTypeException("Cannot convert size to a number");
+        return false;
+    }
+    double num_size = raw_size.IsNumber() ? raw_size.AsNumber() : raw_size.ToDouble();
+    if (HasPendingExc()) return false;
+    if (std::isnan(num_size)) {
+        SetTypeException("Set-like size must not be NaN");
+        return false;
+    }
+    double int_size = std::isfinite(num_size) ? std::trunc(num_size) : num_size;
+    if (int_size < 0) {
+        SetRangeException("Set-like size must be non-negative");
+        return false;
+    }
+    TaggedValue has_fn = GetProperty(obj, "has");
+    if (HasPendingExc()) return false;
+    if (!has_fn.IsHeapObject() || (!has_fn.AsHeapObject()->IsFunction() && !has_fn.AsHeapObject()->IsProxy())) {
+        SetTypeException("Set-like has property must be callable");
+        return false;
+    }
+    TaggedValue keys_fn = GetProperty(obj, "keys");
+    if (HasPendingExc()) return false;
+    if (!keys_fn.IsHeapObject() || (!keys_fn.AsHeapObject()->IsFunction() && !keys_fn.AsHeapObject()->IsProxy())) {
+        SetTypeException("Set-like keys property must be callable");
+        return false;
+    }
+    rec.set_obj = obj;
+    rec.size = int_size;
+    rec.has_fn = has_fn;
+    rec.keys_fn = keys_fn;
+    return true;
+}
+
+static void CloseSetIter(TaggedValue iter_obj) {
+    if (!iter_obj.IsHeapObject() || (!iter_obj.AsHeapObject()->IsJSObject() && !iter_obj.AsHeapObject()->IsProxy())) return;
+    TaggedValue ret_fn = GetProperty(iter_obj, "return");
+    if (HasPendingExc()) return;
+    if (ret_fn.IsUndefined() || ret_fn.IsNull()) return;
+    if (!ret_fn.IsHeapObject() || (!ret_fn.AsHeapObject()->IsFunction() && !ret_fn.AsHeapObject()->IsProxy())) {
+        SetTypeException("Iterator return is not callable");
+        return;
+    }
+    CallFunction(ret_fn, iter_obj, {});
+}
+
+template <typename Fn>
+static bool ForEachSetRecordKey(const SetRecord& rec, Fn&& cb) {
+    TaggedValue iter = CallFunction(rec.keys_fn, rec.set_obj, {});
+    if (HasPendingExc()) return false;
+    if (!iter.IsHeapObject() || (!iter.AsHeapObject()->IsJSObject() && !iter.AsHeapObject()->IsProxy())) {
+        SetTypeException("Set-like keys() must return an object");
+        return false;
+    }
+    TaggedValue next_fn = GetProperty(iter, "next");
+    if (HasPendingExc()) return false;
+    if (!next_fn.IsHeapObject() || (!next_fn.AsHeapObject()->IsFunction() && !next_fn.AsHeapObject()->IsProxy())) {
+        SetTypeException("Iterator next is not callable");
+        return false;
+    }
+    while (true) {
+        TaggedValue result = CallFunction(next_fn, iter, {});
+        if (HasPendingExc()) return false;
+        if (!result.IsHeapObject() || (!result.AsHeapObject()->IsJSObject() && !result.AsHeapObject()->IsProxy())) {
+            SetTypeException("Iterator result is not an object");
+            return false;
+        }
+        TaggedValue done = GetProperty(result, "done");
+        if (HasPendingExc()) return false;
+        if (done.ToBoolean()) return true;
+        TaggedValue value = GetProperty(result, "value");
+        if (HasPendingExc()) return false;
+        if (!cb(CanonicalizeSetKey(value))) {
+            if (!HasPendingExc()) CloseSetIter(iter);
+            return !HasPendingExc();
+        }
+    }
+}
+} // namespace
+
+static TaggedValue Set_union(TaggedValue this_val, const std::vector<TaggedValue>& args) {
+    JSSet* self = RequireSetReceiver(this_val, "union");
+    if (!self) return TaggedValue::Undefined();
+    SetRecord other;
+    if (!GetSetRecord(args.empty() ? TaggedValue::Undefined() : args[0], other)) return TaggedValue::Undefined();
+    JSSet* out = MakeNewSet();
+    for (TaggedValue v : self->Values()) out->Add(CanonicalizeSetKey(v));
+    if (!ForEachSetRecordKey(other, [&](TaggedValue e) { out->Add(e); return true; })) return TaggedValue::Undefined();
+    return TaggedValue::FromHeapObject(out);
+}
+
+static TaggedValue Set_intersection(TaggedValue this_val, const std::vector<TaggedValue>& args) {
+    JSSet* self = RequireSetReceiver(this_val, "intersection");
+    if (!self) return TaggedValue::Undefined();
+    SetRecord other;
+    if (!GetSetRecord(args.empty() ? TaggedValue::Undefined() : args[0], other)) return TaggedValue::Undefined();
+    JSSet* out = MakeNewSet();
+    if (static_cast<double>(self->Size()) <= other.size) {
+        for (TaggedValue e : self->Values()) {
+            e = CanonicalizeSetKey(e);
+            TaggedValue in_other = CallFunction(other.has_fn, other.set_obj, {e});
+            if (HasPendingExc()) return TaggedValue::Undefined();
+            if (in_other.ToBoolean()) out->Add(e);
+        }
+    } else {
+        if (!ForEachSetRecordKey(other, [&](TaggedValue e) {
+            if (self->Has(e)) out->Add(e);
+            return true;
+        })) return TaggedValue::Undefined();
+    }
+    return TaggedValue::FromHeapObject(out);
+}
+
+static TaggedValue Set_difference(TaggedValue this_val, const std::vector<TaggedValue>& args) {
+    JSSet* self = RequireSetReceiver(this_val, "difference");
+    if (!self) return TaggedValue::Undefined();
+    SetRecord other;
+    if (!GetSetRecord(args.empty() ? TaggedValue::Undefined() : args[0], other)) return TaggedValue::Undefined();
+    JSSet* out = MakeNewSet();
+    for (TaggedValue v : self->Values()) out->Add(CanonicalizeSetKey(v));
+    if (static_cast<double>(self->Size()) <= other.size) {
+        for (TaggedValue e : out->Values()) {
+            TaggedValue in_other = CallFunction(other.has_fn, other.set_obj, {e});
+            if (HasPendingExc()) return TaggedValue::Undefined();
+            if (in_other.ToBoolean()) out->Delete(e);
+        }
+    } else {
+        if (!ForEachSetRecordKey(other, [&](TaggedValue e) {
+            out->Delete(e);
+            return true;
+        })) return TaggedValue::Undefined();
+    }
+    return TaggedValue::FromHeapObject(out);
+}
+
+static TaggedValue Set_symmetricDifference(TaggedValue this_val, const std::vector<TaggedValue>& args) {
+    JSSet* self = RequireSetReceiver(this_val, "symmetricDifference");
+    if (!self) return TaggedValue::Undefined();
+    SetRecord other;
+    if (!GetSetRecord(args.empty() ? TaggedValue::Undefined() : args[0], other)) return TaggedValue::Undefined();
+    JSSet* out = MakeNewSet();
+    for (TaggedValue v : self->Values()) out->Add(CanonicalizeSetKey(v));
+    if (!ForEachSetRecordKey(other, [&](TaggedValue e) {
+        if (self->Has(e)) out->Delete(e);
+        else out->Add(e);
+        return true;
+    })) return TaggedValue::Undefined();
+    return TaggedValue::FromHeapObject(out);
+}
+
+static TaggedValue Set_isSubsetOf(TaggedValue this_val, const std::vector<TaggedValue>& args) {
+    JSSet* self = RequireSetReceiver(this_val, "isSubsetOf");
+    if (!self) return TaggedValue::Undefined();
+    SetRecord other;
+    if (!GetSetRecord(args.empty() ? TaggedValue::Undefined() : args[0], other)) return TaggedValue::Undefined();
+    if (static_cast<double>(self->Size()) > other.size) return TaggedValue::FromBoolean(false);
+    for (TaggedValue e : self->Values()) {
+        TaggedValue in_other = CallFunction(other.has_fn, other.set_obj, {CanonicalizeSetKey(e)});
+        if (HasPendingExc()) return TaggedValue::Undefined();
+        if (!in_other.ToBoolean()) return TaggedValue::FromBoolean(false);
+    }
+    return TaggedValue::FromBoolean(true);
+}
+
+static TaggedValue Set_isSupersetOf(TaggedValue this_val, const std::vector<TaggedValue>& args) {
+    JSSet* self = RequireSetReceiver(this_val, "isSupersetOf");
+    if (!self) return TaggedValue::Undefined();
+    SetRecord other;
+    if (!GetSetRecord(args.empty() ? TaggedValue::Undefined() : args[0], other)) return TaggedValue::Undefined();
+    if (static_cast<double>(self->Size()) < other.size) return TaggedValue::FromBoolean(false);
+    bool is_sup = true;
+    if (!ForEachSetRecordKey(other, [&](TaggedValue e) {
+        if (!self->Has(e)) { is_sup = false; return false; }
+        return true;
+    })) return TaggedValue::Undefined();
+    return TaggedValue::FromBoolean(is_sup);
+}
+
+static TaggedValue Set_isDisjointFrom(TaggedValue this_val, const std::vector<TaggedValue>& args) {
+    JSSet* self = RequireSetReceiver(this_val, "isDisjointFrom");
+    if (!self) return TaggedValue::Undefined();
+    SetRecord other;
+    if (!GetSetRecord(args.empty() ? TaggedValue::Undefined() : args[0], other)) return TaggedValue::Undefined();
+    if (static_cast<double>(self->Size()) <= other.size) {
+        for (TaggedValue e : self->Values()) {
+            TaggedValue in_other = CallFunction(other.has_fn, other.set_obj, {CanonicalizeSetKey(e)});
+            if (HasPendingExc()) return TaggedValue::Undefined();
+            if (in_other.ToBoolean()) return TaggedValue::FromBoolean(false);
+        }
+        return TaggedValue::FromBoolean(true);
+    }
+    bool disjoint = true;
+    if (!ForEachSetRecordKey(other, [&](TaggedValue e) {
+        if (self->Has(e)) { disjoint = false; return false; }
+        return true;
+    })) return TaggedValue::Undefined();
+    return TaggedValue::FromBoolean(disjoint);
 }
 
 // Promise Intrinsics
@@ -5287,6 +5529,107 @@ static TaggedValue ArrayBuffer_slice(TaggedValue this_val, const std::vector<Tag
         new_ab->SetPrototype(Realm::Current()->GetArrayBufferPrototype());
     }
     return TaggedValue::FromHeapObject(new_ab);
+}
+
+static bool ToIndexValue(TaggedValue v, size_t& out) {
+    if (v.IsUndefined()) { out = 0; return true; }
+    if (v.IsSymbol() || v.IsBigInt()) {
+        SetTypeException("Cannot convert value to index");
+        return false;
+    }
+    double d = v.IsNumber() ? v.AsNumber() : v.ToDouble();
+    if (HasPendingExc()) return false;
+    if (std::isnan(d) || d == 0.0) { out = 0; return true; }
+    double int_val = std::isfinite(d) ? std::trunc(d) : d;
+    if (int_val < 0 || int_val > 9007199254740991.0) {
+        SetRangeException("Invalid array buffer length");
+        return false;
+    }
+    if (int_val > static_cast<double>(kMaxArrayBufferSize)) {
+        SetRangeException("Array buffer allocation failed");
+        return false;
+    }
+    out = static_cast<size_t>(int_val);
+    return true;
+}
+
+static JSArrayBuffer* RequireNonSharedAB(TaggedValue this_val, const char* name) {
+    if (!this_val.IsHeapObject() || !this_val.AsHeapObject()->IsArrayBuffer()) {
+        SetTypeException(std::string("Method ArrayBuffer.prototype.") + name + " called on incompatible receiver");
+        return nullptr;
+    }
+    auto* ab = static_cast<JSArrayBuffer*>(this_val.AsHeapObject());
+    if (ab->IsShared()) {
+        SetTypeException(std::string("Method ArrayBuffer.prototype.") + name + " called on SharedArrayBuffer");
+        return nullptr;
+    }
+    return ab;
+}
+
+static TaggedValue ArrayBuffer_resize(TaggedValue this_val, const std::vector<TaggedValue>& args) {
+    JSArrayBuffer* ab = RequireNonSharedAB(this_val, "resize");
+    if (!ab) return TaggedValue::Undefined();
+    if (!ab->IsGrowable()) {
+        SetTypeException("ArrayBuffer is not resizable");
+        return TaggedValue::Undefined();
+    }
+    size_t new_len = 0;
+    if (!ToIndexValue(args.empty() ? TaggedValue::Undefined() : args[0], new_len)) return TaggedValue::Undefined();
+    if (ab->IsDetached()) {
+        SetTypeException("Cannot resize a detached ArrayBuffer");
+        return TaggedValue::Undefined();
+    }
+    if (!ab->Resize(new_len)) {
+        SetRangeException("Invalid ArrayBuffer resize length");
+        return TaggedValue::Undefined();
+    }
+    return TaggedValue::Undefined();
+}
+
+static TaggedValue ArrayBuffer_transferImpl(TaggedValue this_val, const std::vector<TaggedValue>& args, bool preserve_resizable) {
+    const char* name = preserve_resizable ? "transfer" : "transferToFixedLength";
+    JSArrayBuffer* ab = RequireNonSharedAB(this_val, name);
+    if (!ab) return TaggedValue::Undefined();
+    size_t new_len = 0;
+    if (args.empty() || args[0].IsUndefined()) {
+        new_len = ab->ByteLength();
+    } else if (!ToIndexValue(args[0], new_len)) {
+        return TaggedValue::Undefined();
+    }
+    if (ab->IsDetached()) {
+        SetTypeException("Cannot transfer a detached ArrayBuffer");
+        return TaggedValue::Undefined();
+    }
+    Shape* root = Realm::Current() ? Realm::Current()->GetRootShape() : nullptr;
+    JSArrayBuffer* new_ab = nullptr;
+    if (preserve_resizable && ab->IsGrowable()) {
+        const size_t max_len = ab->MaxByteLength();
+        if (new_len > max_len) {
+            SetRangeException("Transferred length exceeds maxByteLength");
+            return TaggedValue::Undefined();
+        }
+        new_ab = AllocateRuntime<JSArrayBuffer>(new_len, max_len, false, root);
+        new_ab->SetGrowable(true);
+    } else {
+        new_ab = AllocateRuntime<JSArrayBuffer>(new_len, root);
+    }
+    if (Realm::Current() && Realm::Current()->GetArrayBufferPrototype()) {
+        new_ab->SetPrototype(Realm::Current()->GetArrayBufferPrototype());
+    }
+    size_t copy_len = std::min(ab->ByteLength(), new_len);
+    if (copy_len > 0 && ab->Data() && new_ab->Data()) {
+        std::memcpy(new_ab->Data(), ab->Data(), copy_len);
+    }
+    ab->Detach();
+    return TaggedValue::FromHeapObject(new_ab);
+}
+
+static TaggedValue ArrayBuffer_transfer(TaggedValue this_val, const std::vector<TaggedValue>& args) {
+    return ArrayBuffer_transferImpl(this_val, args, true);
+}
+
+static TaggedValue ArrayBuffer_transferToFixedLength(TaggedValue this_val, const std::vector<TaggedValue>& args) {
+    return ArrayBuffer_transferImpl(this_val, args, false);
 }
 
 static TaggedValue ArrayBuffer_isView(const std::vector<TaggedValue>& args) {
@@ -6452,8 +6795,8 @@ static TaggedValue Set_values(TaggedValue this_val, const std::vector<TaggedValu
 }
 
 static TaggedValue Set_entries(TaggedValue this_val, const std::vector<TaggedValue>&) {
-    auto* set = (this_val.IsHeapObject() && this_val.AsHeapObject()->IsSet())
-                ? static_cast<JSSet*>(this_val.AsHeapObject()) : nullptr;
+    JSSet* set = RequireSetReceiver(this_val, "entries");
+    if (!set) return TaggedValue::Undefined();
     auto idx_ptr = std::make_shared<size_t>(0);
     auto* iter_obj = AllocateRuntime<JSObject>(Realm::Current() ? Realm::Current()->GetRootShape() : nullptr);
     auto* next_fn = AllocateRuntime<JSNativeFunction>("next", [set, idx_ptr](const std::vector<TaggedValue>&) -> TaggedValue {
@@ -6998,10 +7341,10 @@ void Realm::InitializeIntrinsics(Heap& heap) {
     map_prototype_->SetNamedProperty("constructor", TaggedValue::FromHeapObject(map_ctor), next_shape_id_);
 
     // Set Prototype & Constructor
-    set_prototype_->SetNamedProperty("add", TaggedValue::FromHeapObject(make_native("add", &Set_add)), next_shape_id_);
-    set_prototype_->SetNamedProperty("has", TaggedValue::FromHeapObject(make_native("has", &Set_has)), next_shape_id_);
-    set_prototype_->SetNamedProperty("delete", TaggedValue::FromHeapObject(make_native("delete", &Set_delete)), next_shape_id_);
-    set_prototype_->SetNamedProperty("clear", TaggedValue::FromHeapObject(make_native("clear", &Set_clear)), next_shape_id_);
+    set_prototype_->SetNamedProperty("add", TaggedValue::FromHeapObject(make_native("add", &Set_add, 1)), next_shape_id_);
+    set_prototype_->SetNamedProperty("has", TaggedValue::FromHeapObject(make_native("has", &Set_has, 1)), next_shape_id_);
+    set_prototype_->SetNamedProperty("delete", TaggedValue::FromHeapObject(make_native("delete", &Set_delete, 1)), next_shape_id_);
+    set_prototype_->SetNamedProperty("clear", TaggedValue::FromHeapObject(make_native("clear", &Set_clear, 0)), next_shape_id_);
     auto* set_values = make_native("values", &Set_values);
     auto* set_keys = make_native("keys", &Set_values);
     auto* set_entries = make_native("entries", &Set_entries);
@@ -7009,10 +7352,26 @@ void Realm::InitializeIntrinsics(Heap& heap) {
     set_prototype_->SetNamedProperty("keys", TaggedValue::FromHeapObject(set_keys), next_shape_id_);
     set_prototype_->SetNamedProperty("entries", TaggedValue::FromHeapObject(set_entries), next_shape_id_);
     set_prototype_->SetNamedProperty("@@iterator", TaggedValue::FromHeapObject(set_values), next_shape_id_);
+    auto reg_set_method = [&](const char* name, auto fn) {
+        auto* nf = make_native(name, fn, 1);
+        set_prototype_->SetNamedProperty(name, TaggedValue::FromHeapObject(nf), next_shape_id_);
+        set_prototype_->SetOwnPropertyAttributes(name, PropertyAttributes::Writable | PropertyAttributes::Configurable);
+    };
+    reg_set_method("union", &Set_union);
+    reg_set_method("intersection", &Set_intersection);
+    reg_set_method("difference", &Set_difference);
+    reg_set_method("symmetricDifference", &Set_symmetricDifference);
+    reg_set_method("isSubsetOf", &Set_isSubsetOf);
+    reg_set_method("isSupersetOf", &Set_isSupersetOf);
+    reg_set_method("isDisjointFrom", &Set_isDisjointFrom);
     auto* set_ctor = make_native("Set", &Set_ctor);
     set_ctor->SetIsConstructor(true);
     set_ctor->SetNamedProperty("prototype", TaggedValue::FromHeapObject(set_prototype_), next_shape_id_);
     set_prototype_->SetNamedProperty("constructor", TaggedValue::FromHeapObject(set_ctor), next_shape_id_);
+    auto* set_species_get = heap.AllocateOld<JSNativeFunction>("get [Symbol.species]", [](TaggedValue this_val, const std::vector<TaggedValue>&) -> TaggedValue {
+        return this_val;
+    }, nullptr, 0);
+    set_ctor->SetAccessor("@@species", TaggedValue::FromHeapObject(set_species_get), TaggedValue::Undefined(), PropertyAttributes::Configurable);
 
     // Promise Prototype & Constructor
     promise_prototype_->SetNamedProperty("then", TaggedValue::FromHeapObject(make_native("then", &Promise_then)), next_shape_id_);
@@ -8234,23 +8593,66 @@ void Realm::InitializeIntrinsics(Heap& heap) {
     })), next_shape_id_);
 
     // ArrayBuffer Prototype & Constructor
-    array_buffer_prototype_->SetNamedProperty("slice", TaggedValue::FromHeapObject(make_native("slice", &ArrayBuffer_slice)), next_shape_id_);
+    array_buffer_prototype_->SetNamedProperty("slice", TaggedValue::FromHeapObject(make_native("slice", &ArrayBuffer_slice, 2)), next_shape_id_);
+    array_buffer_prototype_->SetNamedProperty("resize", TaggedValue::FromHeapObject(make_native("resize", &ArrayBuffer_resize, 1)), next_shape_id_);
+    array_buffer_prototype_->SetOwnPropertyAttributes("resize", PropertyAttributes::Writable | PropertyAttributes::Configurable);
+    array_buffer_prototype_->SetNamedProperty("transfer", TaggedValue::FromHeapObject(make_native("transfer", &ArrayBuffer_transfer, 0)), next_shape_id_);
+    array_buffer_prototype_->SetOwnPropertyAttributes("transfer", PropertyAttributes::Writable | PropertyAttributes::Configurable);
+    array_buffer_prototype_->SetNamedProperty("transferToFixedLength", TaggedValue::FromHeapObject(make_native("transferToFixedLength", &ArrayBuffer_transferToFixedLength, 0)), next_shape_id_);
+    array_buffer_prototype_->SetOwnPropertyAttributes("transferToFixedLength", PropertyAttributes::Writable | PropertyAttributes::Configurable);
     auto* ab_get_byteLength = make_native("get byteLength", [](TaggedValue this_val, const std::vector<TaggedValue>&) -> TaggedValue {
-        if (!this_val.IsHeapObject() || !this_val.AsHeapObject()->IsArrayBuffer()) {
+        if (!this_val.IsHeapObject() || !this_val.AsHeapObject()->IsArrayBuffer() ||
+            static_cast<JSArrayBuffer*>(this_val.AsHeapObject())->IsShared()) {
             SetTypeException("Method get ArrayBuffer.prototype.byteLength called on incompatible receiver");
             return TaggedValue::Undefined();
         }
         return TaggedValue::FromDouble(static_cast<double>(static_cast<JSArrayBuffer*>(this_val.AsHeapObject())->ByteLength()));
     });
     array_buffer_prototype_->SetAccessor("byteLength", TaggedValue::FromHeapObject(ab_get_byteLength), TaggedValue::Undefined(), PropertyAttributes::Configurable);
+    auto* ab_get_detached = make_native("get detached", [](TaggedValue this_val, const std::vector<TaggedValue>&) -> TaggedValue {
+        JSArrayBuffer* ab = RequireNonSharedAB(this_val, "get detached");
+        if (!ab) return TaggedValue::Undefined();
+        return TaggedValue::FromBoolean(ab->IsDetached());
+    });
+    array_buffer_prototype_->SetAccessor("detached", TaggedValue::FromHeapObject(ab_get_detached), TaggedValue::Undefined(), PropertyAttributes::Configurable);
+    auto* ab_get_resizable = make_native("get resizable", [](TaggedValue this_val, const std::vector<TaggedValue>&) -> TaggedValue {
+        JSArrayBuffer* ab = RequireNonSharedAB(this_val, "get resizable");
+        if (!ab) return TaggedValue::Undefined();
+        return TaggedValue::FromBoolean(ab->IsGrowable());
+    });
+    array_buffer_prototype_->SetAccessor("resizable", TaggedValue::FromHeapObject(ab_get_resizable), TaggedValue::Undefined(), PropertyAttributes::Configurable);
+    auto* ab_get_maxByteLength = make_native("get maxByteLength", [](TaggedValue this_val, const std::vector<TaggedValue>&) -> TaggedValue {
+        JSArrayBuffer* ab = RequireNonSharedAB(this_val, "get maxByteLength");
+        if (!ab) return TaggedValue::Undefined();
+        return TaggedValue::FromDouble(static_cast<double>(ab->MaxByteLength()));
+    });
+    array_buffer_prototype_->SetAccessor("maxByteLength", TaggedValue::FromHeapObject(ab_get_maxByteLength), TaggedValue::Undefined(), PropertyAttributes::Configurable);
 
     auto* array_buffer_ctor = make_native("ArrayBuffer", [](const std::vector<TaggedValue>& args) -> TaggedValue {
         size_t byte_length = 0;
-        if (!args.empty() && args[0].IsNumber()) {
-            double d = args[0].AsNumber();
-            if (d > 0) byte_length = static_cast<size_t>(d);
+        if (!args.empty() && !ToIndexValue(args[0], byte_length)) return TaggedValue::Undefined();
+        bool has_max = false;
+        size_t max_byte_length = 0;
+        if (args.size() > 1 && args[1].IsHeapObject() && (args[1].AsHeapObject()->IsJSObject() || args[1].AsHeapObject()->IsProxy())) {
+            TaggedValue max_val = GetProperty(args[1], "maxByteLength");
+            if (HasPendingExc()) return TaggedValue::Undefined();
+            if (!max_val.IsUndefined()) {
+                if (!ToIndexValue(max_val, max_byte_length)) return TaggedValue::Undefined();
+                if (max_byte_length < byte_length) {
+                    SetRangeException("maxByteLength must be >= byteLength");
+                    return TaggedValue::Undefined();
+                }
+                has_max = true;
+            }
         }
-        auto* ab = AllocateRuntime<JSArrayBuffer>(byte_length, Realm::Current() ? Realm::Current()->GetRootShape() : nullptr);
+        Shape* root = Realm::Current() ? Realm::Current()->GetRootShape() : nullptr;
+        JSArrayBuffer* ab = nullptr;
+        if (has_max) {
+            ab = AllocateRuntime<JSArrayBuffer>(byte_length, max_byte_length, false, root);
+            ab->SetGrowable(true);
+        } else {
+            ab = AllocateRuntime<JSArrayBuffer>(byte_length, root);
+        }
         if (Realm::Current() && Realm::Current()->GetArrayBufferPrototype()) {
             ab->SetPrototype(Realm::Current()->GetArrayBufferPrototype());
         }

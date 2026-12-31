@@ -106,8 +106,19 @@ public:
     bool IsDetached() const noexcept { return is_detached_; }
     bool IsShared() const noexcept { return is_shared_; }
     void SetShared(bool shared) noexcept { is_shared_ = shared; }
+    void SetGrowable(bool growable) noexcept { is_growable_ = growable; }
     bool IsGrowable() const noexcept { return is_growable_; }
     size_t MaxByteLength() const noexcept { return is_detached_ ? 0 : (is_growable_ ? max_byte_length_ : byte_length_); }
+
+    bool Resize(size_t new_byte_length) noexcept {
+        if (!is_growable_ || is_shared_ || is_detached_) return false;
+        if (new_byte_length > max_byte_length_) return false;
+        if (data_ && new_byte_length > byte_length_) {
+            std::memset(data_ + byte_length_, 0, new_byte_length - byte_length_);
+        }
+        byte_length_ = new_byte_length;
+        return true;
+    }
 
     bool Grow(size_t new_byte_length) noexcept {
         if (!is_growable_ || is_detached_) return false;
