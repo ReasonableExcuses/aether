@@ -335,7 +335,9 @@ private:
                     MajorGC();
                 } else if (young_bytes_allocated_ >= young_budget_) {
                     MinorGC();
-                    if ((budget_->TotalLimit() > 0 && (minor_gc_count_ % 10) == 0) || (minor_gc_count_ % 50) == 0) {
+                    if (budget_->TotalLimit() > 0 && (minor_gc_count_ % 10) == 0 &&
+                        (budget_->TotalLimit() <= 16 * 1024 * 1024 ||
+                         TotalAllocatedBytes() >= budget_->TotalLimit() / 2)) {
                         MajorGC();
                     }
                 }

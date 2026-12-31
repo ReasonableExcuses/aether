@@ -8,6 +8,7 @@ extern "C" uint64_t Aether_JIT_LdaGlobal(const uint64_t* name_cell);
 extern "C" uint64_t Aether_JIT_Call(uint64_t callee_raw, const uint64_t* args_ptr, uint32_t count);
 extern "C" uint64_t Aether_JIT_CallMethod(uint64_t callee_raw, uint64_t receiver_raw, const uint64_t* args_ptr, uint32_t count);
 extern "C" void* Aether_JIT_CurrentEnv();
+extern "C" uint64_t Aether_JIT_CurrentThis();
 extern "C" uint64_t Aether_JIT_TryPromoteTier2(const aether::BytecodeArray* bc);
 extern "C" uint64_t Aether_JIT_LdaCurrentContextSlot(uint32_t slot);
 extern "C" uint64_t Aether_JIT_LdaContextSlot(uint32_t depth, uint32_t slot);
@@ -85,6 +86,7 @@ bool BaselineJIT::CanCompile(const BytecodeArray& bytecode) {
             case Opcode::Debugger:
             case Opcode::CreateObject:
             case Opcode::CreateEmptyArrayLiteral:
+            case Opcode::LdaThis:
             case Opcode::Return:
                 break;
             case Opcode::LdaSmi:
@@ -205,6 +207,7 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
     // Pre-size FeedbackVector once so raw FeedbackSlot* addresses stay stable during execution.
     uint32_t max_ic_slot = 0;
     bool uses_cur_ctx_slot = false;
+    bool uses_lda_this = false;
     bool has_alloc_for_env = false;
     {
         const auto& scan_code = bytecode.Code();
@@ -215,6 +218,9 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
                 case Opcode::LdaCurrentContextSlot:
                     uses_cur_ctx_slot = true;
                     s += 2; break;
+                case Opcode::LdaThis:
+                    uses_lda_this = true;
+                    break;
                 case Opcode::CreateObject: case Opcode::CreateEmptyArrayLiteral:
                     has_alloc_for_env = true;
                     break;
@@ -261,9 +267,10 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
     const int32_t kFbInObjOff = static_cast<int32_t>(reinterpret_cast<const char*>(&dummy_fb->cached_in_object) - dummy_fb_buf);
 
     MacroAssembler masm;
-    // Reserve extra ascending arg buffer (64 bytes = up to 8 args) at top of frame, plus 8-byte OSR countdown slot.
-    size_t stack_frame_size = ((bytecode.RegisterCount() + 4) * 8 + 128 + 15) & ~static_cast<size_t>(15);
+    // Reserve extra ascending arg buffer (64 bytes = up to 8 args) at top of frame, plus 8-byte OSR countdown + 8-byte this slot.
+    size_t stack_frame_size = ((bytecode.RegisterCount() + 4) * 8 + 144 + 15) & ~static_cast<size_t>(15);
     const int32_t kOSRCounterOffset = -(56 + static_cast<int32_t>(stack_frame_size) - 8);
+    const int32_t kThisSlotOffset = -(56 + static_cast<int32_t>(stack_frame_size) - 16);
     const uint32_t kOSRBackedgeThreshold = 4096;
     JITLabel deopt_bailout_label, body_entry_label, self_entry_label;
     // Outer entry (called by BaselineJIT::Invoke): initializes R12 recursion budget & R13 env cache.
@@ -277,6 +284,17 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
         masm.CallReg(X86Reg::R10);
         masm.AddRspImm32(40);
         masm.MovRegReg(X86Reg::R13, X86Reg::RAX);
+        masm.MovRegReg(kJITArg0Reg, X86Reg::R14);
+        masm.MovRegReg(kJITArg1Reg, X86Reg::R15);
+    }
+    if (uses_lda_this) {
+        masm.MovRegReg(X86Reg::R14, kJITArg0Reg);
+        masm.MovRegReg(X86Reg::R15, kJITArg1Reg);
+        masm.SubRspImm32(40);
+        masm.MovRegImm64(X86Reg::R10, reinterpret_cast<uint64_t>(&Aether_JIT_CurrentThis));
+        masm.CallReg(X86Reg::R10);
+        masm.AddRspImm32(40);
+        masm.MovRegToMem(X86Reg::RBP, kThisSlotOffset, X86Reg::RAX);
         masm.MovRegReg(kJITArg0Reg, X86Reg::R14);
         masm.MovRegReg(kJITArg1Reg, X86Reg::R15);
     }
@@ -341,7 +359,7 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
                 case Opcode::TestNull: case Opcode::TestUndefined:
                 case Opcode::ToNumber: case Opcode::ToNumeric:
                 case Opcode::Inc: case Opcode::Dec: case Opcode::Debugger:
-                case Opcode::CreateObject: case Opcode::CreateEmptyArrayLiteral: case Opcode::Return:
+                case Opcode::CreateObject: case Opcode::CreateEmptyArrayLiteral: case Opcode::LdaThis: case Opcode::Return:
                     break;
                 case Opcode::LdaSmi: case Opcode::BitwiseAndSmi: case Opcode::BitwiseOrSmi: case Opcode::BitwiseXorSmi:
                     scan += 4; break;
@@ -464,6 +482,9 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
                 masm.MovRegToMem(X86Reg::RBP, GetRegisterOffset(dst), X86Reg::RAX);
                 break;
             }
+            case Opcode::LdaThis:
+                masm.MovMemToReg(X86Reg::RAX, X86Reg::RBP, kThisSlotOffset);
+                break;
             case Opcode::CreateObject: {
                 masm.SubRspImm32(40);
                 masm.MovRegImm64(X86Reg::R10, reinterpret_cast<uint64_t>(&Aether_JIT_CreateObject));
@@ -846,8 +867,9 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
                 }
                 masm.MovMemToReg(X86Reg::RAX, X86Reg::RBP, GetRegisterOffset(callee_reg));
 
-                // Fast path: direct native self-recursion check (GC-relocation safe!)
+                // Fast path: direct native self-recursion check (GC-relocation safe; skipped if LdaThis is used!)
                 JITLabel slow_call, call_done;
+                if (!uses_lda_this) {
                 masm.MovRegReg(X86Reg::RCX, X86Reg::RAX);
                 masm.ShrRegImm8(X86Reg::RCX, 48);
                 masm.CmpRegImm32(X86Reg::RCX, 0x7FFA);
@@ -873,6 +895,7 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
                 masm.CallLabel(self_entry_label);
                 masm.AddRspImm32(40);
                 masm.Jmp(call_done);
+                }
 
                 // General fallback: C++ Aether_JIT_Call trampoline
                 masm.Bind(slow_call);

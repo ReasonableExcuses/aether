@@ -20,10 +20,15 @@ namespace aether {
 
 namespace {
 thread_local LexicalEnvironment* g_jit_current_env = nullptr;
+thread_local uint64_t g_jit_current_this = 0;
 } // namespace
 
 extern "C" void* Aether_JIT_CurrentEnv() {
     return g_jit_current_env;
+}
+
+extern "C" uint64_t Aether_JIT_CurrentThis() {
+    return g_jit_current_this;
 }
 
 extern "C" uint64_t Aether_JIT_TryPromoteTier2(const BytecodeArray* bc) {
@@ -1062,11 +1067,19 @@ TaggedValue Interpreter::ExecuteImpl(const BytecodeArray& bytecode, const std::v
     if (!Options::Get().interpreter_only) {
         struct JITEnvGuard {
             LexicalEnvironment* prev;
-            explicit JITEnvGuard(LexicalEnvironment* cur) : prev(g_jit_current_env) {
+            uint64_t prev_this;
+            explicit JITEnvGuard(LexicalEnvironment* cur, uint64_t this_raw)
+                : prev(g_jit_current_env), prev_this(g_jit_current_this) {
                 if (cur) g_jit_current_env = cur;
+                g_jit_current_this = this_raw;
             }
-            ~JITEnvGuard() { g_jit_current_env = prev; }
-        } jit_env_guard(env);
+            ~JITEnvGuard() {
+                g_jit_current_env = prev;
+                g_jit_current_this = prev_this;
+            }
+        } jit_env_guard(env, (!bytecode.IsStrict() && (this_val.IsUndefined() || this_val.IsNull()) && Realm::Current() && Realm::Current()->GetGlobalObject())
+            ? TaggedValue::FromHeapObject(Realm::Current()->GetGlobalObject()).RawBits()
+            : this_val.RawBits());
         // 1. Direct dispatch to Tier 2 Optimizing JIT if already compiled
         if (auto t2 = bytecode.GetTier2SharedCode()) {
             TaggedValue res = BaselineJIT::Invoke(*t2, args.empty() ? nullptr : args.data(), static_cast<uint32_t>(args.size()));

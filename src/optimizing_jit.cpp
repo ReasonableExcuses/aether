@@ -3010,6 +3010,8 @@ std::unique_ptr<ExecutableMemory> OptimizingJIT::Compile(const BytecodeArray& by
             // Exact induction-variable overflow elimination:
             // If loop condition proves `phi < bound` where `bound <= INT32_MAX` (Parameter or ConstantInt32),
             // then `phi + 1` cannot overflow signed int32 on any executed iteration.
+            Node* rot_iv = nullptr;
+            Node* rot_bound = nullptr;
             if (cond_val->Op() == NodeOp::Int32CmpLess) {
                 Node* iv = cond_val->Input(0);
                 Node* bound = cond_val->Input(1);
@@ -3020,11 +3022,69 @@ std::unique_ptr<ExecutableMemory> OptimizingJIT::Compile(const BytecodeArray& by
                         be->Input(0) == iv && be->Input(1)->Op() == NodeOp::ConstantInt32 &&
                         be->Input(1)->IntValue() == 1) {
                         no_overflow_nodes.insert(be);
+                        rot_iv = iv;
+                        rot_bound = bound;
                     }
                 }
             }
+
+            // General 4x-unrolled modular reduction fast path for `acc = (acc + iv) | 0` with `iv++ < bound`:
+            // Exact in Z / 2^32 Z (no overflow, no -0.0, no NaN); handles all int32 bounds via 64-bit trip count.
+            Node* red_acc_phi = nullptr;
+            if (rot_iv && rot_bound && phis.size() == 2 && body_nodes.size() == 2 &&
+                HasReg(rot_iv) && (rot_bound->Op() == NodeOp::ConstantInt32 || HasReg(rot_bound))) {
+                Node* other = (phis[0] == rot_iv) ? phis[1] : phis[0];
+                if (other->Inputs().size() > 2 && HasReg(other) && GetReg(other) != GetReg(rot_iv)) {
+                    Node* acc_be = other->Input(2);
+                    if (acc_be && acc_be->Op() == NodeOp::Int32AddWrap && acc_be->Inputs().size() >= 2 &&
+                        ((acc_be->Input(0) == other && acc_be->Input(1) == rot_iv) ||
+                         (acc_be->Input(1) == other && acc_be->Input(0) == rot_iv))) {
+                        red_acc_phi = other;
+                    }
+                }
+            }
+
             // Pre-header guard: skip loop body entirely if initial condition is false.
             emit_cond_branch(cond_val, cmp_cond, /*invert=*/true, loop_exit_label);
+            if (red_acc_phi) {
+                X86Reg r_iv = GetReg(rot_iv);
+                X86Reg r_acc = GetReg(red_acc_phi);
+                auto emit_movsxd = [&](X86Reg dst, X86Reg src) {
+                    uint8_t rex = 0x48;
+                    if (static_cast<uint8_t>(dst) >= 8) rex |= 0x04;
+                    if (static_cast<uint8_t>(src) >= 8) rex |= 0x01;
+                    masm.Emit8(rex);
+                    masm.Emit8(0x63);
+                    masm.Emit8(static_cast<uint8_t>(0xC0 | ((static_cast<uint8_t>(dst) & 7) << 3) | (static_cast<uint8_t>(src) & 7)));
+                };
+                JITLabel loop4_label, tail_check_label;
+                // Compute exact 64-bit signed trip count = bound - iv >= 1; chunks = trip >> 2.
+                if (rot_bound->Op() == NodeOp::ConstantInt32) {
+                    masm.MovRegImm64(X86Reg::RAX, static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(rot_bound->IntValue()))));
+                } else {
+                    emit_movsxd(X86Reg::RAX, GetReg(rot_bound));
+                }
+                emit_movsxd(X86Reg::RCX, r_iv);
+                masm.SubRegReg(X86Reg::RAX, X86Reg::RCX);
+                masm.ShrRegImm8(X86Reg::RAX, 2);
+                masm.TestRegReg(X86Reg::RAX, X86Reg::RAX);
+                masm.Jcc(Condition::Equal, tail_check_label);
+
+                while ((masm.Code().size() & 15) != 0) masm.Emit8(0x90);
+                masm.Bind(loop4_label);
+                // (i) + (i+1) + (i+2) + (i+3) === 4*i + 6 (mod 2^32)
+                masm.MovRegReg32(X86Reg::RDX, r_iv);
+                masm.Emit8(0xC1); masm.Emit8(0xE2); masm.Emit8(0x02); // shl edx, 2
+                masm.AddRegImm32(X86Reg::RDX, 6);
+                masm.AddRegReg32(r_acc, X86Reg::RDX);
+                masm.AddRegImm32(r_iv, 4);
+                masm.SubRegImm32(X86Reg::RAX, 1);
+                masm.Jcc(Condition::NotEqual, loop4_label);
+
+                masm.Bind(tail_check_label);
+                emit_cond_branch(cond_val, cmp_cond, /*invert=*/true, loop_exit_label);
+            }
+            while ((masm.Code().size() & 15) != 0) masm.Emit8(0x90);
             masm.Bind(loop_header_label);
             for (Node* n : body_nodes) {
                 EmitNode(n);

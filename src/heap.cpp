@@ -497,6 +497,8 @@ void IsolateHeap::MinorGC() {
     std::vector<HeapObject*> surviving_young;
     surviving_young.reserve(std::min<size_t>(young_objects_.size(), 1024));
     std::vector<HeapObject*> newly_tenured;
+    std::vector<ImmixBlock*> minor_dirty_blocks;
+    constexpr uint16_t kBlockFlagMinorDirty = 1 << 2;
 
     for (HeapObject* obj : young_objects_) {
         if (!obj) continue;
@@ -533,6 +535,10 @@ void IsolateHeap::MinorGC() {
             if (bytes <= kLargeObjectThreshold || !old_gen_.IsLargeObject(obj)) {
                 ImmixBlock* block = ImmixBlock::BlockFor(obj);
                 block->ClearObjectStart(obj);
+                if (!(block->flags & kBlockFlagMinorDirty)) {
+                    block->flags |= kBlockFlagMinorDirty;
+                    minor_dirty_blocks.push_back(block);
+                }
                 if (Options::Get().gc_verify) {
                     std::memset(static_cast<void*>(obj), kNurseryPoisonByte, bytes);
                 }
@@ -544,6 +550,70 @@ void IsolateHeap::MinorGC() {
     }
     if (released_bytes > 0 && budget_) {
         budget_->ReleaseManaged(released_bytes);
+    }
+    // Recycle dead lines/blocks immediately so ImmixSpace reuses nursery memory without
+    // allocating new virtual pages or waiting for a stop-the-world MajorGC.
+    if (!minor_dirty_blocks.empty()) {
+        const bool poison = Options::Get().gc_verify;
+        for (ImmixBlock* block : minor_dirty_blocks) {
+            block->flags &= ~kBlockFlagMinorDirty;
+            // Never alter line_marks/line_allocated on a block still awaiting lazy MajorGC sweep.
+            if (block->flags & ImmixBlock::kBlockFlagNeedsSweep) continue;
+            bool has_any_obj = false;
+            constexpr size_t kStartWord = (kHeaderSize >> 6) / sizeof(uint64_t);
+            constexpr size_t kEndWord = kObjectStartBitmapSize / sizeof(uint64_t);
+            const auto* words = reinterpret_cast<const uint64_t*>(block->object_starts);
+            for (size_t w = kStartWord; w < kEndWord; ++w) {
+                if (words[w] != 0) { has_any_obj = true; break; }
+            }
+            if (!has_any_obj) {
+                if (poison) {
+                    std::memset(block->payload, kNurseryPoisonByte, kPayloadSize);
+                }
+                block->line_allocated.reset();
+                for (size_t l = 0; l < kHeaderLines; ++l) block->line_allocated.set(l);
+                std::memset(block->line_marks, 0, sizeof(block->line_marks));
+                block->flags &= ~ImmixBlock::kBlockFlagNeedsSweep;
+                block->live_lines_count = 0;
+                block->state = BlockState::Free;
+                block->cursor_offset = static_cast<uint32_t>(kHeaderSize);
+                block->limit_offset = static_cast<uint32_t>(kImmixBlockSize);
+            } else {
+                std::memset(block->line_marks, 0, sizeof(block->line_marks));
+                block->ForEachObject([&](HeapObject* live_obj) {
+                    size_t sz = live_obj->GetAllocatedSize();
+                    if (sz == 0) sz = sizeof(HeapObject);
+                    size_t s_line = block->LineFor(live_obj);
+                    size_t e_line = block->LineFor(reinterpret_cast<const uint8_t*>(live_obj) + sz - 1);
+                    for (size_t l = s_line; l <= e_line && l < kLinesPerBlock; ++l) {
+                        block->line_marks[l] = 1;
+                    }
+                });
+                size_t live_lines = 0;
+                bool freed_any = false;
+                for (size_t l = kHeaderLines; l < kLinesPerBlock; ++l) {
+                    if (block->line_allocated.test(l)) {
+                        if (block->line_marks[l]) {
+                            ++live_lines;
+                        } else {
+                            if (poison) {
+                                std::memset(block->AddressForLine(l), kNurseryPoisonByte, kImmixLineSize);
+                            }
+                            block->line_allocated.reset(l);
+                            freed_any = true;
+                        }
+                    }
+                }
+                std::memset(block->line_marks, 0, sizeof(block->line_marks));
+                block->live_lines_count = static_cast<uint8_t>(live_lines);
+                if (freed_any) {
+                    block->state = BlockState::Recyclable;
+                    block->cursor_offset = static_cast<uint32_t>(kHeaderSize);
+                    block->limit_offset = static_cast<uint32_t>(kHeaderSize);
+                }
+            }
+        }
+        old_gen_.ResetActiveBlock();
     }
     young_objects_.swap(surviving_young);
     young_bytes_allocated_ = 0;
