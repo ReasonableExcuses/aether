@@ -735,6 +735,19 @@ TaggedValue Interpreter::ToPrimitive(TaggedValue input, const char* hint) {
 }
 
 TaggedValue Interpreter::ToStringOp(TaggedValue val) {
+    if (AETHER_LIKELY(val.IsSmi())) {
+        char buf[16];
+        int32_t v = val.AsSmi();
+        uint32_t uv = (v < 0) ? (0U - static_cast<uint32_t>(v)) : static_cast<uint32_t>(v);
+        char* p = buf + sizeof(buf);
+        do {
+            *--p = static_cast<char>('0' + (uv % 10));
+            uv /= 10;
+        } while (uv != 0);
+        if (v < 0) *--p = '-';
+        return PublishResult(TaggedValue::FromHeapObject(
+            AllocateRuntime<JSString>(std::string_view(p, static_cast<size_t>((buf + sizeof(buf)) - p)))));
+    }
     HandleScope roots(ExecutionHeap());
     roots.CreateHandle(val);
     if (val.IsHeapObject()) {
@@ -3945,6 +3958,41 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
                 pc += 2;
 
                 TaggedValue obj_val = frame.GetRegister(obj_reg);
+                // Ultra-fast monomorphic JSObject IC hit before string lookup or exotic type checks.
+                if (AETHER_LIKELY(obj_val.IsHeapObject())) {
+                    HeapObject* ho = obj_val.AsHeapObject();
+                    if (AETHER_LIKELY(ho->GetType() == HeapObjectType::JSObject)) {
+                        JSObject* js_obj = static_cast<JSObject*>(ho);
+                        FeedbackSlot& ic_slot = bytecode.GetFeedbackVector().GetSlotFast(slot_id);
+                        Shape* obj_shape = js_obj->GetShape();
+                        if (AETHER_LIKELY(ic_slot.state == FeedbackSlot::State::Monomorphic &&
+                                          ic_slot.cached_shape == obj_shape &&
+                                          !js_obj->IsFrozen() && js_obj->IsExtensible())) {
+                            if (AETHER_LIKELY(ic_slot.target_shape == nullptr)) {
+                                js_obj->SetFastSlot(ic_slot.cached_slot, ic_slot.cached_in_object, acc_);
+                                break;
+                            }
+                            if (AETHER_LIKELY(!js_obj->GetExtraData())) {
+                                JSObject* proto = js_obj->GetPrototype();
+                                const bool clean_proto = !proto || (!proto->GetPrototype() && proto->AccessorCount() == 0);
+                                if (AETHER_LIKELY(clean_proto)) {
+                                    if (AETHER_LIKELY(ic_slot.cached_in_object)) {
+                                        js_obj->SetFastSlot(ic_slot.cached_slot, true, acc_);
+                                        js_obj->SetShape(ic_slot.target_shape);
+                                        break;
+                                    }
+                                    js_obj->PrepareFastSlot(ic_slot.cached_slot, false);
+                                    js_obj->GetOutOfLineSlots()->Set(ic_slot.cached_slot - Shape::kDefaultInObjectProperties, acc_);
+                                    if (AETHER_UNLIKELY(js_obj->IsOld() && acc_.IsHeapObject())) {
+                                        RecordWriteBarrier(js_obj, acc_);
+                                    }
+                                    js_obj->SetShape(ic_slot.target_shape);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
                 TaggedValue prop_name_val = bytecode.Constants()[name_idx];
                 assert(prop_name_val.IsHeapObject() && prop_name_val.AsHeapObject()->IsString());
                 std::string fallback_prop_str;
@@ -4702,8 +4750,10 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
             }
             case Opcode::CreateObject: {
                 auto* obj = AllocateRuntime<JSObject>(GetRootShape());
-                if (Realm::Current() && Realm::Current()->GetObjectPrototype()) {
-                    obj->SetPrototype(Realm::Current()->GetObjectPrototype());
+                if (Realm* realm = Realm::Current()) {
+                    if (JSObject* obj_proto = realm->GetObjectPrototype()) {
+                        obj->SetPrototype(obj_proto);
+                    }
                 }
                 acc_ = TaggedValue::FromHeapObject(obj);
                 break;

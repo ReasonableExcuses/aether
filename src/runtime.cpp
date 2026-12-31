@@ -1760,11 +1760,65 @@ static TaggedValue Array_join(TaggedValue this_val, const std::vector<TaggedValu
     JSObject* obj = ToObject(this_val);
     if (!obj) return TaggedValue::Undefined();
     std::string sep = (args.size() > 0 && !args[0].IsUndefined()) ? args[0].ToString() : ",";
-    uint64_t len = obj->IsArray() ? static_cast<JSArray*>(obj)->Length() : ToLength(obj->GetNamedProperty("length"));
+    if (obj->IsArray()) {
+        auto* arr = static_cast<JSArray*>(obj);
+        const size_t len = arr->Length();
+        if (len == 0) return TaggedValue::FromHeapObject(AllocateRuntime<JSString>(""));
+        // Fast path: flat Latin1/ASCII string array with precomputed exact reserve & zero per-element std::string allocs.
+        bool all_flat_str = true;
+        size_t total_bytes = (len > 1) ? (len - 1) * sep.size() : 0;
+        for (size_t i = 0; i < len; ++i) {
+            TaggedValue el = arr->GetElement(i);
+            if (el.IsUndefined() || el.IsNull()) continue;
+            if (el.IsHeapObject() && el.AsHeapObject()->IsString()) {
+                auto* s = static_cast<JSString*>(el.AsHeapObject());
+                if (s->Kind() == StringKind::FlatLatin1) {
+                    const size_t slen = s->Length();
+                    bool ascii_ok = true;
+                    if (slen > 0 && s->GetPayload()) {
+                        const uint8_t* p = s->GetPayload()->data();
+                        for (size_t k = 0; k < slen; ++k) {
+                            if (p[k] >= 0x80) { ascii_ok = false; break; }
+                        }
+                    }
+                    if (ascii_ok) {
+                        total_bytes += slen;
+                        continue;
+                    }
+                }
+            }
+            all_flat_str = false;
+            break;
+        }
+        std::string res;
+        res.reserve(total_bytes > 0 ? total_bytes : len * (sep.size() + 4));
+        if (all_flat_str) {
+            for (size_t i = 0; i < len; ++i) {
+                if (i > 0 && !sep.empty()) res.append(sep);
+                TaggedValue el = arr->GetElement(i);
+                if (el.IsHeapObject() && el.AsHeapObject()->IsString()) {
+                    auto* s = static_cast<JSString*>(el.AsHeapObject());
+                    if (s->Length() > 0 && s->GetPayload()) {
+                        res.append(reinterpret_cast<const char*>(s->GetPayload()->data()), s->Length());
+                    }
+                }
+            }
+            return TaggedValue::FromHeapObject(AllocateRuntime<JSString>(res));
+        }
+        for (size_t i = 0; i < len; ++i) {
+            if (i > 0) res += sep;
+            TaggedValue el = arr->GetElement(i);
+            if (!el.IsUndefined() && !el.IsNull()) {
+                res += el.ToString();
+            }
+        }
+        return TaggedValue::FromHeapObject(AllocateRuntime<JSString>(res));
+    }
+    uint64_t len = ToLength(obj->GetNamedProperty("length"));
     std::string res;
     for (uint64_t i = 0; i < len; ++i) {
         if (i > 0) res += sep;
-        TaggedValue el = obj->IsArray() ? static_cast<JSArray*>(obj)->GetElement(static_cast<size_t>(i)) : GetProperty(TaggedValue::FromHeapObject(obj), std::to_string(i));
+        TaggedValue el = GetProperty(TaggedValue::FromHeapObject(obj), std::to_string(i));
         if (!el.IsUndefined() && !el.IsNull()) {
             res += el.ToString();
         }

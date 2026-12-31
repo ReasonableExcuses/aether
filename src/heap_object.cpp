@@ -422,6 +422,23 @@ JSString* JSString::Concat(JSString* left, JSString* right) {
 
     uint32_t total_len = static_cast<uint32_t>(total);
     if (total_len <= 14 && left->IsLatin1() && right->IsLatin1()) {
+        char stack_buf[16];
+        bool all_ascii = true;
+        for (uint32_t i = 0; i < left->length_; ++i) {
+            uint16_t c = left->CharCodeAt(i);
+            if (c >= 0x80) { all_ascii = false; break; }
+            stack_buf[i] = static_cast<char>(c);
+        }
+        if (all_ascii) {
+            for (uint32_t i = 0; i < right->length_; ++i) {
+                uint16_t c = right->CharCodeAt(i);
+                if (c >= 0x80) { all_ascii = false; break; }
+                stack_buf[left->length_ + i] = static_cast<char>(c);
+            }
+        }
+        if (all_ascii) {
+            return AllocateRuntime<JSString>(std::string_view(stack_buf, total_len));
+        }
         ByteArray* ba = AllocateRuntimeByteArrayFor(nullptr, total_len + 1);
         uint8_t* dst = ba->data();
         for (uint32_t i = 0; i < left->length_; ++i) dst[i] = static_cast<uint8_t>(left->CharCodeAt(i));
@@ -436,10 +453,13 @@ JSString* JSString::Concat(JSString* left, JSString* right) {
         return res;
     }
 
-    if (left->depth_ >= kMaxConsDepth) {
+    // FlattenToLatin1 / FlattenToUtf16 are iterative, so a deeper cons threshold avoids
+    // quadratic repeated flattening on loops like `s += "x"` while staying within uint8_t depth.
+    constexpr uint8_t kConsFlattenDepth = 250;
+    if (left->depth_ >= kConsFlattenDepth) {
         left->EnsureFlat();
     }
-    if (right->depth_ >= kMaxConsDepth) {
+    if (right->depth_ >= kConsFlattenDepth) {
         right->EnsureFlat();
     }
 

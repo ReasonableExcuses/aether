@@ -620,30 +620,34 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
                 masm.MovzxByteMemToReg(X86Reg::R8, X86Reg::RCX, kTypeOffset);
                 masm.CmpRegImm32(X86Reg::R8, static_cast<int32_t>(HeapObjectType::JSObject));
                 masm.Jcc(Condition::NotEqual, slow_store);
-                // Check !IsOld() && !IsFrozen() && IsExtensible() in a single load+mask+cmp
+                // Check !IsFrozen() && IsExtensible() (wait: allow old objects too for non-HeapObject overwrites!)
                 masm.MovMemToReg(X86Reg::R8, X86Reg::RCX, kGCMetaOffset);
-                constexpr uint32_t kStoreMetaMask = HeapObject::kOldGenBit | HeapObject::kFrozenBit | HeapObject::kExtensibleBit;
-                masm.AndRegImm32(X86Reg::R8, kStoreMetaMask);
+                constexpr uint32_t kFrozenExtMask = HeapObject::kFrozenBit | HeapObject::kExtensibleBit;
+                masm.AndRegImm32(X86Reg::R8, kFrozenExtMask);
                 masm.CmpRegImm32(X86Reg::R8, static_cast<int32_t>(HeapObject::kExtensibleBit));
                 masm.Jcc(Condition::NotEqual, slow_store);
-                // Check FeedbackSlot state == Monomorphic && cached_in_object == 1 && shape match
+                // Check FeedbackSlot state == Monomorphic && shape match
                 masm.MovRegImm64(X86Reg::R9, reinterpret_cast<uint64_t>(fb_ptr));
                 masm.MovzxByteMemToReg(X86Reg::R8, X86Reg::R9, kFbStateOff);
                 masm.CmpRegImm32(X86Reg::R8, static_cast<int32_t>(FeedbackSlot::State::Monomorphic));
-                masm.Jcc(Condition::NotEqual, slow_store);
-                masm.MovzxByteMemToReg(X86Reg::R8, X86Reg::R9, kFbInObjOff);
-                masm.CmpRegImm32(X86Reg::R8, 1);
                 masm.Jcc(Condition::NotEqual, slow_store);
                 masm.MovMemToReg(X86Reg::R8, X86Reg::R9, kFbShapeOff);
                 masm.MovMemToReg(X86Reg::RDX, X86Reg::RCX, kShapeOffset);
                 masm.CmpRegReg(X86Reg::R8, X86Reg::RDX);
                 masm.Jcc(Condition::NotEqual, slow_store);
-                // Distinguish overwrite (target_shape == nullptr) vs in-object transition (target_shape != nullptr)
+                // Distinguish overwrite (target_shape == nullptr) vs young in-object transition (target_shape != nullptr)
                 masm.MovMemToReg(X86Reg::RDX, X86Reg::R9, kFbTargetShapeOff);
                 masm.TestRegReg(X86Reg::RDX, X86Reg::RDX);
-                JITLabel check_ow_extra, do_inobj_write;
+                JITLabel check_ow_extra, do_inobj_write, do_ool_ow_write;
                 masm.Jcc(Condition::Equal, check_ow_extra);
-                // Transition: require extra_bits_ == 0 and clean depth-1 prototype (no accessors)
+                // Transition: require !IsOld(), cached_in_object == 1, extra_bits_ == 0, clean depth-1 prototype
+                masm.MovMemToReg(X86Reg::R8, X86Reg::RCX, kGCMetaOffset);
+                masm.AndRegImm32(X86Reg::R8, static_cast<uint32_t>(HeapObject::kOldGenBit));
+                masm.TestRegReg(X86Reg::R8, X86Reg::R8);
+                masm.Jcc(Condition::NotEqual, slow_store);
+                masm.MovzxByteMemToReg(X86Reg::R8, X86Reg::R9, kFbInObjOff);
+                masm.CmpRegImm32(X86Reg::R8, 1);
+                masm.Jcc(Condition::NotEqual, slow_store);
                 masm.MovMemToReg(X86Reg::R8, X86Reg::RCX, kExtraBitsOffset);
                 masm.TestRegReg(X86Reg::R8, X86Reg::R8);
                 masm.Jcc(Condition::NotEqual, slow_store);
@@ -664,14 +668,29 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
                 masm.MovRegToMem(X86Reg::RCX, kShapeOffset, X86Reg::RDX);
                 masm.Jmp(do_inobj_write);
 
-                // Overwrite: reject ObjectExtraData (bit 0 == 0 && non-zero)
+                // Overwrite: reject ObjectExtraData (bit 0 == 0 && non-zero), and if old require !val.IsHeapObject()
                 masm.Bind(check_ow_extra);
+                masm.MovMemToReg(X86Reg::R8, X86Reg::RCX, kGCMetaOffset);
+                masm.AndRegImm32(X86Reg::R8, static_cast<uint32_t>(HeapObject::kOldGenBit));
+                JITLabel ow_wb_ok;
+                masm.TestRegReg(X86Reg::R8, X86Reg::R8);
+                masm.Jcc(Condition::Equal, ow_wb_ok);
+                masm.MovRegReg(X86Reg::R8, X86Reg::RAX);
+                masm.ShrRegImm8(X86Reg::R8, 48);
+                masm.CmpRegImm32(X86Reg::R8, 0x7FFA);
+                masm.Jcc(Condition::Equal, slow_store); // old->young barrier handled in C++
+                masm.Bind(ow_wb_ok);
                 masm.MovMemToReg(X86Reg::R8, X86Reg::RCX, kExtraBitsOffset);
                 masm.TestRegReg(X86Reg::R8, X86Reg::R8);
-                masm.Jcc(Condition::Equal, do_inobj_write);
+                JITLabel ow_extra_ok;
+                masm.Jcc(Condition::Equal, ow_extra_ok);
                 masm.AndRegImm32(X86Reg::R8, 1);
                 masm.CmpRegImm32(X86Reg::R8, 1);
                 masm.Jcc(Condition::NotEqual, slow_store);
+                masm.Bind(ow_extra_ok);
+                masm.MovzxByteMemToReg(X86Reg::R8, X86Reg::R9, kFbInObjOff);
+                masm.CmpRegImm32(X86Reg::R8, 1);
+                masm.Jcc(Condition::NotEqual, do_ool_ow_write);
 
                 masm.Bind(do_inobj_write);
                 masm.MovMemToReg(X86Reg::R8, X86Reg::R9, kFbSlotOff);
@@ -683,6 +702,26 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
                 masm.Jmp(store_done);
                 masm.Bind(write_slot1);
                 masm.MovRegToMem(X86Reg::RCX, kInObjOffset + 8, X86Reg::RAX);
+                masm.Jmp(store_done);
+
+                // Direct out-of-line FixedArray* overwrite (slot >= 2; zero C++ call, barrier already checked!)
+                masm.Bind(do_ool_ow_write);
+                masm.MovMemToReg(X86Reg::RDX, X86Reg::RCX, kExtraBitsOffset);
+                masm.TestRegReg(X86Reg::RDX, X86Reg::RDX);
+                masm.Jcc(Condition::Equal, slow_store);
+                masm.MovRegImm64(X86Reg::R8, ~1ULL);
+                masm.AndRegReg(X86Reg::RDX, X86Reg::R8);
+                masm.MovMemToReg(X86Reg::R8, X86Reg::R9, kFbSlotOff);
+                masm.SubRegImm32(X86Reg::R8, static_cast<int32_t>(Shape::kDefaultInObjectProperties));
+                masm.CmpRegImm32(X86Reg::R8, 0);
+                masm.Jcc(Condition::Less, slow_store);
+                masm.MovMemToReg(X86Reg::R11, X86Reg::RDX, static_cast<int32_t>(sizeof(HeapObject)));
+                masm.AndRegImm32(X86Reg::R11, 0x7FFFFFFF);
+                masm.CmpRegReg32(X86Reg::R8, X86Reg::R11);
+                masm.Jcc(Condition::AboveOrEqual, slow_store);
+                masm.ShlRegImm8(X86Reg::R8, 3);
+                masm.AddRegReg(X86Reg::RDX, X86Reg::R8);
+                masm.MovRegToMem(X86Reg::RDX, static_cast<int32_t>(FixedArray::kHeaderSize), X86Reg::RAX);
                 masm.Jmp(store_done);
 
                 masm.Bind(slow_store);
@@ -1014,33 +1053,47 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
             case Opcode::Div: {
                 uint8_t reg = code[pc++];
                 pc += 2;
+                JITLabel not_both_smi, done_div;
                 masm.MovMemToReg(X86Reg::RCX, X86Reg::RBP, GetRegisterOffset(reg));
-                masm.TestSmiAndBranchIfNot(X86Reg::RAX, deopt_bailout_label);
-                masm.TestSmiAndBranchIfNot(X86Reg::RCX, deopt_bailout_label);
+                masm.TestSmiAndBranchIfNot(X86Reg::RAX, not_both_smi);
+                masm.TestSmiAndBranchIfNot(X86Reg::RCX, not_both_smi);
                 masm.Movsxd(X86Reg::RDX, X86Reg::RCX);
                 masm.CmpRegImm32(X86Reg::RDX, 0);
-                masm.Jcc(Condition::Equal, deopt_bailout_label);
-                masm.Movsxd(X86Reg::RAX, X86Reg::RAX);
+                masm.Jcc(Condition::Equal, not_both_smi);
+                masm.Movsxd(X86Reg::R8, X86Reg::RAX);
                 // In ECMAScript, 0 / negative produces -0.0, which cannot be represented as Smi
-                masm.CmpRegImm32(X86Reg::RAX, 0);
+                masm.CmpRegImm32(X86Reg::R8, 0);
                 JITLabel not_zero_div;
                 masm.Jcc(Condition::NotEqual, not_zero_div);
                 masm.CmpRegImm32(X86Reg::RDX, 0);
-                masm.Jcc(Condition::Less, deopt_bailout_label);
+                masm.Jcc(Condition::Less, not_both_smi);
                 masm.Bind(not_zero_div);
-                masm.CmpRegImm32(X86Reg::RAX, static_cast<int32_t>(0x80000000));
+                masm.CmpRegImm32(X86Reg::R8, static_cast<int32_t>(0x80000000));
                 JITLabel not_min;
                 masm.Jcc(Condition::NotEqual, not_min);
                 masm.CmpRegImm32(X86Reg::RDX, -1);
-                masm.Jcc(Condition::Equal, deopt_bailout_label);
+                masm.Jcc(Condition::Equal, not_both_smi);
                 masm.Bind(not_min);
+                masm.MovRegReg(X86Reg::R9, X86Reg::RAX); // preserve original lhs in case remainder != 0
+                masm.MovRegReg(X86Reg::RAX, X86Reg::R8);
                 masm.Cdq();
                 masm.IdivReg32(X86Reg::RCX);
                 masm.CmpRegImm32(X86Reg::RDX, 0);
-                masm.Jcc(Condition::NotEqual, deopt_bailout_label);
+                JITLabel exact_div;
+                masm.Jcc(Condition::Equal, exact_div);
+                masm.MovRegReg(X86Reg::RAX, X86Reg::R9);
+                masm.Jmp(not_both_smi);
+                masm.Bind(exact_div);
                 masm.MovRegReg32(X86Reg::RAX, X86Reg::RAX);
                 masm.MovRegImm64(X86Reg::RCX, TaggedValue::kTagSmi);
                 masm.OrRegReg(X86Reg::RAX, X86Reg::RCX);
+                masm.Jmp(done_div);
+                masm.Bind(not_both_smi);
+                EmitLoadAsDouble(masm, 0, X86Reg::RAX, deopt_bailout_label);
+                EmitLoadAsDouble(masm, 1, X86Reg::RCX, deopt_bailout_label);
+                masm.Divsd(0, 1);
+                EmitBoxDouble(masm);
+                masm.Bind(done_div);
                 break;
             }
             case Opcode::Mod: {
