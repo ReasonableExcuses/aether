@@ -83,10 +83,9 @@ extern "C" uint64_t Aether_JIT_CheckCleanProtoForKeys(const BytecodeArray* bc, c
             std::string fallback;
             std::string_view key = GetStringViewOrUtf8(static_cast<JSString*>(nv.AsHeapObject()), fallback);
             if (proto->HasAccessor(key)) return 0;
-            if (Shape* sh = proto->GetShape()) {
-                if (const auto* desc = sh->LookupProperty(key)) {
-                    if (!(desc->attributes & PropertyAttributes::Writable)) return 0;
-                }
+            if (proto->HasOwnProperty(key) &&
+                (proto->IsFrozen() || !(proto->GetOwnPropertyAttributes(key) & PropertyAttributes::Writable))) {
+                return 0;
             }
         }
         proto = proto->GetPrototype();
@@ -247,15 +246,13 @@ extern "C" uint64_t Aether_JIT_StaNamed(const BytecodeArray* bc, uint64_t obj_ra
             if (!nv.IsHeapObject() || !nv.AsHeapObject()->IsString()) return false;
             std::string fb;
             std::string_view k = GetStringViewOrUtf8(static_cast<JSString*>(nv.AsHeapObject()), fb);
-            if (p1s) {
-                if (const auto* d = p1s->LookupProperty(k)) {
-                    if (!(d->attributes & PropertyAttributes::Writable)) return false;
-                }
+            if (p1s && proto->HasOwnProperty(k) &&
+                (proto->IsFrozen() || !(proto->GetOwnPropertyAttributes(k) & PropertyAttributes::Writable))) {
+                return false;
             }
-            if (p2s) {
-                if (const auto* d = p2s->LookupProperty(k)) {
-                    if (!(d->attributes & PropertyAttributes::Writable)) return false;
-                }
+            if (p2s && grand->HasOwnProperty(k) &&
+                (grand->IsFrozen() || !(grand->GetOwnPropertyAttributes(k) & PropertyAttributes::Writable))) {
+                return false;
             }
         }
         entry.slot = &ic_slot;
