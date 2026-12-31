@@ -207,14 +207,39 @@ extern "C" uint64_t Aether_JIT_StaNamed(const BytecodeArray* bc, uint64_t obj_ra
     auto* js_obj = static_cast<JSObject*>(obj_val.AsHeapObject());
     FeedbackSlot& ic_slot = const_cast<BytecodeArray*>(bc)->GetFeedbackVector().GetSlotFast(slot_id);
     Shape* obj_shape = js_obj->GetShape();
+    auto is_clean_proto_for_transition = [&](JSObject* proto) -> bool {
+        if (!proto) return true;
+        if (proto->AccessorCount() != 0) return false;
+        JSObject* grand = proto->GetPrototype();
+        if (!grand) return true;
+        if (grand->GetPrototype() != nullptr || grand->AccessorCount() != 0) return false;
+        // Verify neither prototype defines a non-writable property for this key.
+        if (bc->Constants().size() > name_idx) {
+            TaggedValue nv = bc->Constants()[name_idx];
+            if (nv.IsHeapObject() && nv.AsHeapObject()->IsString()) {
+                std::string fb;
+                std::string_view k = GetStringViewOrUtf8(static_cast<JSString*>(nv.AsHeapObject()), fb);
+                if (Shape* s1 = proto->GetShape()) {
+                    if (const auto* d = s1->LookupProperty(k)) {
+                        if (!(d->attributes & PropertyAttributes::Writable)) return false;
+                    }
+                }
+                if (Shape* s2 = grand->GetShape()) {
+                    if (const auto* d = s2->LookupProperty(k)) {
+                        if (!(d->attributes & PropertyAttributes::Writable)) return false;
+                    }
+                }
+            }
+        }
+        return true;
+    };
     if (ic_slot.state == FeedbackSlot::State::Monomorphic && ic_slot.cached_shape == obj_shape &&
         !js_obj->IsFrozen() && js_obj->IsExtensible()) {
         if (!ic_slot.target_shape) {
             js_obj->SetFastSlot(ic_slot.cached_slot, ic_slot.cached_in_object, val);
             return 1;
         }
-        JSObject* proto = js_obj->GetPrototype();
-        const bool clean_proto = !proto || (!proto->GetPrototype() && proto->AccessorCount() == 0);
+        const bool clean_proto = is_clean_proto_for_transition(js_obj->GetPrototype());
         if (!js_obj->IsArray() && !js_obj->IsFunction() && clean_proto && !js_obj->GetExtraData()) {
             if (ic_slot.cached_in_object) {
                 js_obj->SetFastSlot(ic_slot.cached_slot, true, val);
@@ -6047,6 +6072,85 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
                     break;
                 }
 
+                // Fast path: invoke already-JIT-compiled user constructor directly with stack args (zero vector malloc / Execute() frame).
+                if (!Options::Get().interpreter_only && arg_count <= 8 &&
+                    ctor_val.IsHeapObject() && ctor_val.AsHeapObject()->IsUserFunction()) {
+                    auto* ctor_fn = static_cast<JSFunction*>(ctor_val.AsHeapObject());
+                    const BytecodeArray* ctor_bc = ctor_fn->GetBytecode();
+                    if (ctor_bc && !ctor_fn->IsArrow() && !ctor_fn->IsAsync() && !ctor_fn->IsGenerator() &&
+                        !ctor_fn->HasInstanceFields() && call_depth_ < kMaxCallDepth) {
+                        if (auto t1 = ctor_bc->GetTier1SharedCode()) {
+                            if (!ctor_fn->GetEnvironment() && frame.GetEnvironment()) {
+                                ctor_fn->SetEnvironment(frame.GetEnvironment());
+                            }
+                            TaggedValue stack_args[8];
+                            for (uint8_t i = 0; i < arg_count; ++i) {
+                                stack_args[i] = frame.GetRegister(static_cast<uint8_t>(args_start + i));
+                            }
+                            JSObject* proto = ctor_fn->GetOrCreateConstructorPrototype();
+                            auto* instance = AllocateRuntime<JSObject>(GetRootShape());
+                            if (proto != nullptr) {
+                                instance->SetPrototype(proto);
+                            } else if (Realm* realm = Realm::Current()) {
+                                if (JSObject* obj_proto = realm->GetObjectPrototype()) {
+                                    instance->SetPrototype(obj_proto);
+                                }
+                            }
+                            TaggedValue instance_val = TaggedValue::FromHeapObject(instance);
+                            HandleScope fast_roots(heap);
+                            fast_roots.CreateHandle(instance_val);
+                            for (uint8_t i = 0; i < arg_count; ++i) fast_roots.CreateHandle(stack_args[i]);
+                            TaggedValue prev_target = current_new_target_;
+                            LexicalEnvironment* prev_env = g_jit_current_env;
+                            uint64_t prev_this = g_jit_current_this;
+                            current_new_target_ = ctor_val;
+                            if (ctor_fn->GetEnvironment()) g_jit_current_env = ctor_fn->GetEnvironment();
+                            g_jit_current_this = instance_val.RawBits();
+                            ++call_depth_;
+                            TaggedValue ret = BaselineJIT::Invoke(*t1, arg_count ? stack_args : nullptr, arg_count);
+                            --call_depth_;
+                            g_jit_current_env = prev_env;
+                            g_jit_current_this = prev_this;
+                            current_new_target_ = prev_target;
+                            if (!ret.IsEmpty() && !has_pending_exception_) {
+                                acc_ = (ret.IsHeapObject() && ret.AsHeapObject()->IsJSObject()) ? ret : instance_val;
+                                break;
+                            }
+                            if (has_pending_exception_) {
+                                if (frame.HasExceptionHandler()) {
+                                    auto h = frame.PopExceptionHandler();
+                                    pc = h.target_pc;
+                                    frame.SetEnvironment(h.env);
+                                    acc_ = pending_exception_;
+                                    has_pending_exception_ = false;
+                                } else {
+                                    return pending_exception_;
+                                }
+                                break;
+                            }
+                            // Deopt fallback: re-execute on the exact same instance_val.
+                            std::vector<TaggedValue> fallback_args(stack_args, stack_args + arg_count);
+                            current_new_target_ = ctor_val;
+                            TaggedValue fb_ret = Execute(*ctor_bc, fallback_args, instance_val, ctor_fn->GetEnvironment());
+                            current_new_target_ = prev_target;
+                            if (has_pending_exception_) {
+                                if (frame.HasExceptionHandler()) {
+                                    auto h = frame.PopExceptionHandler();
+                                    pc = h.target_pc;
+                                    frame.SetEnvironment(h.env);
+                                    acc_ = pending_exception_;
+                                    has_pending_exception_ = false;
+                                } else {
+                                    return pending_exception_;
+                                }
+                            } else {
+                                acc_ = (fb_ret.IsHeapObject() && fb_ret.AsHeapObject()->IsJSObject()) ? fb_ret : instance_val;
+                            }
+                            break;
+                        }
+                    }
+                }
+
                 std::vector<TaggedValue> call_args;
                 call_args.reserve(arg_count);
                 for (uint8_t i = 0; i < arg_count; ++i) {
@@ -6175,6 +6279,51 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
 
                 TaggedValue callee_val = frame.GetRegister(callee_reg);
                 TaggedValue rec_this = frame.GetRegister(this_reg);
+                // Fast path: invoke already-JIT-compiled user method directly with stack args (zero vector malloc / Execute() frame).
+                if (!Options::Get().interpreter_only && arg_count <= 8 &&
+                    callee_val.IsHeapObject() && callee_val.AsHeapObject()->IsUserFunction() &&
+                    rec_this.IsHeapObject() && rec_this.AsHeapObject()->IsJSObject()) {
+                    auto* fn = static_cast<JSFunction*>(callee_val.AsHeapObject());
+                    const BytecodeArray* fn_bc = fn->GetBytecode();
+                    if (fn_bc && call_depth_ < kMaxCallDepth) {
+                        auto code_obj = fn_bc->GetTier2SharedCode();
+                        if (!code_obj) code_obj = fn_bc->GetTier1SharedCode();
+                        if (code_obj) {
+                            if (!fn->GetEnvironment() && frame.GetEnvironment()) {
+                                fn->SetEnvironment(frame.GetEnvironment());
+                            }
+                            TaggedValue stack_args[8];
+                            for (uint8_t i = 0; i < arg_count; ++i) {
+                                stack_args[i] = frame.GetRegister(static_cast<uint8_t>(args_start + i));
+                            }
+                            LexicalEnvironment* prev_env = g_jit_current_env;
+                            uint64_t prev_this = g_jit_current_this;
+                            if (fn->GetEnvironment()) g_jit_current_env = fn->GetEnvironment();
+                            g_jit_current_this = rec_this.RawBits();
+                            ++call_depth_;
+                            TaggedValue ret = BaselineJIT::Invoke(*code_obj, arg_count ? stack_args : nullptr, arg_count);
+                            --call_depth_;
+                            g_jit_current_env = prev_env;
+                            g_jit_current_this = prev_this;
+                            if (!ret.IsEmpty() && !has_pending_exception_) {
+                                acc_ = ret;
+                                break;
+                            }
+                            if (has_pending_exception_) {
+                                if (frame.HasExceptionHandler()) {
+                                    auto h = frame.PopExceptionHandler();
+                                    pc = h.target_pc;
+                                    frame.SetEnvironment(h.env);
+                                    acc_ = pending_exception_;
+                                    has_pending_exception_ = false;
+                                } else {
+                                    return pending_exception_;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
                 std::vector<TaggedValue> call_args;
                 call_args.reserve(arg_count);
                 for (uint8_t i = 0; i < arg_count; ++i) {
