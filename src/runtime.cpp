@@ -1177,9 +1177,89 @@ static bool SameValue(TaggedValue x, TaggedValue y) {
     return StrictEqualValues(x, y);
 }
 
+static bool ToIntegerOrInfinityChecked(TaggedValue v, double& out) {
+    if (v.IsSmi()) {
+        out = static_cast<double>(v.AsSmi());
+        return true;
+    }
+    if (v.IsSymbol() || v.IsBigInt()) {
+        SetTypeException("Cannot convert a Symbol or BigInt value to a number");
+        return false;
+    }
+    if (v.IsUndefined()) {
+        out = 0.0;
+        return true;
+    }
+    double d = 0.0;
+    if (v.IsHeapObject() && v.AsHeapObject()->IsJSObject()) {
+        // Call valueOf / toString via ToPrimitive(number) semantics
+        TaggedValue prim = v;
+        auto* obj = static_cast<JSObject*>(v.AsHeapObject());
+        TaggedValue to_prim = GetProperty(v, "@@toPrimitive");
+        if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return false;
+        if (!to_prim.IsUndefined() && !to_prim.IsNull()) {
+            if (!to_prim.IsHeapObject() || !to_prim.AsHeapObject()->IsFunction()) {
+                SetTypeException("@@toPrimitive is not a function");
+                return false;
+            }
+            prim = CallFunction(to_prim, v, {TaggedValue::FromHeapObject(AllocateRuntime<JSString>("number"))});
+            if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return false;
+            if (prim.IsHeapObject() && prim.AsHeapObject()->IsJSObject()) {
+                SetTypeException("Cannot convert object to primitive value");
+                return false;
+            }
+        } else {
+            TaggedValue vo = GetProperty(v, "valueOf");
+            if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return false;
+            bool got_prim = false;
+            if (vo.IsHeapObject() && vo.AsHeapObject()->IsFunction()) {
+                TaggedValue r = CallFunction(vo, v, {});
+                if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return false;
+                if (!r.IsHeapObject() || !r.AsHeapObject()->IsJSObject()) {
+                    prim = r;
+                    got_prim = true;
+                }
+            }
+            if (!got_prim) {
+                TaggedValue ts = GetProperty(v, "toString");
+                if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return false;
+                if (ts.IsHeapObject() && ts.AsHeapObject()->IsFunction()) {
+                    TaggedValue r = CallFunction(ts, v, {});
+                    if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return false;
+                    if (!r.IsHeapObject() || !r.AsHeapObject()->IsJSObject()) {
+                        prim = r;
+                        got_prim = true;
+                    }
+                }
+            }
+            if (!got_prim) {
+                (void)obj;
+                SetTypeException("Cannot convert object to primitive value");
+                return false;
+            }
+        }
+        if (prim.IsSymbol() || prim.IsBigInt()) {
+            SetTypeException("Cannot convert a Symbol or BigInt value to a number");
+            return false;
+        }
+        d = prim.ToDouble();
+    } else {
+        d = v.ToDouble();
+    }
+    if (std::isnan(d) || d == 0.0) {
+        out = 0.0;
+    } else if (std::isinf(d)) {
+        out = d;
+    } else {
+        out = std::trunc(d);
+    }
+    return true;
+}
+
 static uint64_t ToLength(TaggedValue v) {
-    double d = v.ToDouble();
-    if (std::isnan(d) || d <= 0.0) return 0;
+    double d = 0.0;
+    if (!ToIntegerOrInfinityChecked(v, d)) return 0;
+    if (d <= 0.0) return 0;
     if (d >= 9007199254740991.0) return 9007199254740991ULL; // 2^53 - 1
     return static_cast<uint64_t>(d);
 }
@@ -2202,11 +2282,15 @@ static TaggedValue Array_fill(TaggedValue this_val, const std::vector<TaggedValu
     JSObject* obj = ToObject(this_val);
     if (!obj) return TaggedValue::Undefined();
     TaggedValue val = args.empty() ? TaggedValue::Undefined() : args[0];
-    uint64_t len = obj->IsArray() ? static_cast<JSArray*>(obj)->Length() : ToLength(obj->GetNamedProperty("length"));
-    int64_t relative_start = args.size() > 1 ? (args[1].IsSmi() ? args[1].AsSmi() : static_cast<int64_t>(args[1].ToDouble())) : 0;
-    int64_t k = relative_start < 0 ? std::max<int64_t>(static_cast<int64_t>(len) + relative_start, 0) : std::min<int64_t>(relative_start, static_cast<int64_t>(len));
-    int64_t relative_end = args.size() > 2 && !args[2].IsUndefined() ? (args[2].IsSmi() ? args[2].AsSmi() : static_cast<int64_t>(args[2].ToDouble())) : static_cast<int64_t>(len);
-    int64_t final_end = relative_end < 0 ? std::max<int64_t>(static_cast<int64_t>(len) + relative_end, 0) : std::min<int64_t>(relative_end, static_cast<int64_t>(len));
+    uint64_t len = obj->IsArray() ? static_cast<JSArray*>(obj)->Length() : ToLength(GetProperty(TaggedValue::FromHeapObject(obj), "length"));
+    if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return TaggedValue::Undefined();
+    double rel_start_d = 0.0;
+    if (args.size() > 1 && !ToIntegerOrInfinityChecked(args[1], rel_start_d)) return TaggedValue::Undefined();
+    double rel_end_d = static_cast<double>(len);
+    if (args.size() > 2 && !args[2].IsUndefined() && !ToIntegerOrInfinityChecked(args[2], rel_end_d)) return TaggedValue::Undefined();
+    int64_t len_i = static_cast<int64_t>(len);
+    int64_t k = std::isinf(rel_start_d) ? (rel_start_d < 0 ? 0 : len_i) : (rel_start_d < 0 ? std::max<int64_t>(len_i + static_cast<int64_t>(rel_start_d), 0) : std::min<int64_t>(static_cast<int64_t>(rel_start_d), len_i));
+    int64_t final_end = std::isinf(rel_end_d) ? (rel_end_d < 0 ? 0 : len_i) : (rel_end_d < 0 ? std::max<int64_t>(len_i + static_cast<int64_t>(rel_end_d), 0) : std::min<int64_t>(static_cast<int64_t>(rel_end_d), len_i));
     while (k < final_end) {
         if (obj->IsArray()) {
             static_cast<JSArray*>(obj)->SetElement(static_cast<size_t>(k), val);
@@ -2221,14 +2305,22 @@ static TaggedValue Array_fill(TaggedValue this_val, const std::vector<TaggedValu
 static TaggedValue Array_copyWithin(TaggedValue this_val, const std::vector<TaggedValue>& args) {
     JSObject* obj = ToObject(this_val);
     if (!obj) return TaggedValue::Undefined();
-    uint64_t len = obj->IsArray() ? static_cast<JSArray*>(obj)->Length() : ToLength(obj->GetNamedProperty("length"));
-    int64_t rel_target = args.size() > 0 ? (args[0].IsSmi() ? args[0].AsSmi() : static_cast<int64_t>(args[0].ToDouble())) : 0;
-    int64_t to = rel_target < 0 ? std::max<int64_t>(static_cast<int64_t>(len) + rel_target, 0) : std::min<int64_t>(rel_target, static_cast<int64_t>(len));
-    int64_t rel_start = args.size() > 1 ? (args[1].IsSmi() ? args[1].AsSmi() : static_cast<int64_t>(args[1].ToDouble())) : 0;
-    int64_t from = rel_start < 0 ? std::max<int64_t>(static_cast<int64_t>(len) + rel_start, 0) : std::min<int64_t>(rel_start, static_cast<int64_t>(len));
-    int64_t rel_end = args.size() > 2 && !args[2].IsUndefined() ? (args[2].IsSmi() ? args[2].AsSmi() : static_cast<int64_t>(args[2].ToDouble())) : static_cast<int64_t>(len);
-    int64_t final_end = rel_end < 0 ? std::max<int64_t>(static_cast<int64_t>(len) + rel_end, 0) : std::min<int64_t>(rel_end, static_cast<int64_t>(len));
-    int64_t count = std::min<int64_t>(final_end - from, static_cast<int64_t>(len) - to);
+    uint64_t len = obj->IsArray() ? static_cast<JSArray*>(obj)->Length() : ToLength(GetProperty(TaggedValue::FromHeapObject(obj), "length"));
+    if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return TaggedValue::Undefined();
+    int64_t len_i = static_cast<int64_t>(len);
+    double rel_target_d = 0.0, rel_start_d = 0.0, rel_end_d = static_cast<double>(len);
+    if (args.size() > 0 && !ToIntegerOrInfinityChecked(args[0], rel_target_d)) return TaggedValue::Undefined();
+    if (args.size() > 1 && !ToIntegerOrInfinityChecked(args[1], rel_start_d)) return TaggedValue::Undefined();
+    if (args.size() > 2 && !args[2].IsUndefined() && !ToIntegerOrInfinityChecked(args[2], rel_end_d)) return TaggedValue::Undefined();
+    auto clamp_idx = [len_i](double d) -> int64_t {
+        if (std::isinf(d)) return d < 0 ? 0 : len_i;
+        int64_t i = static_cast<int64_t>(d);
+        return i < 0 ? std::max<int64_t>(len_i + i, 0) : std::min<int64_t>(i, len_i);
+    };
+    int64_t to = clamp_idx(rel_target_d);
+    int64_t from = clamp_idx(rel_start_d);
+    int64_t final_end = clamp_idx(rel_end_d);
+    int64_t count = std::min<int64_t>(final_end - from, len_i - to);
     int64_t direction = 1;
     if (from < to && to < from + count) {
         direction = -1;
@@ -2561,6 +2653,303 @@ static TaggedValue Array_sort(TaggedValue this_val, const std::vector<TaggedValu
 static TaggedValue Array_isArray(const std::vector<TaggedValue>& args) {
     if (args.empty()) return TaggedValue::FromBoolean(false);
     return TaggedValue::FromBoolean(args[0].IsHeapObject() && args[0].AsHeapObject()->IsArray());
+}
+
+static JSArray* MakeDenseArray(size_t capacity = 0) {
+    auto* arr = AllocateRuntime<JSArray>(Realm::Current() ? Realm::Current()->GetRootShape() : nullptr, capacity);
+    if (Realm::Current() && Realm::Current()->GetArrayPrototype()) {
+        arr->SetPrototype(Realm::Current()->GetArrayPrototype());
+    }
+    return arr;
+}
+
+static TaggedValue Array_lastIndexOf(TaggedValue this_val, const std::vector<TaggedValue>& args) {
+    JSObject* obj = ToObject(this_val);
+    if (!obj) return TaggedValue::FromSmi(-1);
+    uint64_t len = obj->IsArray() ? static_cast<JSArray*>(obj)->Length() : ToLength(GetProperty(TaggedValue::FromHeapObject(obj), "length"));
+    if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return TaggedValue::Undefined();
+    if (len == 0) return TaggedValue::FromSmi(-1);
+    double n = static_cast<double>(len) - 1.0;
+    if (args.size() > 1) {
+        if (!ToIntegerOrInfinityChecked(args[1], n)) return TaggedValue::Undefined();
+    }
+    int64_t k = 0;
+    if (n >= 0.0) {
+        k = std::isinf(n) ? static_cast<int64_t>(len) - 1 : std::min<int64_t>(static_cast<int64_t>(n), static_cast<int64_t>(len) - 1);
+    } else {
+        if (std::isinf(n)) return TaggedValue::FromSmi(-1);
+        k = static_cast<int64_t>(len) + static_cast<int64_t>(n);
+    }
+    TaggedValue search = args.empty() ? TaggedValue::Undefined() : args[0];
+    while (k >= 0) {
+        bool present = obj->IsArray() ? static_cast<JSArray*>(obj)->HasElement(static_cast<size_t>(k))
+                                      : HasProperty(TaggedValue::FromHeapObject(obj), std::to_string(k));
+        if (present) {
+            TaggedValue el = obj->IsArray() ? static_cast<JSArray*>(obj)->GetElement(static_cast<size_t>(k))
+                                            : GetProperty(TaggedValue::FromHeapObject(obj), std::to_string(k));
+            if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return TaggedValue::Undefined();
+            if (StrictEqualValues(el, search)) {
+                return k <= 0x7FFFFFFF ? TaggedValue::FromSmi(static_cast<int32_t>(k)) : TaggedValue::FromDouble(static_cast<double>(k));
+            }
+        }
+        --k;
+    }
+    return TaggedValue::FromSmi(-1);
+}
+
+static TaggedValue Array_findLast(TaggedValue this_val, const std::vector<TaggedValue>& args) {
+    JSObject* obj = ToObject(this_val);
+    if (!obj) return TaggedValue::Undefined();
+    uint64_t len = obj->IsArray() ? static_cast<JSArray*>(obj)->Length() : ToLength(GetProperty(TaggedValue::FromHeapObject(obj), "length"));
+    if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return TaggedValue::Undefined();
+    if (args.empty() || !args[0].IsHeapObject() || !args[0].AsHeapObject()->IsFunction()) {
+        SetTypeException("Array.prototype.findLast callback must be a function");
+        return TaggedValue::Undefined();
+    }
+    TaggedValue cb = args[0];
+    TaggedValue t = args.size() > 1 ? args[1] : TaggedValue::Undefined();
+    for (int64_t k = static_cast<int64_t>(len) - 1; k >= 0; --k) {
+        TaggedValue k_val = obj->IsArray() ? static_cast<JSArray*>(obj)->GetElement(static_cast<size_t>(k))
+                                           : GetProperty(TaggedValue::FromHeapObject(obj), std::to_string(k));
+        if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return TaggedValue::Undefined();
+        TaggedValue res = CallFunction(cb, t, {k_val, TaggedValue::FromDouble(static_cast<double>(k)), TaggedValue::FromHeapObject(obj)});
+        if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return TaggedValue::Undefined();
+        if (res.ToBoolean()) return k_val;
+    }
+    return TaggedValue::Undefined();
+}
+
+static TaggedValue Array_findLastIndex(TaggedValue this_val, const std::vector<TaggedValue>& args) {
+    JSObject* obj = ToObject(this_val);
+    if (!obj) return TaggedValue::Undefined();
+    uint64_t len = obj->IsArray() ? static_cast<JSArray*>(obj)->Length() : ToLength(GetProperty(TaggedValue::FromHeapObject(obj), "length"));
+    if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return TaggedValue::Undefined();
+    if (args.empty() || !args[0].IsHeapObject() || !args[0].AsHeapObject()->IsFunction()) {
+        SetTypeException("Array.prototype.findLastIndex callback must be a function");
+        return TaggedValue::Undefined();
+    }
+    TaggedValue cb = args[0];
+    TaggedValue t = args.size() > 1 ? args[1] : TaggedValue::Undefined();
+    for (int64_t k = static_cast<int64_t>(len) - 1; k >= 0; --k) {
+        TaggedValue k_val = obj->IsArray() ? static_cast<JSArray*>(obj)->GetElement(static_cast<size_t>(k))
+                                           : GetProperty(TaggedValue::FromHeapObject(obj), std::to_string(k));
+        if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return TaggedValue::Undefined();
+        TaggedValue res = CallFunction(cb, t, {k_val, TaggedValue::FromDouble(static_cast<double>(k)), TaggedValue::FromHeapObject(obj)});
+        if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return TaggedValue::Undefined();
+        if (res.ToBoolean()) return k <= 0x7FFFFFFF ? TaggedValue::FromSmi(static_cast<int32_t>(k)) : TaggedValue::FromDouble(static_cast<double>(k));
+    }
+    return TaggedValue::FromSmi(-1);
+}
+
+static TaggedValue Array_toReversed(TaggedValue this_val, const std::vector<TaggedValue>&) {
+    JSObject* obj = ToObject(this_val);
+    if (!obj) return TaggedValue::Undefined();
+    uint64_t len = obj->IsArray() ? static_cast<JSArray*>(obj)->Length() : ToLength(GetProperty(TaggedValue::FromHeapObject(obj), "length"));
+    if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return TaggedValue::Undefined();
+    auto* out = MakeDenseArray(static_cast<size_t>(len));
+    for (uint64_t k = 0; k < len; ++k) {
+        uint64_t from = len - k - 1;
+        TaggedValue v = obj->IsArray() ? static_cast<JSArray*>(obj)->GetElement(static_cast<size_t>(from))
+                                       : GetProperty(TaggedValue::FromHeapObject(obj), std::to_string(from));
+        if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return TaggedValue::Undefined();
+        out->Push(v);
+    }
+    return TaggedValue::FromHeapObject(out);
+}
+
+static TaggedValue Array_toSorted(TaggedValue this_val, const std::vector<TaggedValue>& args) {
+    TaggedValue compare_fn = args.empty() ? TaggedValue::Undefined() : args[0];
+    if (!compare_fn.IsUndefined() && (!compare_fn.IsHeapObject() || !compare_fn.AsHeapObject()->IsFunction())) {
+        SetTypeException("The comparison function must be either a function or undefined");
+        return TaggedValue::Undefined();
+    }
+    JSObject* obj = ToObject(this_val);
+    if (!obj) return TaggedValue::Undefined();
+    uint64_t len = obj->IsArray() ? static_cast<JSArray*>(obj)->Length() : ToLength(GetProperty(TaggedValue::FromHeapObject(obj), "length"));
+    if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return TaggedValue::Undefined();
+    auto* out = MakeDenseArray(static_cast<size_t>(len));
+    for (uint64_t k = 0; k < len; ++k) {
+        TaggedValue v = obj->IsArray() ? static_cast<JSArray*>(obj)->GetElement(static_cast<size_t>(k))
+                                       : GetProperty(TaggedValue::FromHeapObject(obj), std::to_string(k));
+        if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return TaggedValue::Undefined();
+        out->Push(v);
+    }
+    Array_sort(TaggedValue::FromHeapObject(out), args);
+    if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return TaggedValue::Undefined();
+    return TaggedValue::FromHeapObject(out);
+}
+
+static TaggedValue Array_toSpliced(TaggedValue this_val, const std::vector<TaggedValue>& args) {
+    JSObject* obj = ToObject(this_val);
+    if (!obj) return TaggedValue::Undefined();
+    uint64_t len = obj->IsArray() ? static_cast<JSArray*>(obj)->Length() : ToLength(GetProperty(TaggedValue::FromHeapObject(obj), "length"));
+    if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return TaggedValue::Undefined();
+    int64_t len_i = static_cast<int64_t>(len);
+    double rel_start_d = 0.0;
+    if (!args.empty() && !ToIntegerOrInfinityChecked(args[0], rel_start_d)) return TaggedValue::Undefined();
+    int64_t actual_start = std::isinf(rel_start_d) ? (rel_start_d < 0 ? 0 : len_i) : (rel_start_d < 0 ? std::max<int64_t>(len_i + static_cast<int64_t>(rel_start_d), 0) : std::min<int64_t>(static_cast<int64_t>(rel_start_d), len_i));
+    size_t insert_count = args.size() > 2 ? args.size() - 2 : 0;
+    int64_t actual_skip = 0;
+    if (args.empty()) {
+        actual_skip = 0;
+    } else if (args.size() == 1) {
+        actual_skip = len_i - actual_start;
+    } else {
+        double sc_d = 0.0;
+        if (!ToIntegerOrInfinityChecked(args[1], sc_d)) return TaggedValue::Undefined();
+        if (std::isinf(sc_d)) {
+            actual_skip = sc_d < 0 ? 0 : (len_i - actual_start);
+        } else {
+            actual_skip = std::clamp<int64_t>(static_cast<int64_t>(sc_d), 0, len_i - actual_start);
+        }
+    }
+    uint64_t new_len = static_cast<uint64_t>(len_i - actual_skip) + static_cast<uint64_t>(insert_count);
+    auto* out = MakeDenseArray(static_cast<size_t>(new_len));
+    for (int64_t i = 0; i < actual_start; ++i) {
+        TaggedValue v = obj->IsArray() ? static_cast<JSArray*>(obj)->GetElement(static_cast<size_t>(i))
+                                       : GetProperty(TaggedValue::FromHeapObject(obj), std::to_string(i));
+        if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return TaggedValue::Undefined();
+        out->Push(v);
+    }
+    for (size_t i = 0; i < insert_count; ++i) {
+        out->Push(args[2 + i]);
+    }
+    for (int64_t i = actual_start + actual_skip; i < len_i; ++i) {
+        TaggedValue v = obj->IsArray() ? static_cast<JSArray*>(obj)->GetElement(static_cast<size_t>(i))
+                                       : GetProperty(TaggedValue::FromHeapObject(obj), std::to_string(i));
+        if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return TaggedValue::Undefined();
+        out->Push(v);
+    }
+    return TaggedValue::FromHeapObject(out);
+}
+
+static TaggedValue Array_with(TaggedValue this_val, const std::vector<TaggedValue>& args) {
+    JSObject* obj = ToObject(this_val);
+    if (!obj) return TaggedValue::Undefined();
+    uint64_t len = obj->IsArray() ? static_cast<JSArray*>(obj)->Length() : ToLength(GetProperty(TaggedValue::FromHeapObject(obj), "length"));
+    if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return TaggedValue::Undefined();
+    double rel_idx_d = 0.0;
+    if (!args.empty() && !ToIntegerOrInfinityChecked(args[0], rel_idx_d)) return TaggedValue::Undefined();
+    if (std::isinf(rel_idx_d)) {
+        SetRangeException("Invalid index in Array.prototype.with");
+        return TaggedValue::Undefined();
+    }
+    int64_t rel_idx = static_cast<int64_t>(rel_idx_d);
+    int64_t actual_idx = rel_idx >= 0 ? rel_idx : static_cast<int64_t>(len) + rel_idx;
+    if (actual_idx < 0 || static_cast<uint64_t>(actual_idx) >= len) {
+        SetRangeException("Invalid index in Array.prototype.with");
+        return TaggedValue::Undefined();
+    }
+    TaggedValue new_val = args.size() > 1 ? args[1] : TaggedValue::Undefined();
+    auto* out = MakeDenseArray(static_cast<size_t>(len));
+    for (uint64_t k = 0; k < len; ++k) {
+        if (static_cast<int64_t>(k) == actual_idx) {
+            out->Push(new_val);
+        } else {
+            TaggedValue v = obj->IsArray() ? static_cast<JSArray*>(obj)->GetElement(static_cast<size_t>(k))
+                                           : GetProperty(TaggedValue::FromHeapObject(obj), std::to_string(k));
+            if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return TaggedValue::Undefined();
+            out->Push(v);
+        }
+    }
+    return TaggedValue::FromHeapObject(out);
+}
+
+static TaggedValue Array_fromAsync(const std::vector<TaggedValue>& args) {
+    auto* promise = AllocateRuntime<JSPromise>(Realm::Current() ? Realm::Current()->GetRootShape() : nullptr);
+    if (Realm::Current() && Realm::Current()->GetPromisePrototype()) {
+        promise->SetPrototype(Realm::Current()->GetPromisePrototype());
+    }
+    auto reject_pending = [&]() -> TaggedValue {
+        if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) {
+            TaggedValue exc = Interpreter::Current()->PendingException();
+            Interpreter::Current()->ClearPendingException();
+            promise->Reject(exc, CurrentMicrotaskQueue());
+            return TaggedValue::FromHeapObject(promise);
+        }
+        return TaggedValue::Undefined();
+    };
+    if (args.empty() || args[0].IsNull() || args[0].IsUndefined()) {
+        promise->Reject(TaggedValue::FromHeapObject(AllocateRuntime<JSError>("TypeError", "Array.fromAsync requires an iterable or array-like object")), CurrentMicrotaskQueue());
+        return TaggedValue::FromHeapObject(promise);
+    }
+    TaggedValue items = args[0];
+    TaggedValue map_fn = args.size() > 1 ? args[1] : TaggedValue::Undefined();
+    TaggedValue this_arg = args.size() > 2 ? args[2] : TaggedValue::Undefined();
+    bool mapping = !map_fn.IsUndefined();
+    if (mapping && (!map_fn.IsHeapObject() || !map_fn.AsHeapObject()->IsFunction())) {
+        promise->Reject(TaggedValue::FromHeapObject(AllocateRuntime<JSError>("TypeError", "Array.fromAsync: mapper must be a function")), CurrentMicrotaskQueue());
+        return TaggedValue::FromHeapObject(promise);
+    }
+    auto resolve_val = [](TaggedValue v) -> TaggedValue {
+        if (v.IsHeapObject() && v.AsHeapObject()->IsPromise()) {
+            auto* pr = static_cast<JSPromise*>(v.AsHeapObject());
+            if (pr->State() == PromiseState::Fulfilled) return pr->Result();
+            if (pr->State() == PromiseState::Rejected) {
+                if (Interpreter::Current()) Interpreter::Current()->SetPendingException(pr->Result());
+                return TaggedValue::Undefined();
+            }
+        }
+        return v;
+    };
+    auto* arr = MakeDenseArray();
+    TaggedValue async_iter_fn = GetProperty(items, "@@asyncIterator");
+    if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return reject_pending();
+    TaggedValue iter_fn = (!async_iter_fn.IsUndefined() && !async_iter_fn.IsNull()) ? async_iter_fn : GetProperty(items, "@@iterator");
+    if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return reject_pending();
+    if (!iter_fn.IsUndefined() && !iter_fn.IsNull()) {
+        if (!iter_fn.IsHeapObject() || !iter_fn.AsHeapObject()->IsFunction()) {
+            promise->Reject(TaggedValue::FromHeapObject(AllocateRuntime<JSError>("TypeError", "Symbol iterator is not a function")), CurrentMicrotaskQueue());
+            return TaggedValue::FromHeapObject(promise);
+        }
+        TaggedValue iter = CallFunction(iter_fn, items, {});
+        if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return reject_pending();
+        uint64_t k = 0;
+        while (true) {
+            TaggedValue next_fn = GetProperty(iter, "next");
+            if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return reject_pending();
+            TaggedValue next_res = CallFunction(next_fn, iter, {});
+            if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return reject_pending();
+            next_res = resolve_val(next_res);
+            if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return reject_pending();
+            TaggedValue done = GetProperty(next_res, "done");
+            if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return reject_pending();
+            if (done.ToBoolean()) break;
+            TaggedValue val = GetProperty(next_res, "value");
+            if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return reject_pending();
+            val = resolve_val(val);
+            if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return reject_pending();
+            if (mapping) {
+                val = CallFunction(map_fn, this_arg, {val, TaggedValue::FromDouble(static_cast<double>(k))});
+                if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return reject_pending();
+                val = resolve_val(val);
+                if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return reject_pending();
+            }
+            arr->Push(val);
+            ++k;
+        }
+        promise->Fulfill(TaggedValue::FromHeapObject(arr), CurrentMicrotaskQueue());
+        return TaggedValue::FromHeapObject(promise);
+    }
+    JSObject* obj = ToObject(items);
+    if (!obj) return reject_pending();
+    uint64_t len = ToLength(GetProperty(items, "length"));
+    if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return reject_pending();
+    for (uint64_t k = 0; k < len; ++k) {
+        TaggedValue val = GetProperty(items, std::to_string(k));
+        if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return reject_pending();
+        val = resolve_val(val);
+        if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return reject_pending();
+        if (mapping) {
+            val = CallFunction(map_fn, this_arg, {val, TaggedValue::FromDouble(static_cast<double>(k))});
+            if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return reject_pending();
+            val = resolve_val(val);
+            if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return reject_pending();
+        }
+        arr->Push(val);
+    }
+    promise->Fulfill(TaggedValue::FromHeapObject(arr), CurrentMicrotaskQueue());
+    return TaggedValue::FromHeapObject(promise);
 }
 
 // String Prototype Methods
@@ -6430,6 +6819,13 @@ void Realm::InitializeIntrinsics(Heap& heap) {
     array_prototype_->SetNamedProperty("flat", TaggedValue::FromHeapObject(make_native("flat", &Array_flat, 0)), next_shape_id_);
     array_prototype_->SetNamedProperty("flatMap", TaggedValue::FromHeapObject(make_native("flatMap", &Array_flatMap, 1)), next_shape_id_);
     array_prototype_->SetNamedProperty("at", TaggedValue::FromHeapObject(make_native("at", &Array_at, 1)), next_shape_id_);
+    array_prototype_->SetNamedProperty("lastIndexOf", TaggedValue::FromHeapObject(make_native("lastIndexOf", &Array_lastIndexOf, 1)), next_shape_id_);
+    array_prototype_->SetNamedProperty("findLast", TaggedValue::FromHeapObject(make_native("findLast", &Array_findLast, 1)), next_shape_id_);
+    array_prototype_->SetNamedProperty("findLastIndex", TaggedValue::FromHeapObject(make_native("findLastIndex", &Array_findLastIndex, 1)), next_shape_id_);
+    array_prototype_->SetNamedProperty("toReversed", TaggedValue::FromHeapObject(make_native("toReversed", &Array_toReversed, 0)), next_shape_id_);
+    array_prototype_->SetNamedProperty("toSorted", TaggedValue::FromHeapObject(make_native("toSorted", &Array_toSorted, 1)), next_shape_id_);
+    array_prototype_->SetNamedProperty("toSpliced", TaggedValue::FromHeapObject(make_native("toSpliced", &Array_toSpliced, 2)), next_shape_id_);
+    array_prototype_->SetNamedProperty("with", TaggedValue::FromHeapObject(make_native("with", &Array_with, 2)), next_shape_id_);
     auto* arr_values = make_native("values", &Array_values, 0);
     auto* arr_keys = make_native("keys", &Array_keys, 0);
     auto* arr_entries = make_native("entries", &Array_entries, 0);
@@ -6454,13 +6850,15 @@ void Realm::InitializeIntrinsics(Heap& heap) {
     array_ctor->SetOwnPropertyAttributes("isArray", PropertyAttributes::Writable | PropertyAttributes::Configurable);
     array_ctor->SetNamedProperty("from", TaggedValue::FromHeapObject(make_native("from", &Array_from, 1)), next_shape_id_);
     array_ctor->SetOwnPropertyAttributes("from", PropertyAttributes::Writable | PropertyAttributes::Configurable);
+    array_ctor->SetNamedProperty("fromAsync", TaggedValue::FromHeapObject(make_native("fromAsync", &Array_fromAsync, 1)), next_shape_id_);
+    array_ctor->SetOwnPropertyAttributes("fromAsync", PropertyAttributes::Writable | PropertyAttributes::Configurable);
     array_ctor->SetNamedProperty("of", TaggedValue::FromHeapObject(make_native("of", &Array_of, 0)), next_shape_id_);
     array_ctor->SetOwnPropertyAttributes("of", PropertyAttributes::Writable | PropertyAttributes::Configurable);
     array_ctor->SetNamedProperty("prototype", TaggedValue::FromHeapObject(array_prototype_), next_shape_id_);
     array_ctor->SetNamedProperty("length", TaggedValue::FromSmi(1), next_shape_id_);
     array_prototype_->SetNamedProperty("constructor", TaggedValue::FromHeapObject(array_ctor), next_shape_id_);
     array_prototype_->SetNamedProperty("length", TaggedValue::FromSmi(0), next_shape_id_);
-    for (const char* arr_meth : {"push", "pop", "shift", "unshift", "slice", "splice", "sort", "join", "toString", "toLocaleString", "indexOf", "includes", "reverse", "concat", "map", "filter", "forEach", "reduce", "reduceRight", "some", "every", "find", "findIndex", "fill", "copyWithin", "flat", "flatMap", "at", "values", "keys", "entries", "constructor"}) {
+    for (const char* arr_meth : {"push", "pop", "shift", "unshift", "slice", "splice", "sort", "join", "toString", "toLocaleString", "indexOf", "includes", "reverse", "concat", "map", "filter", "forEach", "reduce", "reduceRight", "some", "every", "find", "findIndex", "findLast", "findLastIndex", "lastIndexOf", "fill", "copyWithin", "flat", "flatMap", "at", "toReversed", "toSorted", "toSpliced", "with", "values", "keys", "entries", "constructor"}) {
         array_prototype_->SetOwnPropertyAttributes(arr_meth, PropertyAttributes::Writable | PropertyAttributes::Configurable);
     }
 
