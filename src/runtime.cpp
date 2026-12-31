@@ -3422,6 +3422,85 @@ static TaggedValue String_match(TaggedValue this_val, const std::vector<TaggedVa
     return String_match(this_val, {TaggedValue::FromHeapObject(re)});
 }
 
+static TaggedValue String_matchAll(TaggedValue this_val, const std::vector<TaggedValue>& args) {
+    if (this_val.IsNull() || this_val.IsUndefined()) {
+        SetTypeException("String.prototype.matchAll called on null or undefined");
+        return TaggedValue::Undefined();
+    }
+    TaggedValue regexp = args.empty() ? TaggedValue::Undefined() : args[0];
+    std::string pattern;
+    std::string flags = "g";
+    if (regexp.IsHeapObject() && regexp.AsHeapObject()->IsRegExp()) {
+        auto* re = static_cast<JSRegExp*>(regexp.AsHeapObject());
+        if (re->Flags().find('g') == std::string::npos) {
+            SetTypeException("String.prototype.matchAll called with a non-global RegExp argument");
+            return TaggedValue::Undefined();
+        }
+        pattern = re->Pattern();
+        flags = re->Flags();
+    } else if (!regexp.IsNull() && !regexp.IsUndefined()) {
+        pattern = regexp.ToString();
+    }
+    // Validate pattern up front per spec.
+    try {
+        RegexBudget check_budget;
+        (void)BoundedRegex::Compile(pattern, flags, check_budget);
+    } catch (const RegexError& error) {
+        SetRegexException(error);
+        return TaggedValue::Undefined();
+    }
+    std::string input = this_val.ToString();
+    auto state = std::make_shared<std::pair<size_t, bool>>(0, false);
+    auto* iter_obj = AllocateRuntime<JSObject>(Realm::Current() ? Realm::Current()->GetRootShape() : nullptr);
+    auto* next_fn = AllocateRuntime<JSNativeFunction>("next", [pattern, flags, input, state](const std::vector<TaggedValue>&) -> TaggedValue {
+        if (state->second) {
+            return TaggedValue::FromHeapObject(CreateIterResult(TaggedValue::Undefined(), true));
+        }
+        try {
+            RegexBudget budget;
+            BoundedRegex reg = BoundedRegex::Compile(pattern, flags, budget);
+            auto match = reg.Search(input, state->first, budget);
+            if (!match) {
+                state->second = true;
+                return TaggedValue::FromHeapObject(CreateIterResult(TaggedValue::Undefined(), true));
+            }
+            auto* arr = AllocateRuntime<JSArray>(Realm::Current() ? Realm::Current()->GetRootShape() : nullptr);
+            if (Realm::Current() && Realm::Current()->GetArrayPrototype()) {
+                arr->SetPrototype(Realm::Current()->GetArrayPrototype());
+            }
+            for (const auto& cap : match->captures) {
+                if (!cap.has_value()) {
+                    arr->Push(TaggedValue::Undefined());
+                } else {
+                    arr->Push(TaggedValue::FromHeapObject(
+                        AllocateRuntime<JSString>(input.substr(cap->begin, cap->end - cap->begin))));
+                }
+            }
+            uint32_t sid = Realm::Current() ? Realm::Current()->NextShapeId() : 0;
+            arr->SetNamedProperty("index", TaggedValue::FromDouble(static_cast<double>(match->Full().begin)), sid);
+            arr->SetNamedProperty("input", TaggedValue::FromHeapObject(AllocateRuntime<JSString>(input)), sid);
+            auto next = NextRegexSearchOffset(*match, input.size());
+            if (!next) {
+                state->second = true;
+            } else {
+                state->first = *next;
+            }
+            return TaggedValue::FromHeapObject(CreateIterResult(TaggedValue::FromHeapObject(arr), false));
+        } catch (const RegexError& error) {
+            state->second = true;
+            SetRegexException(error);
+            return TaggedValue::Undefined();
+        }
+    });
+    uint32_t sid = 5200;
+    iter_obj->SetNamedProperty("next", TaggedValue::FromHeapObject(next_fn), sid);
+    auto* self_fn = AllocateRuntime<JSNativeFunction>("[Symbol.iterator]", [iter_obj](const std::vector<TaggedValue>&) -> TaggedValue {
+        return TaggedValue::FromHeapObject(iter_obj);
+    });
+    iter_obj->SetNamedProperty("@@iterator", TaggedValue::FromHeapObject(self_fn), sid);
+    return TaggedValue::FromHeapObject(iter_obj);
+}
+
 static TaggedValue String_search(TaggedValue this_val, const std::vector<TaggedValue>& args) {
     if (this_val.IsNull() || this_val.IsUndefined()) {
         SetTypeException("String.prototype.search called on null or undefined");
@@ -5238,6 +5317,129 @@ static TaggedValue Promise_withResolvers(const std::vector<TaggedValue>&) {
     res_obj->SetNamedProperty("resolve", TaggedValue::FromHeapObject(resolve_fn), sid);
     res_obj->SetNamedProperty("reject", TaggedValue::FromHeapObject(reject_fn), sid);
     return TaggedValue::FromHeapObject(res_obj);
+}
+
+static TaggedValue Promise_try(const std::vector<TaggedValue>& args) {
+    auto* p = AllocateRuntime<JSPromise>(Realm::Current() ? Realm::Current()->GetRootShape() : nullptr);
+    if (Realm::Current() && Realm::Current()->GetPromisePrototype()) {
+        p->SetPrototype(Realm::Current()->GetPromisePrototype());
+    }
+    if (args.empty() || !args[0].IsHeapObject() ||
+        (!args[0].AsHeapObject()->IsFunction() && !args[0].AsHeapObject()->IsProxy())) {
+        p->Reject(TaggedValue::FromHeapObject(AllocateRuntime<JSError>("TypeError", "Promise.try callback is not a function")), CurrentMicrotaskQueue());
+        return TaggedValue::FromHeapObject(p);
+    }
+    std::vector<TaggedValue> cb_args;
+    if (args.size() > 1) cb_args.assign(args.begin() + 1, args.end());
+    TaggedValue res = CallFunction(args[0], TaggedValue::Undefined(), cb_args);
+    if (HasPendingExc()) {
+        TaggedValue err = Interpreter::Current()->PendingException();
+        Interpreter::Current()->ClearPendingException();
+        p->Reject(err, CurrentMicrotaskQueue());
+    } else {
+        p->Fulfill(res, CurrentMicrotaskQueue());
+    }
+    return TaggedValue::FromHeapObject(p);
+}
+
+static TaggedValue Promise_allKeyedImpl(const std::vector<TaggedValue>& args, bool settled_mode) {
+    auto* p = AllocateRuntime<JSPromise>(Realm::Current() ? Realm::Current()->GetRootShape() : nullptr);
+    if (Realm::Current() && Realm::Current()->GetPromisePrototype()) {
+        p->SetPrototype(Realm::Current()->GetPromisePrototype());
+    }
+    if (args.empty() || !args[0].IsHeapObject() || !args[0].AsHeapObject()->IsJSObject()) {
+        p->Reject(TaggedValue::FromHeapObject(AllocateRuntime<JSError>("TypeError", "Promise keyed argument must be an object")), CurrentMicrotaskQueue());
+        return TaggedValue::FromHeapObject(p);
+    }
+    auto* src = static_cast<JSObject*>(args[0].AsHeapObject());
+    auto* out = AllocateRuntime<JSObject>(Realm::Current() ? Realm::Current()->GetRootShape() : nullptr);
+    out->SetPrototype(nullptr);
+    std::vector<std::string> keys;
+    std::vector<TaggedValue> vals;
+    uint32_t sid = 9350;
+    for (const auto& k : src->GetOwnPropertyNames()) {
+        if (k.rfind("@@", 0) == 0) continue;
+        PropertyAttributes attrs = src->GetOwnPropertyAttributes(k);
+        if (!(attrs & PropertyAttributes::Enumerable)) continue;
+        TaggedValue v = GetProperty(args[0], k);
+        if (HasPendingExc()) {
+            TaggedValue err = Interpreter::Current()->PendingException();
+            Interpreter::Current()->ClearPendingException();
+            p->Reject(err, CurrentMicrotaskQueue());
+            return TaggedValue::FromHeapObject(p);
+        }
+        keys.push_back(k);
+        vals.push_back(v);
+        out->SetNamedProperty(k, TaggedValue::Undefined(), sid);
+    }
+    if (keys.empty()) {
+        p->Fulfill(TaggedValue::FromHeapObject(out), CurrentMicrotaskQueue());
+        return TaggedValue::FromHeapObject(p);
+    }
+    auto remaining = std::make_shared<size_t>(keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+        std::string key = keys[i];
+        TaggedValue v = vals[i];
+        auto* elem_p = (v.IsHeapObject() && v.AsHeapObject()->IsPromise())
+            ? static_cast<JSPromise*>(v.AsHeapObject())
+            : nullptr;
+        if (!elem_p) {
+            uint32_t wsid = 9351;
+            if (settled_mode) {
+                auto* desc = AllocateRuntime<JSObject>(Realm::Current() ? Realm::Current()->GetRootShape() : nullptr);
+                if (Realm::Current() && Realm::Current()->GetObjectPrototype()) desc->SetPrototype(Realm::Current()->GetObjectPrototype());
+                desc->SetNamedProperty("status", TaggedValue::FromHeapObject(AllocateRuntime<JSString>("fulfilled")), wsid);
+                desc->SetNamedProperty("value", v, wsid);
+                out->SetNamedProperty(key, TaggedValue::FromHeapObject(desc), wsid);
+            } else {
+                out->SetNamedProperty(key, v, wsid);
+            }
+            if (--(*remaining) == 0) {
+                p->Fulfill(TaggedValue::FromHeapObject(out), CurrentMicrotaskQueue());
+            }
+            continue;
+        }
+        auto on_f = AllocateRuntime<JSNativeFunction>("", [p, out, key, remaining, settled_mode](const std::vector<TaggedValue>& fa) {
+            TaggedValue fv = fa.empty() ? TaggedValue::Undefined() : fa[0];
+            uint32_t wsid = 9352;
+            if (settled_mode) {
+                auto* desc = AllocateRuntime<JSObject>(Realm::Current() ? Realm::Current()->GetRootShape() : nullptr);
+                if (Realm::Current() && Realm::Current()->GetObjectPrototype()) desc->SetPrototype(Realm::Current()->GetObjectPrototype());
+                desc->SetNamedProperty("status", TaggedValue::FromHeapObject(AllocateRuntime<JSString>("fulfilled")), wsid);
+                desc->SetNamedProperty("value", fv, wsid);
+                out->SetNamedProperty(key, TaggedValue::FromHeapObject(desc), wsid);
+            } else {
+                out->SetNamedProperty(key, fv, wsid);
+            }
+            if (--(*remaining) == 0) p->Fulfill(TaggedValue::FromHeapObject(out), CurrentMicrotaskQueue());
+            return TaggedValue::Undefined();
+        });
+        auto on_r = AllocateRuntime<JSNativeFunction>("", [p, out, key, remaining, settled_mode](const std::vector<TaggedValue>& ra) {
+            TaggedValue rv = ra.empty() ? TaggedValue::Undefined() : ra[0];
+            if (settled_mode) {
+                uint32_t wsid = 9353;
+                auto* desc = AllocateRuntime<JSObject>(Realm::Current() ? Realm::Current()->GetRootShape() : nullptr);
+                if (Realm::Current() && Realm::Current()->GetObjectPrototype()) desc->SetPrototype(Realm::Current()->GetObjectPrototype());
+                desc->SetNamedProperty("status", TaggedValue::FromHeapObject(AllocateRuntime<JSString>("rejected")), wsid);
+                desc->SetNamedProperty("reason", rv, wsid);
+                out->SetNamedProperty(key, TaggedValue::FromHeapObject(desc), wsid);
+                if (--(*remaining) == 0) p->Fulfill(TaggedValue::FromHeapObject(out), CurrentMicrotaskQueue());
+            } else {
+                p->Reject(rv, CurrentMicrotaskQueue());
+            }
+            return TaggedValue::Undefined();
+        });
+        elem_p->AddReaction(TaggedValue::FromHeapObject(on_f), TaggedValue::FromHeapObject(on_r), nullptr, CurrentMicrotaskQueue());
+    }
+    return TaggedValue::FromHeapObject(p);
+}
+
+static TaggedValue Promise_allKeyed(const std::vector<TaggedValue>& args) {
+    return Promise_allKeyedImpl(args, false);
+}
+
+static TaggedValue Promise_allSettledKeyed(const std::vector<TaggedValue>& args) {
+    return Promise_allKeyedImpl(args, true);
 }
 
 // RegExp Intrinsics
@@ -7431,6 +7633,7 @@ void Realm::InitializeIntrinsics(Heap& heap) {
     string_prototype_->SetNamedProperty("codePointAt", TaggedValue::FromHeapObject(make_native("codePointAt", &String_codePointAt, 1)), next_shape_id_);
     string_prototype_->SetNamedProperty("at", TaggedValue::FromHeapObject(make_native("at", &String_at, 1)), next_shape_id_);
     string_prototype_->SetNamedProperty("match", TaggedValue::FromHeapObject(make_native("match", &String_match, 1)), next_shape_id_);
+    string_prototype_->SetNamedProperty("matchAll", TaggedValue::FromHeapObject(make_native("matchAll", &String_matchAll, 1)), next_shape_id_);
     string_prototype_->SetNamedProperty("search", TaggedValue::FromHeapObject(make_native("search", &String_search, 1)), next_shape_id_);
     string_prototype_->SetNamedProperty("isWellFormed", TaggedValue::FromHeapObject(make_native("isWellFormed", &String_isWellFormed, 0)), next_shape_id_);
     string_prototype_->SetNamedProperty("toWellFormed", TaggedValue::FromHeapObject(make_native("toWellFormed", &String_toWellFormed, 0)), next_shape_id_);
@@ -7438,7 +7641,7 @@ void Realm::InitializeIntrinsics(Heap& heap) {
         "charAt", "charCodeAt", "concat", "indexOf", "lastIndexOf", "slice", "substring",
         "toLowerCase", "toUpperCase", "trim", "trimStart", "trimLeft", "trimEnd", "trimRight",
         "split", "includes", "replace", "replaceAll", "repeat", "startsWith", "endsWith",
-        "padStart", "padEnd", "codePointAt", "at", "match", "search", "isWellFormed", "toWellFormed"
+        "padStart", "padEnd", "codePointAt", "at", "match", "matchAll", "search", "isWellFormed", "toWellFormed"
     }) {
         string_prototype_->SetOwnPropertyAttributes(sp_prop, PropertyAttributes::Writable | PropertyAttributes::Configurable);
     }
@@ -7513,18 +7716,25 @@ void Realm::InitializeIntrinsics(Heap& heap) {
     set_ctor->SetAccessor("@@species", TaggedValue::FromHeapObject(set_species_get), TaggedValue::Undefined(), PropertyAttributes::Configurable);
 
     // Promise Prototype & Constructor
-    promise_prototype_->SetNamedProperty("then", TaggedValue::FromHeapObject(make_native("then", &Promise_then)), next_shape_id_);
-    promise_prototype_->SetNamedProperty("catch", TaggedValue::FromHeapObject(make_native("catch", &Promise_catch)), next_shape_id_);
-    promise_prototype_->SetNamedProperty("finally", TaggedValue::FromHeapObject(make_native("finally", &Promise_finally)), next_shape_id_);
-    auto* promise_ctor = make_native("Promise", &Promise_ctor);
+    promise_prototype_->SetNamedProperty("then", TaggedValue::FromHeapObject(make_native("then", &Promise_then, 2)), next_shape_id_);
+    promise_prototype_->SetNamedProperty("catch", TaggedValue::FromHeapObject(make_native("catch", &Promise_catch, 1)), next_shape_id_);
+    promise_prototype_->SetNamedProperty("finally", TaggedValue::FromHeapObject(make_native("finally", &Promise_finally, 1)), next_shape_id_);
+    auto* promise_ctor = make_native("Promise", &Promise_ctor, 1);
     promise_ctor->SetIsConstructor(true);
     promise_ctor->SetNamedProperty("resolve", TaggedValue::FromHeapObject(make_native("resolve", &Promise_resolve, 1)), next_shape_id_);
-    promise_ctor->SetNamedProperty("reject", TaggedValue::FromHeapObject(make_native("reject", &Promise_reject)), next_shape_id_);
-    promise_ctor->SetNamedProperty("all", TaggedValue::FromHeapObject(make_native("all", &Promise_all)), next_shape_id_);
-    promise_ctor->SetNamedProperty("race", TaggedValue::FromHeapObject(make_native("race", &Promise_race)), next_shape_id_);
-    promise_ctor->SetNamedProperty("allSettled", TaggedValue::FromHeapObject(make_native("allSettled", &Promise_allSettled)), next_shape_id_);
-    promise_ctor->SetNamedProperty("any", TaggedValue::FromHeapObject(make_native("any", &Promise_any)), next_shape_id_);
-    promise_ctor->SetNamedProperty("withResolvers", TaggedValue::FromHeapObject(make_native("withResolvers", &Promise_withResolvers)), next_shape_id_);
+    promise_ctor->SetNamedProperty("reject", TaggedValue::FromHeapObject(make_native("reject", &Promise_reject, 1)), next_shape_id_);
+    promise_ctor->SetNamedProperty("all", TaggedValue::FromHeapObject(make_native("all", &Promise_all, 1)), next_shape_id_);
+    promise_ctor->SetNamedProperty("race", TaggedValue::FromHeapObject(make_native("race", &Promise_race, 1)), next_shape_id_);
+    promise_ctor->SetNamedProperty("allSettled", TaggedValue::FromHeapObject(make_native("allSettled", &Promise_allSettled, 1)), next_shape_id_);
+    promise_ctor->SetNamedProperty("any", TaggedValue::FromHeapObject(make_native("any", &Promise_any, 1)), next_shape_id_);
+    promise_ctor->SetNamedProperty("withResolvers", TaggedValue::FromHeapObject(make_native("withResolvers", &Promise_withResolvers, 0)), next_shape_id_);
+    promise_ctor->SetNamedProperty("try", TaggedValue::FromHeapObject(make_native("try", &Promise_try, 1)), next_shape_id_);
+    promise_ctor->SetNamedProperty("allKeyed", TaggedValue::FromHeapObject(make_native("allKeyed", &Promise_allKeyed, 1)), next_shape_id_);
+    promise_ctor->SetNamedProperty("allSettledKeyed", TaggedValue::FromHeapObject(make_native("allSettledKeyed", &Promise_allSettledKeyed, 1)), next_shape_id_);
+    auto* promise_species_get = heap.AllocateOld<JSNativeFunction>("get [Symbol.species]", [](TaggedValue this_val, const std::vector<TaggedValue>&) -> TaggedValue {
+        return this_val;
+    }, nullptr, 0);
+    promise_ctor->SetAccessor("@@species", TaggedValue::FromHeapObject(promise_species_get), TaggedValue::Undefined(), PropertyAttributes::Configurable);
     promise_ctor->SetNamedProperty("prototype", TaggedValue::FromHeapObject(promise_prototype_), next_shape_id_);
     promise_ctor->SetOwnPropertyAttributes("prototype", PropertyAttributes::None);
     promise_prototype_->SetNamedProperty("constructor", TaggedValue::FromHeapObject(promise_ctor), next_shape_id_);
@@ -7532,7 +7742,7 @@ void Realm::InitializeIntrinsics(Heap& heap) {
     for (const char* p_prop : {"then", "catch", "finally"}) {
         promise_prototype_->SetOwnPropertyAttributes(p_prop, PropertyAttributes::Writable | PropertyAttributes::Configurable);
     }
-    for (const char* pc_prop : {"resolve", "reject", "all", "race", "allSettled", "any", "withResolvers"}) {
+    for (const char* pc_prop : {"resolve", "reject", "all", "race", "allSettled", "any", "withResolvers", "try", "allKeyed", "allSettledKeyed"}) {
         promise_ctor->SetOwnPropertyAttributes(pc_prop, PropertyAttributes::Writable | PropertyAttributes::Configurable);
     }
 
