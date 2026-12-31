@@ -755,10 +755,9 @@ bool HasProperty(TaggedValue obj, std::string_view key) {
     if (ho->IsArray()) {
         auto* arr = static_cast<JSArray*>(ho);
         if (key == "length") return true;
-        try {
-            size_t idx = std::stoull(std::string(key));
-            return arr->HasElement(idx);
-        } catch (...) {}
+        if (!key.empty() && std::all_of(key.begin(), key.end(), [](unsigned char c) { return std::isdigit(c) != 0; })) {
+            return arr->HasNamedProperty(key);
+        }
     }
     if (ho->IsJSObject()) {
         return static_cast<JSObject*>(ho)->HasNamedProperty(key);
