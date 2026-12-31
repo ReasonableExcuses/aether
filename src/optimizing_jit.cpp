@@ -3031,12 +3031,23 @@ std::unique_ptr<ExecutableMemory> OptimizingJIT::Compile(const BytecodeArray& by
             // General 4x-unrolled modular reduction fast path for `acc = (acc + iv) | 0` with `iv++ < bound`:
             // Exact in Z / 2^32 Z (no overflow, no -0.0, no NaN); handles all int32 bounds via 64-bit trip count.
             Node* red_acc_phi = nullptr;
-            if (rot_iv && rot_bound && phis.size() == 2 && body_nodes.size() == 2 &&
+            if (rot_iv && rot_bound && phis.size() == 2 &&
                 HasReg(rot_iv) && (rot_bound->Op() == NodeOp::ConstantInt32 || HasReg(rot_bound))) {
                 Node* other = (phis[0] == rot_iv) ? phis[1] : phis[0];
                 if (other->Inputs().size() > 2 && HasReg(other) && GetReg(other) != GetReg(rot_iv)) {
                     Node* acc_be = other->Input(2);
-                    if (acc_be && acc_be->Op() == NodeOp::Int32AddWrap && acc_be->Inputs().size() >= 2 &&
+                    Node* iv_be = rot_iv->Input(2);
+                    bool body_ok = true;
+                    for (Node* bn : body_nodes) {
+                        if (bn == acc_be || bn == iv_be || bn->Op() == NodeOp::ConstantInt32) continue;
+                        if (bn->Op() == NodeOp::CheckSmi && !bn->Inputs().empty() &&
+                            (bn->Input(0) == rot_iv || bn->Input(0) == other)) {
+                            continue;
+                        }
+                        body_ok = false;
+                        break;
+                    }
+                    if (body_ok && acc_be && acc_be->Op() == NodeOp::Int32AddWrap && acc_be->Inputs().size() >= 2 &&
                         ((acc_be->Input(0) == other && acc_be->Input(1) == rot_iv) ||
                          (acc_be->Input(1) == other && acc_be->Input(0) == rot_iv))) {
                         red_acc_phi = other;
