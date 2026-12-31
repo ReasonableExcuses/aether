@@ -66,6 +66,7 @@ set(AETHER_SOURCES
     src/event_loop.cpp
     src/module.cpp
     src/intl.cpp
+    src/temporal.cpp
     src/wasm.cpp
     src/background_compiler.cpp
     src/concurrent_marker.cpp

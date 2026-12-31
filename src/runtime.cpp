@@ -6,6 +6,7 @@
 #include "aether/bytecode_emitter.h"
 #include "aether/typed_array.h"
 #include "aether/intl.h"
+#include "aether/temporal.h"
 #include "aether/wasm.h"
 #include "aether/advanced_intrinsics.h"
 #include "aether/bounded_regex.h"
@@ -10011,6 +10012,7 @@ void Realm::InitializeIntrinsics(Heap& heap) {
     InitializeNumber(*this);
     InitializeDate(*this);
     InitializeIntl(*this);
+    InitializeTemporal(*this);
     InitializeWebAssembly(*this);
     InitializeAdvancedIntrinsics(*this);
 
@@ -10041,6 +10043,7 @@ void Realm::InitializeIntrinsics(Heap& heap) {
         "Object", "Function", "Array", "String", "Number", "Boolean", "BigInt",
         "Date", "RegExp", "Promise", "Map", "Set", "WeakMap", "WeakSet", "Iterator",
         "Math", "JSON", "Reflect", "Atomics", "ArrayBuffer", "DataView",
+        "Temporal",
         "Symbol", "Error", "TypeError", "RangeError", "ReferenceError",
         "SyntaxError", "EvalError", "URIError", "AggregateError"
     }) {
