@@ -1284,6 +1284,575 @@ void InitializeAdvancedIntrinsics(Realm& realm) {
     fr_ctor->SetNamedProperty("prototype", TaggedValue::FromHeapObject(fr_proto), next_sid);
     fr_proto->SetNamedProperty("constructor", TaggedValue::FromHeapObject(fr_ctor), next_sid);
     global->SetNamedProperty("FinalizationRegistry", TaggedValue::FromHeapObject(fr_ctor), next_sid);
+
+    extern void InitializeIteratorHelpersImpl(Realm&, JSObject*, Shape*, uint32_t&);
+    InitializeIteratorHelpersImpl(realm, global, root, next_sid);
+}
+
+namespace {
+
+void IterThrowType(const char* msg) {
+    if (Interpreter::Current()) {
+        Interpreter::Current()->SetPendingException(
+            TaggedValue::FromHeapObject(AllocateRuntime<JSError>("TypeError", msg)));
+    }
+}
+
+void IterThrowRange(const char* msg) {
+    if (Interpreter::Current()) {
+        Interpreter::Current()->SetPendingException(
+            TaggedValue::FromHeapObject(AllocateRuntime<JSError>("RangeError", msg)));
+    }
+}
+
+bool IterHasExc() {
+    return Interpreter::Current() && Interpreter::Current()->HasPendingException();
+}
+
+TaggedValue MakeIterResObj(TaggedValue value, bool done) {
+    Shape* root = Realm::Current() ? Realm::Current()->GetRootShape() : nullptr;
+    auto* r = AllocateRuntime<JSObject>(root);
+    if (Realm::Current() && Realm::Current()->GetObjectPrototype()) {
+        r->SetPrototype(Realm::Current()->GetObjectPrototype());
+    }
+    uint32_t sid = 9600;
+    r->SetNamedProperty("value", value, sid);
+    r->SetNamedProperty("done", TaggedValue::FromBoolean(done), sid);
+    return TaggedValue::FromHeapObject(r);
+}
+
+void IterClose(TaggedValue iter_val) {
+    if (!iter_val.IsHeapObject() || !iter_val.AsHeapObject()->IsJSObject()) return;
+    TaggedValue saved_exc = TaggedValue::Undefined();
+    bool had_exc = IterHasExc();
+    if (had_exc) {
+        saved_exc = Interpreter::Current()->PendingException();
+        Interpreter::Current()->ClearPendingException();
+    }
+    TaggedValue ret_fn = GetProperty(iter_val, "return");
+    if (!IterHasExc() && ret_fn.IsHeapObject() && ret_fn.AsHeapObject()->IsFunction()) {
+        CallFunction(ret_fn, iter_val, {});
+    }
+    if (had_exc && Interpreter::Current()) {
+        Interpreter::Current()->SetPendingException(saved_exc);
+    }
+}
+
+bool GetIterRecord(TaggedValue iter_val, TaggedValue& out_next) {
+    if (!iter_val.IsHeapObject() || !iter_val.AsHeapObject()->IsECMAObject()) {
+        IterThrowType("Iterator method called on non-object");
+        return false;
+    }
+    out_next = GetProperty(iter_val, "next");
+    if (IterHasExc()) return false;
+    if (!out_next.IsHeapObject() || !out_next.AsHeapObject()->IsFunction()) {
+        IterThrowType("Iterator next is not a function");
+        return false;
+    }
+    return true;
+}
+
+bool IterStep(TaggedValue iter_val, TaggedValue next_fn, TaggedValue& out_value, bool& out_done) {
+    TaggedValue res = CallFunction(next_fn, iter_val, {});
+    if (IterHasExc()) return false;
+    if (!res.IsHeapObject() || !res.AsHeapObject()->IsECMAObject()) {
+        IterThrowType("Iterator result is not an object");
+        return false;
+    }
+    TaggedValue done = GetProperty(res, "done");
+    if (IterHasExc()) return false;
+    out_done = done.ToBoolean();
+    if (out_done) {
+        out_value = TaggedValue::Undefined();
+        return true;
+    }
+    out_value = GetProperty(res, "value");
+    return !IterHasExc();
+}
+
+bool ToNonNegIterLimit(TaggedValue v, double& out) {
+    if (v.IsSymbol() || v.IsBigInt()) {
+        IterThrowType("Cannot convert a Symbol or BigInt value to a number");
+        return false;
+    }
+    double d = v.ToDouble();
+    if (std::isnan(d)) {
+        IterThrowRange("Iterator limit cannot be NaN");
+        return false;
+    }
+    if (d < 0.0) {
+        IterThrowRange("Iterator limit must be non-negative");
+        return false;
+    }
+    out = std::isinf(d) ? d : std::trunc(d);
+    return true;
+}
+
+TaggedValue MakeIterHelperObj(TaggedValue src, TaggedValue next_fn, TaggedValue helper_fn,
+                              JSNativeFunction::MethodCallbackType step_cb) {
+    Shape* root = Realm::Current() ? Realm::Current()->GetRootShape() : nullptr;
+    auto* helper = AllocateRuntime<JSObject>(root);
+    if (Realm::Current() && Realm::Current()->GetIteratorPrototype()) {
+        helper->SetPrototype(Realm::Current()->GetIteratorPrototype());
+    }
+    uint32_t sid = 9610;
+    helper->SetNamedProperty("__private__iter_src", src, sid);
+    helper->SetNamedProperty("__private__iter_next", next_fn, sid);
+    if (!helper_fn.IsUndefined()) {
+        helper->SetNamedProperty("__private__iter_fn", helper_fn, sid);
+    }
+    helper->SetNamedProperty("__private__iter_idx", TaggedValue::FromDouble(0.0), sid);
+    helper->SetNamedProperty("__private__iter_done", TaggedValue::FromBoolean(false), sid);
+    auto* nf_obj = AllocateRuntime<JSNativeFunction>("next", std::move(step_cb), root, 0);
+    if (Realm::Current() && Realm::Current()->GetFunctionPrototype()) nf_obj->SetPrototype(Realm::Current()->GetFunctionPrototype());
+    helper->SetNamedProperty("next", TaggedValue::FromHeapObject(nf_obj), sid);
+    auto* rf_obj = AllocateRuntime<JSNativeFunction>("return", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue {
+        if (self.IsHeapObject() && self.AsHeapObject()->IsJSObject()) {
+            auto* s = static_cast<JSObject*>(self.AsHeapObject());
+            bool already_done = s->GetNamedProperty("__private__iter_done").ToBoolean();
+            uint32_t rsid = 9610;
+            s->SetNamedProperty("__private__iter_done", TaggedValue::FromBoolean(true), rsid);
+            if (!already_done) {
+                IterClose(s->GetNamedProperty("__private__iter_src"));
+            }
+        }
+        return MakeIterResObj(TaggedValue::Undefined(), true);
+    }, root, 0);
+    if (Realm::Current() && Realm::Current()->GetFunctionPrototype()) rf_obj->SetPrototype(Realm::Current()->GetFunctionPrototype());
+    helper->SetNamedProperty("return", TaggedValue::FromHeapObject(rf_obj), sid);
+    return TaggedValue::FromHeapObject(helper);
+}
+
+} // namespace
+
+void InitializeIteratorHelpersImpl(Realm& realm, JSObject* global, Shape* root, uint32_t& next_sid) {
+    auto make_iter_method = [root](std::string_view name, JSNativeFunction::MethodCallbackType cb, uint32_t len = 1) -> JSNativeFunction* {
+        auto* fn = AllocateRuntime<JSNativeFunction>(name, std::move(cb), root, len);
+        if (Realm::Current() && Realm::Current()->GetFunctionPrototype()) fn->SetPrototype(Realm::Current()->GetFunctionPrototype());
+        return fn;
+    };
+    auto* iter_proto = AllocateRuntime<JSObject>(root);
+    if (realm.GetObjectPrototype()) {
+        iter_proto->SetPrototype(realm.GetObjectPrototype());
+    }
+    realm.SetIteratorPrototype(iter_proto);
+    if (realm.GetGeneratorPrototype()) {
+        realm.GetGeneratorPrototype()->SetPrototype(iter_proto);
+    }
+
+    auto* iter_ctor = AllocateRuntime<JSNativeFunction>("Iterator", [](const std::vector<TaggedValue>&) -> TaggedValue {
+        IterThrowType("Abstract class Iterator not directly constructable");
+        return TaggedValue::Undefined();
+    }, root, 0);
+    if (realm.GetFunctionPrototype()) iter_ctor->SetPrototype(realm.GetFunctionPrototype());
+    iter_ctor->SetIsConstructor(true);
+    iter_ctor->AddCapturedRoot(TaggedValue::FromHeapObject(iter_proto));
+    iter_ctor->SetNamedProperty("prototype", TaggedValue::FromHeapObject(iter_proto), next_sid);
+    auto* from_fn = AllocateRuntime<JSNativeFunction>("from", [](const std::vector<TaggedValue>& args) -> TaggedValue {
+        if (args.empty() || args[0].IsNull() || args[0].IsUndefined()) {
+            IterThrowType("Iterator.from called on null or undefined");
+            return TaggedValue::Undefined();
+        }
+        Shape* rshape = Realm::Current() ? Realm::Current()->GetRootShape() : nullptr;
+        JSObject* iproto = Realm::Current() ? Realm::Current()->GetIteratorPrototype() : nullptr;
+        JSObject* fproto = Realm::Current() ? Realm::Current()->GetFunctionPrototype() : nullptr;
+        TaggedValue val = args[0];
+        if (val.IsHeapObject() && val.AsHeapObject()->IsString()) {
+            auto* w = AllocateRuntime<JSObject>(rshape);
+            if (iproto) w->SetPrototype(iproto);
+            uint32_t sid = 9620;
+            w->SetNamedProperty("__private__str", val, sid);
+            w->SetNamedProperty("__private__idx", TaggedValue::FromSmi(0), sid);
+            auto* wn = AllocateRuntime<JSNativeFunction>("next", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue {
+                auto* s = static_cast<JSObject*>(self.AsHeapObject());
+                TaggedValue sv = s->GetNamedProperty("__private__str");
+                int32_t idx = s->GetNamedProperty("__private__idx").IsSmi() ? s->GetNamedProperty("__private__idx").AsSmi() : 0;
+                std::string str(static_cast<JSString*>(sv.AsHeapObject())->View());
+                if (static_cast<size_t>(idx) < str.size()) {
+                    uint32_t sid2 = 9620;
+                    s->SetNamedProperty("__private__idx", TaggedValue::FromSmi(idx + 1), sid2);
+                    return MakeIterResObj(TaggedValue::FromHeapObject(AllocateRuntime<JSString>(str.substr(static_cast<size_t>(idx), 1))), false);
+                }
+                return MakeIterResObj(TaggedValue::Undefined(), true);
+            }, rshape, 0);
+            if (fproto) wn->SetPrototype(fproto);
+            w->SetNamedProperty("next", TaggedValue::FromHeapObject(wn), sid);
+            return TaggedValue::FromHeapObject(w);
+        }
+        if (!val.IsHeapObject() || !val.AsHeapObject()->IsECMAObject()) {
+            IterThrowType("Iterator.from called on non-object");
+            return TaggedValue::Undefined();
+        }
+        TaggedValue iter_fn = GetProperty(val, "@@iterator");
+        if (IterHasExc()) return TaggedValue::Undefined();
+        TaggedValue iterator = val;
+        if (!iter_fn.IsUndefined() && !iter_fn.IsNull()) {
+            if (!iter_fn.IsHeapObject() || !iter_fn.AsHeapObject()->IsFunction()) {
+                IterThrowType("Symbol.iterator is not a function");
+                return TaggedValue::Undefined();
+            }
+            iterator = CallFunction(iter_fn, val, {});
+            if (IterHasExc()) return TaggedValue::Undefined();
+            if (!iterator.IsHeapObject() || !iterator.AsHeapObject()->IsECMAObject()) {
+                IterThrowType("Symbol.iterator did not return an object");
+                return TaggedValue::Undefined();
+            }
+        }
+        JSObject* p = static_cast<JSObject*>(iterator.AsHeapObject())->GetPrototype();
+        while (p) {
+            if (p == iproto) return iterator;
+            p = p->GetPrototype();
+        }
+        TaggedValue next_fn = GetProperty(iterator, "next");
+        if (IterHasExc()) return TaggedValue::Undefined();
+        auto* wrap = AllocateRuntime<JSObject>(rshape);
+        if (iproto) wrap->SetPrototype(iproto);
+        uint32_t sid = 9625;
+        wrap->SetNamedProperty("__private__wrap_iter", iterator, sid);
+        wrap->SetNamedProperty("__private__wrap_next", next_fn, sid);
+        auto* wn = AllocateRuntime<JSNativeFunction>("next", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue {
+            auto* s = static_cast<JSObject*>(self.AsHeapObject());
+            return CallFunction(s->GetNamedProperty("__private__wrap_next"), s->GetNamedProperty("__private__wrap_iter"), {});
+        }, rshape, 0);
+        if (fproto) wn->SetPrototype(fproto);
+        wrap->SetNamedProperty("next", TaggedValue::FromHeapObject(wn), sid);
+        auto* wr = AllocateRuntime<JSNativeFunction>("return", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue {
+            auto* s = static_cast<JSObject*>(self.AsHeapObject());
+            TaggedValue it = s->GetNamedProperty("__private__wrap_iter");
+            TaggedValue rf = GetProperty(it, "return");
+            if (IterHasExc()) return TaggedValue::Undefined();
+            if (rf.IsUndefined() || rf.IsNull()) return MakeIterResObj(TaggedValue::Undefined(), true);
+            return CallFunction(rf, it, {});
+        }, rshape, 0);
+        if (fproto) wr->SetPrototype(fproto);
+        wrap->SetNamedProperty("return", TaggedValue::FromHeapObject(wr), sid);
+        return TaggedValue::FromHeapObject(wrap);
+    }, root, 1);
+    if (realm.GetFunctionPrototype()) from_fn->SetPrototype(realm.GetFunctionPrototype());
+    iter_ctor->SetNamedProperty("from", TaggedValue::FromHeapObject(from_fn), next_sid);
+
+    iter_proto->SetNamedProperty("constructor", TaggedValue::FromHeapObject(iter_ctor), next_sid);
+    iter_proto->SetNamedProperty("@@toStringTag", TaggedValue::FromHeapObject(AllocateRuntime<JSString>("Iterator")), next_sid);
+    iter_proto->SetOwnPropertyAttributes("@@toStringTag", PropertyAttributes::Configurable);
+    iter_proto->SetNamedProperty("@@iterator", TaggedValue::FromHeapObject(make_iter_method("[Symbol.iterator]", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue {
+        return self;
+    }, 0)), next_sid);
+
+    iter_proto->SetNamedProperty("map", TaggedValue::FromHeapObject(make_iter_method("map", [](TaggedValue self, const std::vector<TaggedValue>& args) -> TaggedValue {
+        TaggedValue next_fn;
+        if (!GetIterRecord(self, next_fn)) return TaggedValue::Undefined();
+        if (args.empty() || !args[0].IsHeapObject() || !args[0].AsHeapObject()->IsFunction()) {
+            IterClose(self);
+            IterThrowType("Iterator.prototype.map: mapper must be a function");
+            return TaggedValue::Undefined();
+        }
+        return MakeIterHelperObj(self, next_fn, args[0], [](TaggedValue helper, const std::vector<TaggedValue>&) -> TaggedValue {
+            auto* h = static_cast<JSObject*>(helper.AsHeapObject());
+            if (h->GetNamedProperty("__private__iter_done").ToBoolean()) return MakeIterResObj(TaggedValue::Undefined(), true);
+            TaggedValue src = h->GetNamedProperty("__private__iter_src");
+            TaggedValue nf = h->GetNamedProperty("__private__iter_next");
+            TaggedValue fn = h->GetNamedProperty("__private__iter_fn");
+            double idx = h->GetNamedProperty("__private__iter_idx").ToDouble();
+            TaggedValue val; bool done = false;
+            if (!IterStep(src, nf, val, done)) return TaggedValue::Undefined();
+            uint32_t sid = 9610;
+            if (done) {
+                h->SetNamedProperty("__private__iter_done", TaggedValue::FromBoolean(true), sid);
+                return MakeIterResObj(TaggedValue::Undefined(), true);
+            }
+            h->SetNamedProperty("__private__iter_idx", TaggedValue::FromDouble(idx + 1.0), sid);
+            TaggedValue mapped = CallFunction(fn, TaggedValue::Undefined(), {val, TaggedValue::FromDouble(idx)});
+            if (IterHasExc()) { IterClose(src); return TaggedValue::Undefined(); }
+            return MakeIterResObj(mapped, false);
+        });
+    })), next_sid);
+
+    iter_proto->SetNamedProperty("filter", TaggedValue::FromHeapObject(make_iter_method("filter", [](TaggedValue self, const std::vector<TaggedValue>& args) -> TaggedValue {
+        TaggedValue next_fn;
+        if (!GetIterRecord(self, next_fn)) return TaggedValue::Undefined();
+        if (args.empty() || !args[0].IsHeapObject() || !args[0].AsHeapObject()->IsFunction()) {
+            IterClose(self);
+            IterThrowType("Iterator.prototype.filter: predicate must be a function");
+            return TaggedValue::Undefined();
+        }
+        return MakeIterHelperObj(self, next_fn, args[0], [](TaggedValue helper, const std::vector<TaggedValue>&) -> TaggedValue {
+            auto* h = static_cast<JSObject*>(helper.AsHeapObject());
+            if (h->GetNamedProperty("__private__iter_done").ToBoolean()) return MakeIterResObj(TaggedValue::Undefined(), true);
+            TaggedValue src = h->GetNamedProperty("__private__iter_src");
+            TaggedValue nf = h->GetNamedProperty("__private__iter_next");
+            TaggedValue fn = h->GetNamedProperty("__private__iter_fn");
+            uint32_t sid = 9610;
+            while (true) {
+                double idx = h->GetNamedProperty("__private__iter_idx").ToDouble();
+                TaggedValue val; bool done = false;
+                if (!IterStep(src, nf, val, done)) return TaggedValue::Undefined();
+                if (done) {
+                    h->SetNamedProperty("__private__iter_done", TaggedValue::FromBoolean(true), sid);
+                    return MakeIterResObj(TaggedValue::Undefined(), true);
+                }
+                h->SetNamedProperty("__private__iter_idx", TaggedValue::FromDouble(idx + 1.0), sid);
+                TaggedValue ok = CallFunction(fn, TaggedValue::Undefined(), {val, TaggedValue::FromDouble(idx)});
+                if (IterHasExc()) { IterClose(src); return TaggedValue::Undefined(); }
+                if (ok.ToBoolean()) return MakeIterResObj(val, false);
+            }
+        });
+    })), next_sid);
+
+    iter_proto->SetNamedProperty("take", TaggedValue::FromHeapObject(make_iter_method("take", [](TaggedValue self, const std::vector<TaggedValue>& args) -> TaggedValue {
+        TaggedValue next_fn;
+        if (!GetIterRecord(self, next_fn)) return TaggedValue::Undefined();
+        double limit = 0.0;
+        if (!ToNonNegIterLimit(args.empty() ? TaggedValue::Undefined() : args[0], limit)) {
+            IterClose(self);
+            return TaggedValue::Undefined();
+        }
+        TaggedValue h = MakeIterHelperObj(self, next_fn, TaggedValue::Undefined(), [](TaggedValue helper, const std::vector<TaggedValue>&) -> TaggedValue {
+            auto* ho = static_cast<JSObject*>(helper.AsHeapObject());
+            if (ho->GetNamedProperty("__private__iter_done").ToBoolean()) return MakeIterResObj(TaggedValue::Undefined(), true);
+            double rem = ho->GetNamedProperty("__private__iter_rem").ToDouble();
+            TaggedValue src = ho->GetNamedProperty("__private__iter_src");
+            uint32_t sid = 9610;
+            if (rem <= 0.0) {
+                ho->SetNamedProperty("__private__iter_done", TaggedValue::FromBoolean(true), sid);
+                IterClose(src);
+                return MakeIterResObj(TaggedValue::Undefined(), true);
+            }
+            if (!std::isinf(rem)) ho->SetNamedProperty("__private__iter_rem", TaggedValue::FromDouble(rem - 1.0), sid);
+            TaggedValue val; bool done = false;
+            if (!IterStep(src, ho->GetNamedProperty("__private__iter_next"), val, done)) return TaggedValue::Undefined();
+            if (done) {
+                ho->SetNamedProperty("__private__iter_done", TaggedValue::FromBoolean(true), sid);
+                return MakeIterResObj(TaggedValue::Undefined(), true);
+            }
+            return MakeIterResObj(val, false);
+        });
+        uint32_t sid = 9610;
+        static_cast<JSObject*>(h.AsHeapObject())->SetNamedProperty("__private__iter_rem", TaggedValue::FromDouble(limit), sid);
+        return h;
+    })), next_sid);
+
+    iter_proto->SetNamedProperty("drop", TaggedValue::FromHeapObject(make_iter_method("drop", [](TaggedValue self, const std::vector<TaggedValue>& args) -> TaggedValue {
+        TaggedValue next_fn;
+        if (!GetIterRecord(self, next_fn)) return TaggedValue::Undefined();
+        double limit = 0.0;
+        if (!ToNonNegIterLimit(args.empty() ? TaggedValue::Undefined() : args[0], limit)) {
+            IterClose(self);
+            return TaggedValue::Undefined();
+        }
+        TaggedValue h = MakeIterHelperObj(self, next_fn, TaggedValue::Undefined(), [](TaggedValue helper, const std::vector<TaggedValue>&) -> TaggedValue {
+            auto* ho = static_cast<JSObject*>(helper.AsHeapObject());
+            if (ho->GetNamedProperty("__private__iter_done").ToBoolean()) return MakeIterResObj(TaggedValue::Undefined(), true);
+            TaggedValue src = ho->GetNamedProperty("__private__iter_src");
+            TaggedValue nf = ho->GetNamedProperty("__private__iter_next");
+            double rem = ho->GetNamedProperty("__private__iter_rem").ToDouble();
+            uint32_t sid = 9610;
+            while (rem > 0.0) {
+                TaggedValue tmp; bool done = false;
+                if (!IterStep(src, nf, tmp, done)) return TaggedValue::Undefined();
+                if (done) {
+                    ho->SetNamedProperty("__private__iter_done", TaggedValue::FromBoolean(true), sid);
+                    return MakeIterResObj(TaggedValue::Undefined(), true);
+                }
+                if (!std::isinf(rem)) { rem -= 1.0; ho->SetNamedProperty("__private__iter_rem", TaggedValue::FromDouble(rem), sid); }
+            }
+            TaggedValue val; bool done = false;
+            if (!IterStep(src, nf, val, done)) return TaggedValue::Undefined();
+            if (done) {
+                ho->SetNamedProperty("__private__iter_done", TaggedValue::FromBoolean(true), sid);
+                return MakeIterResObj(TaggedValue::Undefined(), true);
+            }
+            return MakeIterResObj(val, false);
+        });
+        uint32_t sid = 9610;
+        static_cast<JSObject*>(h.AsHeapObject())->SetNamedProperty("__private__iter_rem", TaggedValue::FromDouble(limit), sid);
+        return h;
+    })), next_sid);
+
+    iter_proto->SetNamedProperty("flatMap", TaggedValue::FromHeapObject(make_iter_method("flatMap", [](TaggedValue self, const std::vector<TaggedValue>& args) -> TaggedValue {
+        TaggedValue next_fn;
+        if (!GetIterRecord(self, next_fn)) return TaggedValue::Undefined();
+        if (args.empty() || !args[0].IsHeapObject() || !args[0].AsHeapObject()->IsFunction()) {
+            IterClose(self);
+            IterThrowType("Iterator.prototype.flatMap: mapper must be a function");
+            return TaggedValue::Undefined();
+        }
+        return MakeIterHelperObj(self, next_fn, args[0], [](TaggedValue helper, const std::vector<TaggedValue>&) -> TaggedValue {
+            auto* h = static_cast<JSObject*>(helper.AsHeapObject());
+            if (h->GetNamedProperty("__private__iter_done").ToBoolean()) return MakeIterResObj(TaggedValue::Undefined(), true);
+            TaggedValue src = h->GetNamedProperty("__private__iter_src");
+            TaggedValue nf = h->GetNamedProperty("__private__iter_next");
+            TaggedValue fn = h->GetNamedProperty("__private__iter_fn");
+            uint32_t sid = 9610;
+            while (true) {
+                TaggedValue inner = h->GetNamedProperty("__private__iter_inner");
+                if (!inner.IsUndefined() && !inner.IsEmpty()) {
+                    TaggedValue inner_next = h->GetNamedProperty("__private__iter_inner_next");
+                    TaggedValue iv; bool idone = false;
+                    if (!IterStep(inner, inner_next, iv, idone)) {
+                        IterClose(src);
+                        return TaggedValue::Undefined();
+                    }
+                    if (!idone) return MakeIterResObj(iv, false);
+                    h->SetNamedProperty("__private__iter_inner", TaggedValue::Undefined(), sid);
+                }
+                double idx = h->GetNamedProperty("__private__iter_idx").ToDouble();
+                TaggedValue val; bool done = false;
+                if (!IterStep(src, nf, val, done)) return TaggedValue::Undefined();
+                if (done) {
+                    h->SetNamedProperty("__private__iter_done", TaggedValue::FromBoolean(true), sid);
+                    return MakeIterResObj(TaggedValue::Undefined(), true);
+                }
+                h->SetNamedProperty("__private__iter_idx", TaggedValue::FromDouble(idx + 1.0), sid);
+                TaggedValue mapped = CallFunction(fn, TaggedValue::Undefined(), {val, TaggedValue::FromDouble(idx)});
+                if (IterHasExc()) { IterClose(src); return TaggedValue::Undefined(); }
+                if (!mapped.IsHeapObject() || !mapped.AsHeapObject()->IsECMAObject()) {
+                    IterClose(src);
+                    IterThrowType("Iterator.prototype.flatMap: mapper did not return an iterable");
+                    return TaggedValue::Undefined();
+                }
+                TaggedValue it_fn = GetProperty(mapped, "@@iterator");
+                if (IterHasExc()) { IterClose(src); return TaggedValue::Undefined(); }
+                TaggedValue new_inner = mapped;
+                if (!it_fn.IsUndefined() && !it_fn.IsNull()) {
+                    if (!it_fn.IsHeapObject() || !it_fn.AsHeapObject()->IsFunction()) {
+                        IterClose(src);
+                        IterThrowType("Symbol.iterator is not a function");
+                        return TaggedValue::Undefined();
+                    }
+                    new_inner = CallFunction(it_fn, mapped, {});
+                    if (IterHasExc()) { IterClose(src); return TaggedValue::Undefined(); }
+                }
+                TaggedValue new_inner_next = GetProperty(new_inner, "next");
+                if (IterHasExc() || !new_inner_next.IsHeapObject() || !new_inner_next.AsHeapObject()->IsFunction()) {
+                    IterClose(src);
+                    if (!IterHasExc()) IterThrowType("Iterator next is not a function");
+                    return TaggedValue::Undefined();
+                }
+                h->SetNamedProperty("__private__iter_inner", new_inner, sid);
+                h->SetNamedProperty("__private__iter_inner_next", new_inner_next, sid);
+            }
+        });
+    })), next_sid);
+
+    iter_proto->SetNamedProperty("toArray", TaggedValue::FromHeapObject(make_iter_method("toArray", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue {
+        TaggedValue next_fn;
+        if (!GetIterRecord(self, next_fn)) return TaggedValue::Undefined();
+        auto* arr = AllocateRuntime<JSArray>(Realm::Current() ? Realm::Current()->GetRootShape() : nullptr);
+        if (Realm::Current() && Realm::Current()->GetArrayPrototype()) arr->SetPrototype(Realm::Current()->GetArrayPrototype());
+        while (true) {
+            TaggedValue val; bool done = false;
+            if (!IterStep(self, next_fn, val, done)) return TaggedValue::Undefined();
+            if (done) return TaggedValue::FromHeapObject(arr);
+            arr->Push(val);
+        }
+    }, 0)), next_sid);
+
+    iter_proto->SetNamedProperty("forEach", TaggedValue::FromHeapObject(make_iter_method("forEach", [](TaggedValue self, const std::vector<TaggedValue>& args) -> TaggedValue {
+        TaggedValue next_fn;
+        if (!GetIterRecord(self, next_fn)) return TaggedValue::Undefined();
+        if (args.empty() || !args[0].IsHeapObject() || !args[0].AsHeapObject()->IsFunction()) {
+            IterClose(self);
+            IterThrowType("Iterator.prototype.forEach: callback must be a function");
+            return TaggedValue::Undefined();
+        }
+        double idx = 0.0;
+        while (true) {
+            TaggedValue val; bool done = false;
+            if (!IterStep(self, next_fn, val, done)) return TaggedValue::Undefined();
+            if (done) return TaggedValue::Undefined();
+            CallFunction(args[0], TaggedValue::Undefined(), {val, TaggedValue::FromDouble(idx++)});
+            if (IterHasExc()) { IterClose(self); return TaggedValue::Undefined(); }
+        }
+    })), next_sid);
+
+    iter_proto->SetNamedProperty("reduce", TaggedValue::FromHeapObject(make_iter_method("reduce", [](TaggedValue self, const std::vector<TaggedValue>& args) -> TaggedValue {
+        TaggedValue next_fn;
+        if (!GetIterRecord(self, next_fn)) return TaggedValue::Undefined();
+        if (args.empty() || !args[0].IsHeapObject() || !args[0].AsHeapObject()->IsFunction()) {
+            IterClose(self);
+            IterThrowType("Iterator.prototype.reduce: reducer must be a function");
+            return TaggedValue::Undefined();
+        }
+        bool has_acc = args.size() > 1;
+        TaggedValue acc = has_acc ? args[1] : TaggedValue::Undefined();
+        double idx = 0.0;
+        if (!has_acc) {
+            TaggedValue val; bool done = false;
+            if (!IterStep(self, next_fn, val, done)) return TaggedValue::Undefined();
+            if (done) {
+                IterThrowType("Reduce of empty iterator with no initial value");
+                return TaggedValue::Undefined();
+            }
+            acc = val;
+            idx = 1.0;
+        }
+        while (true) {
+            TaggedValue val; bool done = false;
+            if (!IterStep(self, next_fn, val, done)) return TaggedValue::Undefined();
+            if (done) return acc;
+            acc = CallFunction(args[0], TaggedValue::Undefined(), {acc, val, TaggedValue::FromDouble(idx++)});
+            if (IterHasExc()) { IterClose(self); return TaggedValue::Undefined(); }
+        }
+    })), next_sid);
+
+    iter_proto->SetNamedProperty("some", TaggedValue::FromHeapObject(make_iter_method("some", [](TaggedValue self, const std::vector<TaggedValue>& args) -> TaggedValue {
+        TaggedValue next_fn;
+        if (!GetIterRecord(self, next_fn)) return TaggedValue::Undefined();
+        if (args.empty() || !args[0].IsHeapObject() || !args[0].AsHeapObject()->IsFunction()) {
+            IterClose(self);
+            IterThrowType("Iterator.prototype.some: predicate must be a function");
+            return TaggedValue::Undefined();
+        }
+        double idx = 0.0;
+        while (true) {
+            TaggedValue val; bool done = false;
+            if (!IterStep(self, next_fn, val, done)) return TaggedValue::Undefined();
+            if (done) return TaggedValue::FromBoolean(false);
+            TaggedValue res = CallFunction(args[0], TaggedValue::Undefined(), {val, TaggedValue::FromDouble(idx++)});
+            if (IterHasExc()) { IterClose(self); return TaggedValue::Undefined(); }
+            if (res.ToBoolean()) { IterClose(self); return TaggedValue::FromBoolean(true); }
+        }
+    })), next_sid);
+
+    iter_proto->SetNamedProperty("every", TaggedValue::FromHeapObject(make_iter_method("every", [](TaggedValue self, const std::vector<TaggedValue>& args) -> TaggedValue {
+        TaggedValue next_fn;
+        if (!GetIterRecord(self, next_fn)) return TaggedValue::Undefined();
+        if (args.empty() || !args[0].IsHeapObject() || !args[0].AsHeapObject()->IsFunction()) {
+            IterClose(self);
+            IterThrowType("Iterator.prototype.every: predicate must be a function");
+            return TaggedValue::Undefined();
+        }
+        double idx = 0.0;
+        while (true) {
+            TaggedValue val; bool done = false;
+            if (!IterStep(self, next_fn, val, done)) return TaggedValue::Undefined();
+            if (done) return TaggedValue::FromBoolean(true);
+            TaggedValue res = CallFunction(args[0], TaggedValue::Undefined(), {val, TaggedValue::FromDouble(idx++)});
+            if (IterHasExc()) { IterClose(self); return TaggedValue::Undefined(); }
+            if (!res.ToBoolean()) { IterClose(self); return TaggedValue::FromBoolean(false); }
+        }
+    })), next_sid);
+
+    iter_proto->SetNamedProperty("find", TaggedValue::FromHeapObject(make_iter_method("find", [](TaggedValue self, const std::vector<TaggedValue>& args) -> TaggedValue {
+        TaggedValue next_fn;
+        if (!GetIterRecord(self, next_fn)) return TaggedValue::Undefined();
+        if (args.empty() || !args[0].IsHeapObject() || !args[0].AsHeapObject()->IsFunction()) {
+            IterClose(self);
+            IterThrowType("Iterator.prototype.find: predicate must be a function");
+            return TaggedValue::Undefined();
+        }
+        double idx = 0.0;
+        while (true) {
+            TaggedValue val; bool done = false;
+            if (!IterStep(self, next_fn, val, done)) return TaggedValue::Undefined();
+            if (done) return TaggedValue::Undefined();
+            TaggedValue res = CallFunction(args[0], TaggedValue::Undefined(), {val, TaggedValue::FromDouble(idx++)});
+            if (IterHasExc()) { IterClose(self); return TaggedValue::Undefined(); }
+            if (res.ToBoolean()) { IterClose(self); return val; }
+        }
+    })), next_sid);
+
+    global->SetNamedProperty("Iterator", TaggedValue::FromHeapObject(iter_ctor), next_sid);
 }
 
 } // namespace aether

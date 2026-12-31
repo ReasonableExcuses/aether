@@ -6164,6 +6164,9 @@ static TaggedValue Array_values(TaggedValue this_val, const std::vector<TaggedVa
                 ? static_cast<JSObject*>(this_val.AsHeapObject()) : nullptr;
     auto idx_ptr = std::make_shared<size_t>(0);
     auto* iter_obj = AllocateRuntime<JSObject>(Realm::Current() ? Realm::Current()->GetRootShape() : nullptr);
+    if (Realm::Current() && Realm::Current()->GetIteratorPrototype()) {
+        iter_obj->SetPrototype(Realm::Current()->GetIteratorPrototype());
+    }
     auto* next_fn = AllocateRuntime<JSNativeFunction>("next", [obj, idx_ptr](const std::vector<TaggedValue>&) -> TaggedValue {
         if (!obj) return TaggedValue::FromHeapObject(CreateIterResult(TaggedValue::Undefined(), true));
         size_t len = 0;
@@ -6195,6 +6198,9 @@ static TaggedValue Array_keys(TaggedValue this_val, const std::vector<TaggedValu
                 ? static_cast<JSObject*>(this_val.AsHeapObject()) : nullptr;
     auto idx_ptr = std::make_shared<size_t>(0);
     auto* iter_obj = AllocateRuntime<JSObject>(Realm::Current() ? Realm::Current()->GetRootShape() : nullptr);
+    if (Realm::Current() && Realm::Current()->GetIteratorPrototype()) {
+        iter_obj->SetPrototype(Realm::Current()->GetIteratorPrototype());
+    }
     auto* next_fn = AllocateRuntime<JSNativeFunction>("next", [obj, idx_ptr](const std::vector<TaggedValue>&) -> TaggedValue {
         if (!obj) return TaggedValue::FromHeapObject(CreateIterResult(TaggedValue::Undefined(), true));
         size_t len = 0;
@@ -6225,6 +6231,9 @@ static TaggedValue Array_entries(TaggedValue this_val, const std::vector<TaggedV
                 ? static_cast<JSObject*>(this_val.AsHeapObject()) : nullptr;
     auto idx_ptr = std::make_shared<size_t>(0);
     auto* iter_obj = AllocateRuntime<JSObject>(Realm::Current() ? Realm::Current()->GetRootShape() : nullptr);
+    if (Realm::Current() && Realm::Current()->GetIteratorPrototype()) {
+        iter_obj->SetPrototype(Realm::Current()->GetIteratorPrototype());
+    }
     auto* next_fn = AllocateRuntime<JSNativeFunction>("next", [obj, idx_ptr](const std::vector<TaggedValue>&) -> TaggedValue {
         if (!obj) return TaggedValue::FromHeapObject(CreateIterResult(TaggedValue::Undefined(), true));
         size_t len = 0;
@@ -8682,7 +8691,7 @@ void Realm::InitializeIntrinsics(Heap& heap) {
     };
     for (const char* gname : {
         "Object", "Function", "Array", "String", "Number", "Boolean", "BigInt",
-        "Date", "RegExp", "Promise", "Map", "Set", "WeakMap", "WeakSet",
+        "Date", "RegExp", "Promise", "Map", "Set", "WeakMap", "WeakSet", "Iterator",
         "Math", "JSON", "Reflect", "Atomics", "ArrayBuffer", "DataView",
         "Symbol", "Error", "TypeError", "RangeError", "ReferenceError",
         "SyntaxError", "EvalError", "URIError", "AggregateError"
@@ -8912,7 +8921,7 @@ void Realm::UpdatePointers(const std::function<HeapObject*(HeapObject*)>& resolv
     fix(object_prototype_); fix(function_prototype_); fix(array_prototype_); fix(string_prototype_);
     fix(map_prototype_); fix(set_prototype_); fix(promise_prototype_); fix(regexp_prototype_);
     fix(array_buffer_prototype_); fix(typed_array_prototype_); fix(data_view_prototype_);
-    fix(generator_prototype_); fix(async_generator_prototype_); fix(number_prototype_);
+    fix(generator_prototype_); fix(async_generator_prototype_); fix(iterator_prototype_); fix(number_prototype_);
     fix(boolean_prototype_); fix(date_prototype_); fix(symbol_prototype_); fix(bigint_prototype_);
     auto fix_val = [&](TaggedValue& val) {
         if (val.IsHeapObject()) if (auto* f = resolve(val.AsHeapObject())) val = TaggedValue::FromHeapObject(f);

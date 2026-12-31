@@ -207,6 +207,8 @@ public:
     JSObject* GetDataViewPrototype() const noexcept { return data_view_prototype_; }
     JSObject* GetGeneratorPrototype() const noexcept { return generator_prototype_; }
     JSObject* GetAsyncGeneratorPrototype() const noexcept { return async_generator_prototype_; }
+    JSObject* GetIteratorPrototype() const noexcept { return iterator_prototype_; }
+    void SetIteratorPrototype(JSObject* proto) noexcept { iterator_prototype_ = proto; }
     JSObject* GetNumberPrototype() const noexcept { return number_prototype_; }
     void SetNumberPrototype(JSObject* proto) noexcept { number_prototype_ = proto; }
     JSObject* GetBooleanPrototype() const noexcept { return boolean_prototype_; }
@@ -271,6 +273,7 @@ private:
     JSObject* data_view_prototype_{nullptr};
     JSObject* generator_prototype_{nullptr};
     JSObject* async_generator_prototype_{nullptr};
+    JSObject* iterator_prototype_{nullptr};
     JSObject* object_prototype_{nullptr};
     JSObject* function_prototype_{nullptr};
     TaggedValue symbol_iterator_{TaggedValue::Undefined()};
