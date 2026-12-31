@@ -1136,6 +1136,9 @@ public:
     size_t Length() const noexcept { return elements_ ? elements_->Length() : 0; }
     size_t Capacity() const noexcept { return elements_ ? elements_->Capacity() : 0; }
     FixedArray* ElementsArray() const noexcept { return elements_; }
+    int32_t ElementsByteOffset() const noexcept {
+        return static_cast<int32_t>(reinterpret_cast<const char*>(&elements_) - reinterpret_cast<const char*>(this));
+    }
     TaggedValue* Data() noexcept { return elements_ ? elements_->elements() : nullptr; }
     const TaggedValue* Data() const noexcept { return elements_ ? elements_->elements() : nullptr; }
 
@@ -1409,6 +1412,9 @@ public:
     LexicalEnvironment* Outer() const noexcept { return outer_; }
     size_t SlotCount() const noexcept { return slots_ ? slots_->Length() : 0; }
     FixedArray* SlotsArray() const noexcept { return slots_; }
+    int32_t SlotsByteOffset() const noexcept {
+        return static_cast<int32_t>(reinterpret_cast<const char*>(&slots_) - reinterpret_cast<const char*>(this));
+    }
 
     TaggedValue GetSlot(size_t index) const {
         if (AETHER_UNLIKELY(!slots_ || index >= slots_->Length())) {

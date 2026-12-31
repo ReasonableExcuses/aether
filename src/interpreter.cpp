@@ -22,6 +22,10 @@ namespace {
 thread_local LexicalEnvironment* g_jit_current_env = nullptr;
 } // namespace
 
+extern "C" void* Aether_JIT_CurrentEnv() {
+    return g_jit_current_env;
+}
+
 extern "C" uint64_t Aether_JIT_LdaCurrentContextSlot(uint32_t slot) {
     if (!g_jit_current_env || slot >= g_jit_current_env->SlotCount()) return TaggedValue::Empty().RawBits();
     return g_jit_current_env->GetSlot(slot).RawBits();
