@@ -789,13 +789,19 @@ public:
     JSObject(JSObject&& other) noexcept
         : HeapObject(std::move(other)),
           prototype_(other.prototype_),
-          extra_(std::move(other.extra_)) {
+          extra_bits_(other.extra_bits_) {
+        other.extra_bits_ = 0;
         for (size_t i = 0; i < Shape::kDefaultInObjectProperties; ++i) {
             in_object_slots_[i] = other.in_object_slots_[i];
         }
     }
 
-    virtual ~JSObject() = default;
+    virtual ~JSObject() {
+        if (extra_bits_ != 0 && (extra_bits_ & 1ULL) == 0) {
+            delete reinterpret_cast<ObjectExtraData*>(extra_bits_);
+            extra_bits_ = 0;
+        }
+    }
 
     HeapObject* RelocateTo(void* dst) override {
         return new (dst) JSObject(std::move(*this));
@@ -811,14 +817,15 @@ public:
         if (AETHER_UNLIKELY(slot_index < Shape::kDefaultInObjectProperties)) {
             return TaggedValue::Empty();
         }
-        if (!extra_ || !extra_->out_of_line_slots) {
+        FixedArray* ool = GetOutOfLineSlots();
+        if (!ool) {
             return TaggedValue::Empty();
         }
         size_t ool_idx = slot_index - Shape::kDefaultInObjectProperties;
-        if (AETHER_UNLIKELY(ool_idx >= extra_->out_of_line_slots->Length())) {
+        if (AETHER_UNLIKELY(ool_idx >= ool->Length())) {
             return TaggedValue::Empty();
         }
-        return extra_->out_of_line_slots->Get(static_cast<uint32_t>(ool_idx));
+        return ool->Get(static_cast<uint32_t>(ool_idx));
     }
 
     void PrepareFastSlot(uint32_t slot_index, bool in_object);
@@ -832,8 +839,7 @@ public:
         } else {
             PrepareFastSlot(slot_index, false);
             size_t ool_idx = slot_index - Shape::kDefaultInObjectProperties;
-            auto& extra = EnsureExtra();
-            extra.out_of_line_slots->Set(static_cast<uint32_t>(ool_idx), value);
+            GetOutOfLineSlots()->Set(static_cast<uint32_t>(ool_idx), value);
         }
         if (AETHER_UNLIKELY(IsOld() && value.IsHeapObject())) {
             RecordWriteBarrier(this, value);
@@ -880,13 +886,15 @@ public:
     }
 
     bool IsDeletedProperty(std::string_view key) const {
-        if (!extra_ || !extra_->deleted_properties) return false;
-        return extra_->deleted_properties->count(key) > 0;
+        ObjectExtraData* extra = GetExtraData();
+        if (!extra || !extra->deleted_properties) return false;
+        return extra->deleted_properties->count(key) > 0;
     }
     void ClearDeletedProperty(std::string_view key) {
-        if (extra_ && extra_->deleted_properties) {
-            auto it = extra_->deleted_properties->find(key);
-            if (it != extra_->deleted_properties->end()) extra_->deleted_properties->erase(it);
+        ObjectExtraData* extra = GetExtraData();
+        if (extra && extra->deleted_properties) {
+            auto it = extra->deleted_properties->find(key);
+            if (it != extra->deleted_properties->end()) extra->deleted_properties->erase(it);
         }
     }
     void MarkDeletedProperty(std::string_view key) {
@@ -903,8 +911,9 @@ public:
     }
     const auto& GetDeletedProperties() const noexcept {
         static const detail::PropertySet kEmptySet;
-        if (!extra_ || !extra_->deleted_properties) return kEmptySet.Get();
-        return extra_->deleted_properties->Get();
+        ObjectExtraData* extra = GetExtraData();
+        if (!extra || !extra->deleted_properties) return kEmptySet.Get();
+        return extra->deleted_properties->Get();
     }
 
     void SetAccessor(std::string_view key, TaggedValue getter, TaggedValue setter,
@@ -929,42 +938,49 @@ public:
         }
     }
     const AccessorDescriptor* GetAccessor(std::string_view key) const {
-        if (!extra_ || !extra_->accessors) return nullptr;
-        auto it = extra_->accessors->find(key);
-        if (it != extra_->accessors->end()) return &it->second;
+        ObjectExtraData* extra = GetExtraData();
+        if (!extra || !extra->accessors) return nullptr;
+        auto it = extra->accessors->find(key);
+        if (it != extra->accessors->end()) return &it->second;
         return nullptr;
     }
     bool HasAccessor(std::string_view key) const {
-        if (!extra_ || !extra_->accessors) return false;
-        return extra_->accessors->count(key) > 0;
+        ObjectExtraData* extra = GetExtraData();
+        if (!extra || !extra->accessors) return false;
+        return extra->accessors->count(key) > 0;
     }
     bool RemoveAccessor(std::string_view key) {
-        if (!extra_ || !extra_->accessors) return false;
-        auto it = extra_->accessors->find(key);
-        if (it != extra_->accessors->end()) {
-            extra_->accessors->erase(it);
+        ObjectExtraData* extra = GetExtraData();
+        if (!extra || !extra->accessors) return false;
+        auto it = extra->accessors->find(key);
+        if (it != extra->accessors->end()) {
+            extra->accessors->erase(it);
             return true;
         }
         return false;
     }
     size_t AccessorCount() const noexcept {
-        if (!extra_ || !extra_->accessors) return 0;
-        return extra_->accessors->size();
+        ObjectExtraData* extra = GetExtraData();
+        if (!extra || !extra->accessors) return 0;
+        return extra->accessors->size();
     }
     const auto& GetAccessors() const {
         static const detail::PropertyMap<AccessorDescriptor> kEmptyMap;
-        if (!extra_ || !extra_->accessors) return kEmptyMap.Get();
-        return extra_->accessors->Get();
+        ObjectExtraData* extra = GetExtraData();
+        if (!extra || !extra->accessors) return kEmptyMap.Get();
+        return extra->accessors->Get();
     }
 
     bool HasOwnAttributeOverride(std::string_view key) const {
-        if (!extra_ || !extra_->own_attributes) return false;
-        return extra_->own_attributes->count(key) > 0;
+        ObjectExtraData* extra = GetExtraData();
+        if (!extra || !extra->own_attributes) return false;
+        return extra->own_attributes->count(key) > 0;
     }
     PropertyAttributes GetOwnAttributeOverride(std::string_view key) const {
-        if (!extra_ || !extra_->own_attributes) return PropertyAttributes::None;
-        auto it = extra_->own_attributes->find(key);
-        if (it != extra_->own_attributes->end()) return it->second;
+        ObjectExtraData* extra = GetExtraData();
+        if (!extra || !extra->own_attributes) return PropertyAttributes::None;
+        auto it = extra->own_attributes->find(key);
+        if (it != extra->own_attributes->end()) return it->second;
         return PropertyAttributes::None;
     }
     void SetOwnAttributeOverride(std::string_view key, PropertyAttributes attr) {
@@ -982,22 +998,46 @@ public:
         }
     }
     void RemoveOwnAttributeOverride(std::string_view key) {
-        if (extra_ && extra_->own_attributes) {
-            auto it = extra_->own_attributes->find(key);
-            if (it != extra_->own_attributes->end()) extra_->own_attributes->erase(it);
+        ObjectExtraData* extra = GetExtraData();
+        if (extra && extra->own_attributes) {
+            auto it = extra->own_attributes->find(key);
+            if (it != extra->own_attributes->end()) extra->own_attributes->erase(it);
         }
     }
     size_t OwnAttributeOverrideCount() const {
-        if (!extra_ || !extra_->own_attributes) return 0;
-        return extra_->own_attributes->size();
+        ObjectExtraData* extra = GetExtraData();
+        if (!extra || !extra->own_attributes) return 0;
+        return extra->own_attributes->size();
     }
 
-    ObjectExtraData* GetExtraData() const noexcept { return extra_.get(); }
-    ObjectExtraData& EnsureExtra() {
-        if (!extra_) {
-            extra_ = std::make_unique<ObjectExtraData>();
+    AETHER_ALWAYS_INLINE FixedArray* GetOutOfLineSlots() const noexcept {
+        if (extra_bits_ == 0) return nullptr;
+        if (AETHER_LIKELY((extra_bits_ & 1ULL) != 0)) {
+            return reinterpret_cast<FixedArray*>(extra_bits_ & ~1ULL);
         }
-        return *extra_;
+        return reinterpret_cast<ObjectExtraData*>(extra_bits_)->out_of_line_slots;
+    }
+    AETHER_ALWAYS_INLINE void SetOutOfLineSlots(FixedArray* ool) noexcept {
+        if (extra_bits_ == 0 || (extra_bits_ & 1ULL) != 0) {
+            extra_bits_ = ool ? (reinterpret_cast<uintptr_t>(ool) | 1ULL) : 0;
+        } else {
+            reinterpret_cast<ObjectExtraData*>(extra_bits_)->out_of_line_slots = ool;
+        }
+    }
+    AETHER_ALWAYS_INLINE ObjectExtraData* GetExtraData() const noexcept {
+        if (extra_bits_ == 0 || (extra_bits_ & 1ULL) != 0) return nullptr;
+        return reinterpret_cast<ObjectExtraData*>(extra_bits_);
+    }
+    ObjectExtraData& EnsureExtra() {
+        if (extra_bits_ == 0) {
+            extra_bits_ = reinterpret_cast<uintptr_t>(new ObjectExtraData());
+        } else if ((extra_bits_ & 1ULL) != 0) {
+            FixedArray* existing_ool = reinterpret_cast<FixedArray*>(extra_bits_ & ~1ULL);
+            auto* extra = new ObjectExtraData();
+            extra->out_of_line_slots = existing_ool;
+            extra_bits_ = reinterpret_cast<uintptr_t>(extra);
+        }
+        return *reinterpret_cast<ObjectExtraData*>(extra_bits_);
     }
 
     size_t ObjectSize() const override { return sizeof(JSObject); }
@@ -1014,18 +1054,28 @@ public:
                 visitor->Visit(&in_object_slots_[i]);
             }
         }
-        if (extra_) {
-            if (extra_->out_of_line_slots) {
-                TaggedValue ool_val = TaggedValue::FromHeapObject(extra_->out_of_line_slots);
+        if (extra_bits_ != 0) {
+            if ((extra_bits_ & 1ULL) != 0) {
+                FixedArray* ool = reinterpret_cast<FixedArray*>(extra_bits_ & ~1ULL);
+                TaggedValue ool_val = TaggedValue::FromHeapObject(ool);
                 visitor->Visit(&ool_val);
                 if (ool_val.IsHeapObject()) {
-                    extra_->out_of_line_slots = ool_val.As<FixedArray>();
+                    extra_bits_ = reinterpret_cast<uintptr_t>(ool_val.As<FixedArray>()) | 1ULL;
                 }
-            }
-            if (extra_->accessors) {
-                for (auto& [k, acc] : *extra_->accessors) {
-                    if (!acc.getter.IsEmpty()) visitor->Visit(&acc.getter);
-                    if (!acc.setter.IsEmpty()) visitor->Visit(&acc.setter);
+            } else {
+                auto* extra = reinterpret_cast<ObjectExtraData*>(extra_bits_);
+                if (extra->out_of_line_slots) {
+                    TaggedValue ool_val = TaggedValue::FromHeapObject(extra->out_of_line_slots);
+                    visitor->Visit(&ool_val);
+                    if (ool_val.IsHeapObject()) {
+                        extra->out_of_line_slots = ool_val.As<FixedArray>();
+                    }
+                }
+                if (extra->accessors) {
+                    for (auto& [k, acc] : *extra->accessors) {
+                        if (!acc.getter.IsEmpty()) visitor->Visit(&acc.getter);
+                        if (!acc.setter.IsEmpty()) visitor->Visit(&acc.setter);
+                    }
                 }
             }
         }
@@ -1044,7 +1094,9 @@ private:
 
     JSObject* prototype_{nullptr};
     TaggedValue in_object_slots_[Shape::kDefaultInObjectProperties];
-    std::unique_ptr<ObjectExtraData> extra_{nullptr};
+    // Bit 0 == 1: tagged GC-managed FixedArray* (zero C++ malloc/free for normal objects).
+    // Bit 0 == 0 && non-zero: owned ObjectExtraData* (accessors/overrides/deleted props).
+    uintptr_t extra_bits_{0};
 };
 
 static_assert(sizeof(JSObject) == 56, "sizeof(JSObject) must be 56 bytes");

@@ -1475,7 +1475,7 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
 
                 TaggedValue rhs = frame.GetRegister(reg);
                 if (slot_id != 0) {
-                    FeedbackSlot& slot = bytecode.GetFeedbackVector().GetSlot(slot_id);
+                    FeedbackSlot& slot = bytecode.GetFeedbackVector().GetSlotFast(slot_id);
                     slot.RecordType(acc_);
                     slot.RecordType(rhs);
                 }
@@ -1613,7 +1613,7 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
 
                 TaggedValue rhs = frame.GetRegister(reg);
                 if (slot_id != 0) {
-                    FeedbackSlot& slot = bytecode.GetFeedbackVector().GetSlot(slot_id);
+                    FeedbackSlot& slot = bytecode.GetFeedbackVector().GetSlotFast(slot_id);
                     slot.RecordType(acc_);
                     slot.RecordType(rhs);
                 }
@@ -1685,7 +1685,7 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
 
                 TaggedValue rhs = frame.GetRegister(reg);
                 if (slot_id != 0) {
-                    FeedbackSlot& slot = bytecode.GetFeedbackVector().GetSlot(slot_id);
+                    FeedbackSlot& slot = bytecode.GetFeedbackVector().GetSlotFast(slot_id);
                     slot.RecordType(acc_);
                     slot.RecordType(rhs);
                 }
@@ -3697,7 +3697,7 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
                             js_obj->SetShape(ic_slot.target_shape);
                             break;
                         }
-                        if (!js_obj->HasAccessor(prop_key) && !js_obj->IsDeletedProperty(prop_key)) {
+                        if (!js_obj->GetExtraData() || (!js_obj->HasAccessor(prop_key) && !js_obj->IsDeletedProperty(prop_key))) {
                             // Out-of-line transition IC hit: skip Shape lookup & FindOrCreateTransition
                             js_obj->PrepareFastSlot(ic_slot.cached_slot, false);
                             js_obj->SetFastSlot(ic_slot.cached_slot, false, acc_);

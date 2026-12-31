@@ -58,11 +58,11 @@ void TestObjectInObjectStorage() {
     assert(obj.GetFastSlot(0, true).AsSmi() == 1);
     assert(obj.GetFastSlot(1, true).AsSmi() == 2);
 
-    // Adding 3rd property spills out-of-line into extra data
+    // Adding 3rd property spills out-of-line into a direct GC-managed FixedArray (no ObjectExtraData malloc)
     obj.SetNamedProperty("c", TaggedValue::FromSmi(3), sid);
-    assert(obj.GetExtraData() != nullptr);
-    assert(obj.GetExtraData()->out_of_line_slots != nullptr);
-    assert(obj.GetExtraData()->out_of_line_slots->Length() > 0);
+    assert(obj.GetExtraData() == nullptr);
+    assert(obj.GetOutOfLineSlots() != nullptr);
+    assert(obj.GetOutOfLineSlots()->Length() > 0);
     assert(obj.GetNamedProperty("c").AsSmi() == 3);
     assert(obj.GetFastSlot(2, false).AsSmi() == 3);
 
