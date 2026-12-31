@@ -1028,6 +1028,12 @@ public:
         if (extra_bits_ == 0 || (extra_bits_ & 1ULL) != 0) return nullptr;
         return reinterpret_cast<ObjectExtraData*>(extra_bits_);
     }
+    AETHER_ALWAYS_INLINE bool HasAnyAccessorsOrDeleted() const noexcept {
+        ObjectExtraData* extra = GetExtraData();
+        if (AETHER_LIKELY(!extra)) return false;
+        return (extra->accessors && extra->accessors->size() > 0) ||
+               (extra->deleted_properties && extra->deleted_properties->size() > 0);
+    }
     ObjectExtraData& EnsureExtra() {
         if (extra_bits_ == 0) {
             extra_bits_ = reinterpret_cast<uintptr_t>(new ObjectExtraData());

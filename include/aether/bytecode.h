@@ -195,12 +195,70 @@ struct FeedbackSlot {
         Any    = 0xFF
     };
 
+    static constexpr uint8_t kMaxPolyEntries = 4;
+
+    struct PolyEntry {
+        Shape* shape{nullptr};
+        Shape* aux_shape{nullptr}; // holder_shape for proto loads, target_shape for transitions
+        uint32_t slot{0};
+        uint8_t in_object{1};
+        uint8_t is_proto{0};
+    };
+
     State state{State::Uninitialized};
     uint8_t observed_type{static_cast<uint8_t>(ObservedType::None)};
+    uint8_t poly_count{0};
+    uint8_t is_proto_load{0};
     Shape* cached_shape{nullptr};
-    Shape* target_shape{nullptr}; // Non-null for StaNamed transition ICs (cached_shape -> target_shape)
+    Shape* target_shape{nullptr}; // Non-null for StaNamed transition ICs or LdaNamed proto-holder shape
     uint32_t cached_slot{0};
     bool cached_in_object{true};
+    PolyEntry poly[kMaxPolyEntries]{};
+
+    void RecordLoadIC(Shape* obj_shape, uint32_t slot_idx, bool in_obj, Shape* proto_holder_shape = nullptr) noexcept {
+        const uint8_t is_proto = proto_holder_shape ? 1 : 0;
+        if (state == State::Megamorphic) return;
+        if (state == State::Uninitialized) {
+            state = State::Monomorphic;
+            cached_shape = obj_shape;
+            target_shape = proto_holder_shape;
+            cached_slot = slot_idx;
+            cached_in_object = in_obj;
+            is_proto_load = is_proto;
+            return;
+        }
+        if (state == State::Monomorphic) {
+            if (cached_shape == obj_shape) {
+                target_shape = proto_holder_shape;
+                cached_slot = slot_idx;
+                cached_in_object = in_obj;
+                is_proto_load = is_proto;
+                return;
+            }
+            // Promote Monomorphic -> Polymorphic (2 entries)
+            state = State::Polymorphic;
+            poly[0] = {cached_shape, target_shape, cached_slot, static_cast<uint8_t>(cached_in_object ? 1 : 0), is_proto_load};
+            poly[1] = {obj_shape, proto_holder_shape, slot_idx, static_cast<uint8_t>(in_obj ? 1 : 0), is_proto};
+            poly_count = 2;
+            return;
+        }
+        // Polymorphic
+        for (uint8_t i = 0; i < poly_count; ++i) {
+            if (poly[i].shape == obj_shape) {
+                poly[i].aux_shape = proto_holder_shape;
+                poly[i].slot = slot_idx;
+                poly[i].in_object = static_cast<uint8_t>(in_obj ? 1 : 0);
+                poly[i].is_proto = is_proto;
+                return;
+            }
+        }
+        if (poly_count < kMaxPolyEntries) {
+            poly[poly_count++] = {obj_shape, proto_holder_shape, slot_idx, static_cast<uint8_t>(in_obj ? 1 : 0), is_proto};
+        } else {
+            state = State::Megamorphic;
+            poly_count = 0;
+        }
+    }
 
     void RecordType(const TaggedValue& val) {
         if (val.IsSmi()) {
@@ -219,10 +277,13 @@ struct FeedbackSlot {
     void Reset() noexcept {
         state = State::Uninitialized;
         observed_type = static_cast<uint8_t>(ObservedType::None);
+        poly_count = 0;
+        is_proto_load = 0;
         cached_shape = nullptr;
         target_shape = nullptr;
         cached_slot = 0;
         cached_in_object = true;
+        for (auto& e : poly) e = PolyEntry{};
     }
 };
 
@@ -297,14 +358,26 @@ public:
     void PruneDeadShapes(const std::unordered_set<Shape*>& live_shapes) {
         std::lock_guard<std::mutex> lock(mutex_);
         for (auto& slot : slots_) {
-            const bool src_dead = slot.cached_shape && live_shapes.find(slot.cached_shape) == live_shapes.end();
-            const bool dst_dead = slot.target_shape && live_shapes.find(slot.target_shape) == live_shapes.end();
-            if (src_dead || dst_dead) {
+            bool dead = (slot.cached_shape && live_shapes.find(slot.cached_shape) == live_shapes.end()) ||
+                        (slot.target_shape && live_shapes.find(slot.target_shape) == live_shapes.end());
+            if (!dead && slot.state == FeedbackSlot::State::Polymorphic) {
+                for (uint8_t i = 0; i < slot.poly_count; ++i) {
+                    if ((slot.poly[i].shape && live_shapes.find(slot.poly[i].shape) == live_shapes.end()) ||
+                        (slot.poly[i].aux_shape && live_shapes.find(slot.poly[i].aux_shape) == live_shapes.end())) {
+                        dead = true;
+                        break;
+                    }
+                }
+            }
+            if (dead) {
                 slot.state = FeedbackSlot::State::Uninitialized;
+                slot.poly_count = 0;
+                slot.is_proto_load = 0;
                 slot.cached_shape = nullptr;
                 slot.target_shape = nullptr;
                 slot.cached_slot = 0;
                 slot.cached_in_object = true;
+                for (auto& e : slot.poly) e = FeedbackSlot::PolyEntry{};
             }
         }
     }
@@ -313,10 +386,13 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         for (auto& slot : slots_) {
             slot.state = FeedbackSlot::State::Uninitialized;
+            slot.poly_count = 0;
+            slot.is_proto_load = 0;
             slot.cached_shape = nullptr;
             slot.target_shape = nullptr;
             slot.cached_slot = 0;
             slot.cached_in_object = true;
+            for (auto& e : slot.poly) e = FeedbackSlot::PolyEntry{};
         }
     }
 

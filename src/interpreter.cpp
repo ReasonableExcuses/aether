@@ -3390,6 +3390,13 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
                     break;
                 }
 
+                if (obj_val.AsHeapObject()->IsArray() && prop_key == "length") {
+                    size_t len = static_cast<JSArray*>(obj_val.AsHeapObject())->Length();
+                    acc_ = len <= 0x7FFFFFFFULL ? TaggedValue::FromSmi(static_cast<int32_t>(len))
+                                                : TaggedValue::FromDouble(static_cast<double>(len));
+                    break;
+                }
+
                 if (obj_val.AsHeapObject()->IsTypedArray()) {
                     auto* t_arr = static_cast<JSTypedArray*>(obj_val.AsHeapObject());
                     if (prop_key == "length") {
@@ -3449,7 +3456,7 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
                 assert(obj_val.AsHeapObject()->IsJSObject());
                 JSObject* js_obj = static_cast<JSObject*>(obj_val.AsHeapObject());
 
-                // Inline Cache check
+                // Inline Cache check (Monomorphic own + depth-1 proto + 4-entry Polymorphic PIC)
                 FeedbackSlot& ic_slot = bytecode.GetFeedbackVector().GetSlotFast(slot_id);
                 Shape* obj_shape = js_obj->GetShape();
                 if (obj_shape == nullptr && Realm::Current()) {
@@ -3457,21 +3464,68 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
                     js_obj->SetShape(obj_shape);
                 }
 
-                if (obj_shape && AETHER_LIKELY(ic_slot.state == FeedbackSlot::State::Monomorphic && ic_slot.target_shape == nullptr && ic_slot.cached_shape == obj_shape)) {
-                    // Monomorphic IC Hit: Direct O(1) slot read
-                    acc_ = js_obj->GetFastSlot(ic_slot.cached_slot, ic_slot.cached_in_object);
-                } else {
-                    // IC Miss: Slow path lookup and IC transition
+                if (obj_shape && AETHER_LIKELY(ic_slot.state == FeedbackSlot::State::Monomorphic && ic_slot.cached_shape == obj_shape)) {
+                    if (AETHER_LIKELY(!ic_slot.is_proto_load && !js_obj->HasAnyAccessorsOrDeleted())) {
+                        // Monomorphic own IC hit
+                        TaggedValue v = js_obj->GetFastSlot(ic_slot.cached_slot, ic_slot.cached_in_object);
+                        if (AETHER_LIKELY(!v.IsEmpty())) {
+                            acc_ = v;
+                            break;
+                        }
+                    }
+                    if (ic_slot.is_proto_load && !js_obj->HasAnyAccessorsOrDeleted()) {
+                        JSObject* proto = js_obj->GetPrototype();
+                        if (proto && proto->GetShape() == ic_slot.target_shape && !proto->HasAnyAccessorsOrDeleted()) {
+                            // Monomorphic depth-1 prototype IC hit (e.g. class/prototype methods)
+                            TaggedValue v = proto->GetFastSlot(ic_slot.cached_slot, ic_slot.cached_in_object);
+                            if (AETHER_LIKELY(!v.IsEmpty())) {
+                                acc_ = v;
+                                break;
+                            }
+                        }
+                    }
+                } else if (obj_shape && ic_slot.state == FeedbackSlot::State::Polymorphic && !js_obj->HasAnyAccessorsOrDeleted()) {
+                    bool pic_hit = false;
+                    for (uint8_t i = 0; i < ic_slot.poly_count; ++i) {
+                        const auto& e = ic_slot.poly[i];
+                        if (e.shape == obj_shape) {
+                            if (!e.is_proto) {
+                                TaggedValue v = js_obj->GetFastSlot(e.slot, e.in_object != 0);
+                                if (AETHER_LIKELY(!v.IsEmpty())) { acc_ = v; pic_hit = true; }
+                            } else {
+                                JSObject* proto = js_obj->GetPrototype();
+                                if (proto && proto->GetShape() == e.aux_shape && !proto->HasAnyAccessorsOrDeleted()) {
+                                    TaggedValue v = proto->GetFastSlot(e.slot, e.in_object != 0);
+                                    if (AETHER_LIKELY(!v.IsEmpty())) { acc_ = v; pic_hit = true; }
+                                }
+                            }
+                            break;
+                        }
+                    }
+                    if (pic_hit) break;
+                }
+
+                {
+                    // IC Miss: Slow path lookup and PIC update
                     acc_ = js_obj->GetNamedPropertyWithReceiver(prop_key, obj_val);
 
-                    // Update IC to Monomorphic
-                    if (obj_shape) {
+                    if (obj_shape && ic_slot.state != FeedbackSlot::State::Megamorphic &&
+                        !js_obj->IsFunction() && !js_obj->HasAnyAccessorsOrDeleted()) {
                         if (const PropertyDescriptor* desc = obj_shape->LookupProperty(prop_key)) {
-                            ic_slot.state = FeedbackSlot::State::Monomorphic;
-                            ic_slot.target_shape = nullptr;
-                            ic_slot.cached_shape = obj_shape;
-                            ic_slot.cached_slot = desc->slot_index;
-                            ic_slot.cached_in_object = desc->is_in_object;
+                            if (!js_obj->GetFastSlot(desc->slot_index, desc->is_in_object).IsEmpty()) {
+                                ic_slot.RecordLoadIC(obj_shape, desc->slot_index, desc->is_in_object, nullptr);
+                            }
+                        } else if (!js_obj->IsArray() || !js_obj->HasOwnProperty(prop_key)) {
+                            if (JSObject* proto = js_obj->GetPrototype()) {
+                                Shape* proto_shape = proto->GetShape();
+                                if (proto_shape && !proto->HasAnyAccessorsOrDeleted()) {
+                                    if (const PropertyDescriptor* pdesc = proto_shape->LookupProperty(prop_key)) {
+                                        if (!proto->GetFastSlot(pdesc->slot_index, pdesc->is_in_object).IsEmpty()) {
+                                            ic_slot.RecordLoadIC(obj_shape, pdesc->slot_index, pdesc->is_in_object, proto_shape);
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -3698,9 +3752,12 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
                             break;
                         }
                         if (!js_obj->GetExtraData() || (!js_obj->HasAccessor(prop_key) && !js_obj->IsDeletedProperty(prop_key))) {
-                            // Out-of-line transition IC hit: skip Shape lookup & FindOrCreateTransition
+                            // Out-of-line transition IC hit: single PrepareFastSlot + direct slot write
                             js_obj->PrepareFastSlot(ic_slot.cached_slot, false);
-                            js_obj->SetFastSlot(ic_slot.cached_slot, false, acc_);
+                            js_obj->GetOutOfLineSlots()->Set(ic_slot.cached_slot - Shape::kDefaultInObjectProperties, acc_);
+                            if (AETHER_UNLIKELY(js_obj->IsOld() && acc_.IsHeapObject())) {
+                                RecordWriteBarrier(js_obj, acc_);
+                            }
                             js_obj->SetShape(ic_slot.target_shape);
                             break;
                         }
