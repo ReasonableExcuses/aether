@@ -974,10 +974,12 @@ Token Lexer::ScanTemplateLiteral() {
             // Scan embedded expression until closing '}'
             int brace_depth = 1;
             std::string expr_text;
+            bool can_regex = true;
             while (!IsAtEnd() && brace_depth > 0) {
                 char ec = Peek();
                 if (ec == '{') {
                     brace_depth++;
+                    can_regex = true;
                     expr_text.push_back(Advance());
                 } else if (ec == '}') {
                     brace_depth--;
@@ -985,7 +987,51 @@ Token Lexer::ScanTemplateLiteral() {
                         Advance(); // Consume closing '}'
                         break;
                     }
+                    can_regex = false;
                     expr_text.push_back(Advance());
+                } else if (ec == '/' && PeekNext() == '/') {
+                    // Single-line comment inside template expression
+                    while (!IsAtEnd() && Peek() != '\n' && Peek() != '\r') {
+                        expr_text.push_back(Advance());
+                    }
+                } else if (ec == '/' && PeekNext() == '*') {
+                    // Multi-line comment inside template expression
+                    expr_text.push_back(Advance());
+                    expr_text.push_back(Advance());
+                    while (!IsAtEnd()) {
+                        if (Peek() == '*' && PeekNext() == '/') {
+                            expr_text.push_back(Advance());
+                            expr_text.push_back(Advance());
+                            break;
+                        }
+                        if (Peek() == '\n') { line_++; column_ = 1; }
+                        expr_text.push_back(Advance());
+                    }
+                } else if (ec == '/' && can_regex) {
+                    // RegExp literal inside template expression
+                    expr_text.push_back(Advance());
+                    bool in_class = false;
+                    while (!IsAtEnd()) {
+                        char rc = Advance();
+                        expr_text.push_back(rc);
+                        if (rc == '\\' && !IsAtEnd()) {
+                            expr_text.push_back(Advance());
+                        } else if (rc == '[') {
+                            in_class = true;
+                        } else if (rc == ']') {
+                            in_class = false;
+                        } else if (rc == '/' && !in_class) {
+                            break;
+                        } else if (rc == '\n') {
+                            line_++;
+                            column_ = 1;
+                            break;
+                        }
+                    }
+                    while (!IsAtEnd() && std::isalpha(static_cast<unsigned char>(Peek()))) {
+                        expr_text.push_back(Advance());
+                    }
+                    can_regex = false;
                 } else if (ec == '"' || ec == '\'') {
                     char q = Advance();
                     expr_text.push_back(q);
@@ -996,6 +1042,7 @@ Token Lexer::ScanTemplateLiteral() {
                         if (!IsAtEnd()) expr_text.push_back(Advance());
                     }
                     if (!IsAtEnd()) expr_text.push_back(Advance());
+                    can_regex = false;
                 } else if (ec == '`') {
                     char q = Advance();
                     expr_text.push_back(q);
@@ -1006,10 +1053,17 @@ Token Lexer::ScanTemplateLiteral() {
                         if (!IsAtEnd()) expr_text.push_back(Advance());
                     }
                     if (!IsAtEnd()) expr_text.push_back(Advance());
+                    can_regex = false;
                 } else {
                     if (ec == '\n') {
                         line_++;
                         column_ = 1;
+                    } else if (!std::isspace(static_cast<unsigned char>(ec))) {
+                        can_regex = (ec == '(' || ec == ',' || ec == '=' || ec == ':' ||
+                                     ec == '[' || ec == '!' || ec == '&' || ec == '|' ||
+                                     ec == '?' || ec == ';' || ec == '~' || ec == '^' ||
+                                     ec == '+' || ec == '-' || ec == '*' || ec == '%' ||
+                                     ec == '<' || ec == '>');
                     }
                     expr_text.push_back(Advance());
                 }
