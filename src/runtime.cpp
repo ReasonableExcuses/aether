@@ -4577,15 +4577,37 @@ static TaggedValue JSON_stringify(const std::vector<TaggedValue>& args) {
 
 class SimpleJSONParser {
 public:
-    explicit SimpleJSONParser(std::string_view text) : text_(text), pos_(0) {}
+    explicit SimpleJSONParser(std::string_view text) : text_(text), pos_(0), failed_(false) {}
 
     TaggedValue Parse() {
         SkipWhitespace();
-        if (pos_ >= text_.size()) return TaggedValue::Undefined();
-        return ParseValue();
+        if (pos_ >= text_.size()) {
+            Fail("Unexpected end of JSON input");
+            return TaggedValue::Undefined();
+        }
+        TaggedValue val = ParseValue();
+        if (failed_) return TaggedValue::Undefined();
+        SkipWhitespace();
+        if (pos_ < text_.size()) {
+            Fail("Unexpected token in JSON");
+            return TaggedValue::Undefined();
+        }
+        return val;
     }
 
+    bool Failed() const noexcept { return failed_; }
+
 private:
+    void Fail(const char* msg) {
+        if (!failed_) {
+            failed_ = true;
+            if (Interpreter::Current()) {
+                Interpreter::Current()->SetPendingException(TaggedValue::FromHeapObject(
+                    AllocateRuntime<JSError>("SyntaxError", msg)));
+            }
+        }
+    }
+
     void SkipWhitespace() {
         while (pos_ < text_.size() && (text_[pos_] == ' ' || text_[pos_] == '\t' || text_[pos_] == '\n' || text_[pos_] == '\r')) {
             pos_++;
@@ -4594,7 +4616,7 @@ private:
 
     TaggedValue ParseValue() {
         SkipWhitespace();
-        if (pos_ >= text_.size()) return TaggedValue::Undefined();
+        if (pos_ >= text_.size()) { Fail("Unexpected end of JSON input"); return TaggedValue::Undefined(); }
         char c = text_[pos_];
         if (c == 'n') return ParseNull();
         if (c == 't' || c == 'f') return ParseBool();
@@ -4602,6 +4624,7 @@ private:
         if (c == '[') return ParseArray();
         if (c == '{') return ParseObject();
         if (c == '-' || std::isdigit(static_cast<unsigned char>(c))) return ParseNumber();
+        Fail("Unexpected token in JSON");
         return TaggedValue::Undefined();
     }
 
@@ -4610,6 +4633,7 @@ private:
             pos_ += 4;
             return TaggedValue::Null();
         }
+        Fail("Unexpected token in JSON");
         return TaggedValue::Undefined();
     }
 
@@ -4622,37 +4646,61 @@ private:
             pos_ += 5;
             return TaggedValue::False();
         }
+        Fail("Unexpected token in JSON");
         return TaggedValue::Undefined();
     }
 
     TaggedValue ParseNumber() {
         size_t start = pos_;
-        if (text_[pos_] == '-') pos_++;
-        while (pos_ < text_.size() && std::isdigit(static_cast<unsigned char>(text_[pos_]))) pos_++;
+        if (text_[pos_] == '-') {
+            pos_++;
+            if (pos_ >= text_.size() || !std::isdigit(static_cast<unsigned char>(text_[pos_]))) {
+                Fail("Invalid number in JSON");
+                return TaggedValue::Undefined();
+            }
+        }
+        if (text_[pos_] == '0') {
+            pos_++;
+            if (pos_ < text_.size() && std::isdigit(static_cast<unsigned char>(text_[pos_]))) {
+                Fail("Leading zero in JSON number");
+                return TaggedValue::Undefined();
+            }
+        } else {
+            while (pos_ < text_.size() && std::isdigit(static_cast<unsigned char>(text_[pos_]))) pos_++;
+        }
         bool is_float = false;
         if (pos_ < text_.size() && text_[pos_] == '.') {
             is_float = true;
             pos_++;
+            if (pos_ >= text_.size() || !std::isdigit(static_cast<unsigned char>(text_[pos_]))) {
+                Fail("Invalid fraction in JSON number");
+                return TaggedValue::Undefined();
+            }
             while (pos_ < text_.size() && std::isdigit(static_cast<unsigned char>(text_[pos_]))) pos_++;
         }
         if (pos_ < text_.size() && (text_[pos_] == 'e' || text_[pos_] == 'E')) {
             is_float = true;
             pos_++;
             if (pos_ < text_.size() && (text_[pos_] == '+' || text_[pos_] == '-')) pos_++;
+            if (pos_ >= text_.size() || !std::isdigit(static_cast<unsigned char>(text_[pos_]))) {
+                Fail("Invalid exponent in JSON number");
+                return TaggedValue::Undefined();
+            }
             while (pos_ < text_.size() && std::isdigit(static_cast<unsigned char>(text_[pos_]))) pos_++;
         }
         std::string num_str(text_.substr(start, pos_ - start));
-        if (is_float) {
-            return TaggedValue::FromDouble(std::stod(num_str));
-        }
         try {
+            if (is_float) {
+                return TaggedValue::FromDouble(std::stod(num_str));
+            }
             int64_t val = std::stoll(num_str);
             if (val >= INT32_MIN && val <= INT32_MAX) {
                 return TaggedValue::FromSmi(static_cast<int32_t>(val));
             }
             return TaggedValue::FromDouble(static_cast<double>(val));
         } catch (...) {
-            return TaggedValue::FromDouble(std::stod(num_str));
+            try { return TaggedValue::FromDouble(std::stod(num_str)); }
+            catch (...) { Fail("Invalid number in JSON"); return TaggedValue::Undefined(); }
         }
     }
 
@@ -4660,24 +4708,55 @@ private:
         pos_++; // skip initial '"'
         std::string res;
         while (pos_ < text_.size()) {
-            char c = text_[pos_++];
+            unsigned char c = static_cast<unsigned char>(text_[pos_++]);
             if (c == '"') {
                 return TaggedValue::FromHeapObject(AllocateRuntime<JSString>(res));
             }
-            if (c == '\\' && pos_ < text_.size()) {
+            if (c < 0x20) {
+                Fail("Bad control character in string literal in JSON");
+                return TaggedValue::Undefined();
+            }
+            if (c == '\\') {
+                if (pos_ >= text_.size()) { Fail("Unterminated escape in JSON string"); return TaggedValue::Undefined(); }
                 char esc = text_[pos_++];
                 if (esc == '"') res += '"';
                 else if (esc == '\\') res += '\\';
                 else if (esc == '/') res += '/';
+                else if (esc == 'b') res += '\b';
+                else if (esc == 'f') res += '\f';
                 else if (esc == 'n') res += '\n';
                 else if (esc == 'r') res += '\r';
                 else if (esc == 't') res += '\t';
-                else res += esc;
+                else if (esc == 'u') {
+                    if (pos_ + 4 > text_.size()) { Fail("Bad Unicode escape in JSON"); return TaggedValue::Undefined(); }
+                    uint32_t cp = 0;
+                    for (int i = 0; i < 4; ++i) {
+                        char hc = text_[pos_++];
+                        int hv = (hc >= '0' && hc <= '9') ? (hc - '0') :
+                                 (hc >= 'a' && hc <= 'f') ? (10 + hc - 'a') :
+                                 (hc >= 'A' && hc <= 'F') ? (10 + hc - 'A') : -1;
+                        if (hv < 0) { Fail("Bad Unicode escape in JSON"); return TaggedValue::Undefined(); }
+                        cp = (cp << 4) | static_cast<uint32_t>(hv);
+                    }
+                    if (cp < 0x80) res.push_back(static_cast<char>(cp));
+                    else if (cp < 0x800) {
+                        res.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+                        res.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                    } else {
+                        res.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+                        res.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+                        res.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                    }
+                } else {
+                    Fail("Bad escaped character in JSON");
+                    return TaggedValue::Undefined();
+                }
             } else {
-                res += c;
+                res += static_cast<char>(c);
             }
         }
-        return TaggedValue::FromHeapObject(AllocateRuntime<JSString>(res));
+        Fail("Unterminated string in JSON");
+        return TaggedValue::Undefined();
     }
 
     TaggedValue ParseArray() {
@@ -4693,19 +4772,26 @@ private:
         }
         while (pos_ < text_.size()) {
             TaggedValue val = ParseValue();
+            if (failed_) return TaggedValue::Undefined();
             arr->Push(val);
             SkipWhitespace();
             if (pos_ < text_.size() && text_[pos_] == ',') {
                 pos_++;
                 SkipWhitespace();
+                if (pos_ >= text_.size() || text_[pos_] == ']') {
+                    Fail("Unexpected trailing comma in JSON array");
+                    return TaggedValue::Undefined();
+                }
             } else if (pos_ < text_.size() && text_[pos_] == ']') {
                 pos_++;
-                break;
+                return TaggedValue::FromHeapObject(arr);
             } else {
-                break;
+                Fail("Expected ',' or ']' in JSON array");
+                return TaggedValue::Undefined();
             }
         }
-        return TaggedValue::FromHeapObject(arr);
+        Fail("Unterminated array in JSON");
+        return TaggedValue::Undefined();
     }
 
     TaggedValue ParseObject() {
@@ -4719,36 +4805,50 @@ private:
         }
         while (pos_ < text_.size()) {
             SkipWhitespace();
-            if (text_[pos_] != '"') break;
+            if (pos_ >= text_.size() || text_[pos_] != '"') {
+                Fail("Expected property name or '}' in JSON object");
+                return TaggedValue::Undefined();
+            }
             TaggedValue key_val = ParseString();
+            if (failed_) return TaggedValue::Undefined();
             std::string key = key_val.ToString();
             SkipWhitespace();
-            if (pos_ < text_.size() && text_[pos_] == ':') {
-                pos_++;
+            if (pos_ >= text_.size() || text_[pos_] != ':') {
+                Fail("Expected ':' after property name in JSON");
+                return TaggedValue::Undefined();
             }
+            pos_++;
             TaggedValue val = ParseValue();
+            if (failed_) return TaggedValue::Undefined();
             obj->SetNamedProperty(key, val, next_shape_id);
             SkipWhitespace();
             if (pos_ < text_.size() && text_[pos_] == ',') {
                 pos_++;
                 SkipWhitespace();
+                if (pos_ >= text_.size() || text_[pos_] == '}') {
+                    Fail("Unexpected trailing comma in JSON object");
+                    return TaggedValue::Undefined();
+                }
             } else if (pos_ < text_.size() && text_[pos_] == '}') {
                 pos_++;
-                break;
+                return TaggedValue::FromHeapObject(obj);
             } else {
-                break;
+                Fail("Expected ',' or '}' in JSON object");
+                return TaggedValue::Undefined();
             }
         }
-        return TaggedValue::FromHeapObject(obj);
+        Fail("Unterminated object in JSON");
+        return TaggedValue::Undefined();
     }
 
     std::string_view text_;
     size_t pos_;
+    bool failed_;
 };
 
 static TaggedValue JSON_parse(const std::vector<TaggedValue>& args) {
-    if (args.empty()) return TaggedValue::Undefined();
-    std::string text = args[0].ToString();
+    std::string text = args.empty() ? "undefined" : args[0].ToString();
+    if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return TaggedValue::Undefined();
     SimpleJSONParser parser(text);
     return parser.Parse();
 }
@@ -8026,6 +8126,46 @@ void Realm::InitializeIntrinsics(Heap& heap) {
     json_object_->SetOwnPropertyAttributes("parse", PropertyAttributes::Writable | PropertyAttributes::Configurable);
     json_object_->SetNamedProperty("stringify", TaggedValue::FromHeapObject(make_native("stringify", &JSON_stringify, 3)), next_shape_id_);
     json_object_->SetOwnPropertyAttributes("stringify", PropertyAttributes::Writable | PropertyAttributes::Configurable);
+    auto* raw_json_fn = make_native("rawJSON", [](const std::vector<TaggedValue>& args) -> TaggedValue {
+        std::string s = args.empty() ? "undefined" : args[0].ToString();
+        if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return TaggedValue::Undefined();
+        if (s.empty() || s.front() == ' ' || s.front() == '\t' || s.front() == '\n' || s.front() == '\r' ||
+            s.back() == ' ' || s.back() == '\t' || s.back() == '\n' || s.back() == '\r') {
+            if (Interpreter::Current()) {
+                Interpreter::Current()->SetPendingException(TaggedValue::FromHeapObject(
+                    AllocateRuntime<JSError>("SyntaxError", "Invalid raw JSON string")));
+            }
+            return TaggedValue::Undefined();
+        }
+        SimpleJSONParser p(s);
+        TaggedValue parsed = p.Parse();
+        if (p.Failed() || (parsed.IsHeapObject() && parsed.AsHeapObject()->IsJSObject())) {
+            if (Interpreter::Current() && !Interpreter::Current()->HasPendingException()) {
+                Interpreter::Current()->SetPendingException(TaggedValue::FromHeapObject(
+                    AllocateRuntime<JSError>("SyntaxError", "JSON.rawJSON cannot be an object or array")));
+            }
+            return TaggedValue::Undefined();
+        }
+        auto* obj = AllocateRuntime<JSObject>(Realm::Current() ? Realm::Current()->GetRootShape() : nullptr);
+        obj->SetPrototype(nullptr);
+        uint32_t sid = 9750;
+        obj->SetNamedProperty("rawJSON", TaggedValue::FromHeapObject(AllocateRuntime<JSString>(s)), sid);
+        obj->SetOwnPropertyAttributes("rawJSON", PropertyAttributes::Enumerable);
+        obj->SetNamedProperty("__is_raw_json__", TaggedValue::True(), sid);
+        obj->SetOwnPropertyAttributes("__is_raw_json__", PropertyAttributes::None);
+        obj->PreventExtensions();
+        return TaggedValue::FromHeapObject(obj);
+    }, 1);
+    json_object_->SetNamedProperty("rawJSON", TaggedValue::FromHeapObject(raw_json_fn), next_shape_id_);
+    json_object_->SetOwnPropertyAttributes("rawJSON", PropertyAttributes::Writable | PropertyAttributes::Configurable);
+    auto* is_raw_json_fn = make_native("isRawJSON", [](const std::vector<TaggedValue>& args) -> TaggedValue {
+        if (args.empty() || !args[0].IsHeapObject() || !args[0].AsHeapObject()->IsJSObject()) {
+            return TaggedValue::FromBoolean(false);
+        }
+        return TaggedValue::FromBoolean(static_cast<JSObject*>(args[0].AsHeapObject())->HasOwnProperty("__is_raw_json__"));
+    }, 1);
+    json_object_->SetNamedProperty("isRawJSON", TaggedValue::FromHeapObject(is_raw_json_fn), next_shape_id_);
+    json_object_->SetOwnPropertyAttributes("isRawJSON", PropertyAttributes::Writable | PropertyAttributes::Configurable);
     json_object_->SetNamedProperty("@@toStringTag", TaggedValue::FromHeapObject(AllocateRuntime<JSString>("JSON")), next_shape_id_);
     json_object_->SetOwnPropertyAttributes("@@toStringTag", PropertyAttributes::Configurable);
 
@@ -9171,6 +9311,12 @@ void Realm::InitializeIntrinsics(Heap& heap) {
     };
 
     auto* error_ctor = make_error_ctor("Error", object_prototype_, function_prototype_);
+    auto* is_error_fn = make_native("isError", [](const std::vector<TaggedValue>& args) -> TaggedValue {
+        if (args.empty() || !args[0].IsHeapObject()) return TaggedValue::FromBoolean(false);
+        return TaggedValue::FromBoolean(args[0].AsHeapObject()->IsError());
+    }, 1);
+    error_ctor->SetNamedProperty("isError", TaggedValue::FromHeapObject(is_error_fn), next_shape_id_);
+    error_ctor->SetOwnPropertyAttributes("isError", PropertyAttributes::Writable | PropertyAttributes::Configurable);
     JSObject* error_proto = nullptr;
     TaggedValue ep = error_ctor->GetNamedProperty("prototype");
     if (ep.IsHeapObject() && ep.AsHeapObject()->IsJSObject()) {

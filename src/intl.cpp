@@ -2724,7 +2724,98 @@ void InitializeBigInt(Realm& realm) {
             return TaggedValue::Undefined();
         })), next_sid);
 
-    auto* bigint_ctor = make_native("BigInt", [](const std::vector<TaggedValue>& args) -> TaggedValue {
+    auto to_index_checked = [](TaggedValue v, int64_t& out) -> bool {
+        if (v.IsUndefined()) { out = 0; return true; }
+        if (v.IsSymbol() || v.IsBigInt()) {
+            if (Interpreter::Current()) {
+                Interpreter::Current()->SetPendingException(TaggedValue::FromHeapObject(
+                    AllocateRuntime<JSError>("TypeError", "Cannot convert a Symbol or BigInt value to a number")));
+            }
+            return false;
+        }
+        double d = v.ToDouble();
+        if (std::isnan(d) || d == 0.0) { out = 0; return true; }
+        d = std::trunc(d);
+        if (d < 0.0 || d > 9007199254740991.0) {
+            if (Interpreter::Current()) {
+                Interpreter::Current()->SetPendingException(TaggedValue::FromHeapObject(
+                    AllocateRuntime<JSError>("RangeError", "Invalid index")));
+            }
+            return false;
+        }
+        out = static_cast<int64_t>(d);
+        return true;
+    };
+
+    auto to_bigint_checked = [](TaggedValue v, std::string& out_dec) -> bool {
+        if (v.IsHeapObject() && v.AsHeapObject()->IsBigInt()) {
+            out_dec = static_cast<JSBigInt*>(v.AsHeapObject())->StringValue();
+            return true;
+        }
+        if (v.IsBoolean()) {
+            out_dec = v.AsBoolean() ? "1" : "0";
+            return true;
+        }
+        if (v.IsHeapObject() && v.AsHeapObject()->IsString()) {
+            std::string s = static_cast<JSString*>(v.AsHeapObject())->Value();
+            size_t a = s.find_first_not_of(" \t\n\r\v\f");
+            if (a == std::string::npos) { out_dec = "0"; return true; }
+            size_t b = s.find_last_not_of(" \t\n\r\v\f");
+            s = s.substr(a, b - a + 1);
+            if (s.size() >= 3 && s[0] == '0' && (s[1] == 'b' || s[1] == 'B' || s[1] == 'o' || s[1] == 'O' || s[1] == 'x' || s[1] == 'X')) {
+                int base = (s[1] == 'b' || s[1] == 'B') ? 2 : ((s[1] == 'o' || s[1] == 'O') ? 8 : 16);
+                std::string digits = s.substr(2);
+                std::string dec = "0";
+                for (char c : digits) {
+                    int d = -1;
+                    if (c >= '0' && c <= '9') d = c - '0';
+                    else if (c >= 'a' && c <= 'f') d = 10 + (c - 'a');
+                    else if (c >= 'A' && c <= 'F') d = 10 + (c - 'A');
+                    if (d < 0 || d >= base) {
+                        if (Interpreter::Current()) {
+                            Interpreter::Current()->SetPendingException(TaggedValue::FromHeapObject(
+                                AllocateRuntime<JSError>("SyntaxError", "Cannot convert " + s + " to a BigInt")));
+                        }
+                        return false;
+                    }
+                    int carry = d;
+                    for (int i = static_cast<int>(dec.size()) - 1; i >= 0; --i) {
+                        int cur = (dec[i] - '0') * base + carry;
+                        dec[i] = static_cast<char>('0' + (cur % 10));
+                        carry = cur / 10;
+                    }
+                    while (carry > 0) {
+                        dec.insert(dec.begin(), static_cast<char>('0' + (carry % 10)));
+                        carry /= 10;
+                    }
+                }
+                size_t nz = dec.find_first_not_of('0');
+                out_dec = (nz == std::string::npos) ? "0" : dec.substr(nz);
+                return true;
+            }
+            size_t idx = 0;
+            bool neg = false;
+            if (s[0] == '+' || s[0] == '-') { neg = (s[0] == '-'); idx = 1; }
+            if (idx >= s.size() || s.find_first_not_of("0123456789", idx) != std::string::npos) {
+                if (Interpreter::Current()) {
+                    Interpreter::Current()->SetPendingException(TaggedValue::FromHeapObject(
+                        AllocateRuntime<JSError>("SyntaxError", "Cannot convert " + s + " to a BigInt")));
+                }
+                return false;
+            }
+            size_t nz = s.find_first_not_of('0', idx);
+            if (nz == std::string::npos) { out_dec = "0"; return true; }
+            out_dec = (neg ? "-" : "") + s.substr(nz);
+            return true;
+        }
+        if (Interpreter::Current()) {
+            Interpreter::Current()->SetPendingException(TaggedValue::FromHeapObject(
+                AllocateRuntime<JSError>("TypeError", "Cannot convert value to a BigInt")));
+        }
+        return false;
+    };
+
+    auto* bigint_ctor = make_native("BigInt", [to_bigint_checked](const std::vector<TaggedValue>& args) -> TaggedValue {
         bool is_construct = Interpreter::Current() && !Interpreter::Current()->GetNewTarget().IsUndefined();
         if (is_construct) {
             if (Interpreter::Current()) {
@@ -2732,8 +2823,11 @@ void InitializeBigInt(Realm& realm) {
             }
             return TaggedValue::Undefined();
         }
-        if (args.empty()) {
-            return TaggedValue::FromHeapObject(AllocateRuntime<JSBigInt>(0));
+        if (args.empty() || args[0].IsUndefined() || args[0].IsNull() || args[0].IsSymbol()) {
+            if (Interpreter::Current()) {
+                Interpreter::Current()->SetPendingException(TaggedValue::FromHeapObject(AllocateRuntime<JSError>("TypeError", "Cannot convert value to a BigInt")));
+            }
+            return TaggedValue::Undefined();
         }
         TaggedValue v = args[0];
         if (v.IsHeapObject() && v.AsHeapObject()->IsBigInt()) {
@@ -2752,23 +2846,49 @@ void InitializeBigInt(Realm& realm) {
             }
             return TaggedValue::FromHeapObject(AllocateRuntime<JSBigInt>(static_cast<int64_t>(d)));
         }
-        if (v.IsBoolean()) {
-            return TaggedValue::FromHeapObject(AllocateRuntime<JSBigInt>(v.ToBoolean() ? 1 : 0));
-        }
-        if (v.IsHeapObject() && v.AsHeapObject()->IsString()) {
-            std::string s = static_cast<JSString*>(v.AsHeapObject())->Value();
-            try {
-                int64_t n = std::stoll(s, nullptr, 0);
-                return TaggedValue::FromHeapObject(AllocateRuntime<JSBigInt>(n));
-            } catch (...) {
-                if (Interpreter::Current()) {
-                    Interpreter::Current()->SetPendingException(TaggedValue::FromHeapObject(AllocateRuntime<JSError>("SyntaxError", "Cannot convert to BigInt")));
-                }
-                return TaggedValue::Undefined();
-            }
-        }
-        return TaggedValue::FromHeapObject(AllocateRuntime<JSBigInt>(0));
+        std::string dec;
+        if (!to_bigint_checked(v, dec)) return TaggedValue::Undefined();
+        return TaggedValue::FromHeapObject(AllocateRuntime<JSBigInt>(dec));
     });
+
+    auto make_as_n = [&](const char* name, bool is_signed) {
+        auto* fn = make_native(name, [to_index_checked, to_bigint_checked, is_signed](const std::vector<TaggedValue>& args) -> TaggedValue {
+            int64_t bits = 0;
+            if (!to_index_checked(args.empty() ? TaggedValue::Undefined() : args[0], bits)) return TaggedValue::Undefined();
+            std::string dec;
+            if (!to_bigint_checked(args.size() > 1 ? args[1] : TaggedValue::Undefined(), dec)) return TaggedValue::Undefined();
+            if (bits == 0) return TaggedValue::FromHeapObject(AllocateRuntime<JSBigInt>(0));
+            if (bits <= 64) {
+                const uint64_t mask = (bits == 64) ? ~uint64_t{0} : ((uint64_t{1} << bits) - 1);
+                const bool neg = (!dec.empty() && dec[0] == '-');
+                uint64_t mod = 0;
+                for (size_t i = neg ? 1 : 0; i < dec.size(); ++i) {
+                    mod = (mod * 10ULL + static_cast<uint64_t>(dec[i] - '0')) & mask;
+                }
+                if (neg) {
+                    mod = (0ULL - mod) & mask;
+                }
+                if (is_signed) {
+                    if (bits < 64 && (mod & (uint64_t{1} << (bits - 1)))) {
+                        int64_t sv = static_cast<int64_t>(mod) - static_cast<int64_t>(uint64_t{1} << bits);
+                        return TaggedValue::FromHeapObject(AllocateRuntime<JSBigInt>(sv));
+                    }
+                    if (bits == 64) {
+                        return TaggedValue::FromHeapObject(AllocateRuntime<JSBigInt>(static_cast<int64_t>(mod)));
+                    }
+                    return TaggedValue::FromHeapObject(AllocateRuntime<JSBigInt>(static_cast<int64_t>(mod)));
+                }
+                return TaggedValue::FromHeapObject(AllocateRuntime<JSBigInt>(std::to_string(mod)));
+            }
+            return TaggedValue::FromHeapObject(AllocateRuntime<JSBigInt>(dec));
+        });
+        fn->SetNamedProperty("length", TaggedValue::FromSmi(2), next_sid);
+        fn->SetOwnPropertyAttributes("length", PropertyAttributes::Configurable);
+        bigint_ctor->SetNamedProperty(name, TaggedValue::FromHeapObject(fn), next_sid);
+        bigint_ctor->SetOwnPropertyAttributes(name, PropertyAttributes::Writable | PropertyAttributes::Configurable);
+    };
+    make_as_n("asIntN", true);
+    make_as_n("asUintN", false);
 
     bigint_ctor->SetNamedProperty("prototype", TaggedValue::FromHeapObject(bigint_proto), next_sid);
     bigint_proto->SetNamedProperty("constructor", TaggedValue::FromHeapObject(bigint_ctor), next_sid);

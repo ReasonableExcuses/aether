@@ -555,6 +555,82 @@ void InitializeAdvancedIntrinsics(Realm& realm) {
         return TaggedValue::FromBoolean(wm->Delete(k.AsHeapObject()));
     })), next_sid);
 
+    auto set_wm_len = [&next_sid](JSObject* proto, const char* m, int32_t len) {
+        TaggedValue v = proto->GetNamedProperty(m);
+        if (v.IsHeapObject() && v.AsHeapObject()->IsJSObject()) {
+            auto* fn = static_cast<JSObject*>(v.AsHeapObject());
+            fn->SetNamedProperty("length", TaggedValue::FromSmi(len), next_sid);
+            fn->SetOwnPropertyAttributes("length", PropertyAttributes::Configurable);
+        }
+    };
+    set_wm_len(weak_map_proto, "get", 1);
+    set_wm_len(weak_map_proto, "has", 1);
+    set_wm_len(weak_map_proto, "delete", 1);
+    set_wm_len(weak_map_proto, "set", 2);
+
+    auto* wm_goi = make_method("getOrInsert", [](TaggedValue this_val, const std::vector<TaggedValue>& args) -> TaggedValue {
+        if (!this_val.IsHeapObject() || !this_val.AsHeapObject()->IsWeakMap()) {
+            if (Interpreter::Current()) {
+                Interpreter::Current()->SetPendingException(TaggedValue::FromHeapObject(
+                    AllocateRuntime<JSError>("TypeError", "Method WeakMap.prototype.getOrInsert called on incompatible receiver")));
+            }
+            return TaggedValue::Undefined();
+        }
+        auto* wm = static_cast<JSWeakMap*>(this_val.AsHeapObject());
+        TaggedValue k = args.empty() ? TaggedValue::Undefined() : args[0];
+        if (!k.IsHeapObject() || !k.AsHeapObject()->IsECMAObject()) {
+            if (Interpreter::Current()) {
+                Interpreter::Current()->SetPendingException(TaggedValue::FromHeapObject(
+                    AllocateRuntime<JSError>("TypeError", "Invalid value used as weak map key")));
+            }
+            return TaggedValue::Undefined();
+        }
+        if (wm->Has(k.AsHeapObject())) return wm->Get(k.AsHeapObject());
+        TaggedValue v = args.size() > 1 ? args[1] : TaggedValue::Undefined();
+        wm->Set(k.AsHeapObject(), v);
+        return v;
+    });
+    wm_goi->SetNamedProperty("length", TaggedValue::FromSmi(2), next_sid);
+    wm_goi->SetOwnPropertyAttributes("length", PropertyAttributes::Configurable);
+    weak_map_proto->SetNamedProperty("getOrInsert", TaggedValue::FromHeapObject(wm_goi), next_sid);
+    weak_map_proto->SetOwnPropertyAttributes("getOrInsert", PropertyAttributes::Writable | PropertyAttributes::Configurable);
+
+    auto* wm_goic = make_method("getOrInsertComputed", [](TaggedValue this_val, const std::vector<TaggedValue>& args) -> TaggedValue {
+        if (!this_val.IsHeapObject() || !this_val.AsHeapObject()->IsWeakMap()) {
+            if (Interpreter::Current()) {
+                Interpreter::Current()->SetPendingException(TaggedValue::FromHeapObject(
+                    AllocateRuntime<JSError>("TypeError", "Method WeakMap.prototype.getOrInsertComputed called on incompatible receiver")));
+            }
+            return TaggedValue::Undefined();
+        }
+        auto* wm = static_cast<JSWeakMap*>(this_val.AsHeapObject());
+        TaggedValue k = args.empty() ? TaggedValue::Undefined() : args[0];
+        if (!k.IsHeapObject() || !k.AsHeapObject()->IsECMAObject()) {
+            if (Interpreter::Current()) {
+                Interpreter::Current()->SetPendingException(TaggedValue::FromHeapObject(
+                    AllocateRuntime<JSError>("TypeError", "Invalid value used as weak map key")));
+            }
+            return TaggedValue::Undefined();
+        }
+        TaggedValue cb = args.size() > 1 ? args[1] : TaggedValue::Undefined();
+        if (!cb.IsHeapObject() || !cb.AsHeapObject()->IsFunction()) {
+            if (Interpreter::Current()) {
+                Interpreter::Current()->SetPendingException(TaggedValue::FromHeapObject(
+                    AllocateRuntime<JSError>("TypeError", "callbackfn is not a function")));
+            }
+            return TaggedValue::Undefined();
+        }
+        if (wm->Has(k.AsHeapObject())) return wm->Get(k.AsHeapObject());
+        TaggedValue v = CallFunction(cb, TaggedValue::Undefined(), {k});
+        if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return TaggedValue::Undefined();
+        wm->Set(k.AsHeapObject(), v);
+        return v;
+    });
+    wm_goic->SetNamedProperty("length", TaggedValue::FromSmi(2), next_sid);
+    wm_goic->SetOwnPropertyAttributes("length", PropertyAttributes::Configurable);
+    weak_map_proto->SetNamedProperty("getOrInsertComputed", TaggedValue::FromHeapObject(wm_goic), next_sid);
+    weak_map_proto->SetOwnPropertyAttributes("getOrInsertComputed", PropertyAttributes::Writable | PropertyAttributes::Configurable);
+
     auto* weak_map_ctor = make_native("WeakMap", [root, weak_map_proto](const std::vector<TaggedValue>& args) -> TaggedValue {
         auto* wm = AllocateRuntime<JSWeakMap>(root);
         wm->SetPrototype(weak_map_proto);
