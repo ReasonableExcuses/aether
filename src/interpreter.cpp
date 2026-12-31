@@ -1045,8 +1045,9 @@ TaggedValue Interpreter::ExecuteImpl(const BytecodeArray& bytecode, const std::v
                 } else {
                     auto opt_code = OptimizingJIT::Compile(bytecode, &feedback_);
                     if (opt_code) {
-                        bytecode.SetTier2Code(std::move(opt_code));
-                        TaggedValue res = BaselineJIT::Invoke(*bytecode.GetTier2Code(), args.empty() ? nullptr : args.data(), static_cast<uint32_t>(args.size()));
+                        std::shared_ptr<ExecutableMemory> opt_shared = std::move(opt_code);
+                        bytecode.SetTier2Code(opt_shared);
+                        TaggedValue res = BaselineJIT::Invoke(*opt_shared, args.empty() ? nullptr : args.data(), static_cast<uint32_t>(args.size()));
                         if (!res.IsEmpty()) return res;
                     }
                 }
@@ -1068,8 +1069,9 @@ TaggedValue Interpreter::ExecuteImpl(const BytecodeArray& bytecode, const std::v
             } else {
                 auto opt_code = OptimizingJIT::Compile(bytecode, &feedback_);
                 if (opt_code) {
-                    bytecode.SetTier2Code(std::move(opt_code));
-                    TaggedValue res = BaselineJIT::Invoke(*bytecode.GetTier2Code(), args.empty() ? nullptr : args.data(), static_cast<uint32_t>(args.size()));
+                    std::shared_ptr<ExecutableMemory> opt_shared = std::move(opt_code);
+                    bytecode.SetTier2Code(opt_shared);
+                    TaggedValue res = BaselineJIT::Invoke(*opt_shared, args.empty() ? nullptr : args.data(), static_cast<uint32_t>(args.size()));
                     if (!res.IsEmpty()) return res;
                 }
             }
@@ -1079,8 +1081,11 @@ TaggedValue Interpreter::ExecuteImpl(const BytecodeArray& bytecode, const std::v
         if (!bytecode.GetTier1SharedCode() && bytecode.InvocationCount() >= baseline_threshold && BaselineJIT::CanCompile(bytecode)) {
             auto jit_code = BaselineJIT::Compile(bytecode);
             if (jit_code) {
-                bytecode.SetTier1Code(std::move(jit_code));
-                TaggedValue res = BaselineJIT::Invoke(*bytecode.GetTier1Code(), args.empty() ? nullptr : args.data(), static_cast<uint32_t>(args.size()));
+                // Keep a local shared_ptr alive across Invoke so a mid-call MajorGC code flush
+                // cannot unmap ExecutableMemory while RIP is still executing inside it.
+                std::shared_ptr<ExecutableMemory> jit_shared = std::move(jit_code);
+                bytecode.SetTier1Code(jit_shared);
+                TaggedValue res = BaselineJIT::Invoke(*jit_shared, args.empty() ? nullptr : args.data(), static_cast<uint32_t>(args.size()));
                 if (!res.IsEmpty()) return res;
             }
         }

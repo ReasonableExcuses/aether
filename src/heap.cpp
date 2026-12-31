@@ -529,15 +529,7 @@ void IsolateHeap::MinorGC() {
             // Dead young object: reclaim in-place
             size_t bytes = obj->GetAllocatedSize();
             const bool was_charged = obj->IsCharged();
-            const HeapObjectType otype = obj->GetType();
-            const bool trivially_dead =
-                (otype == HeapObjectType::FixedArray) ||
-                (otype == HeapObjectType::ByteArray) ||
-                (otype == HeapObjectType::JSObject &&
-                 static_cast<const JSObject*>(obj)->GetExtraData() == nullptr);
-            if (!trivially_dead) {
-                obj->~HeapObject();
-            }
+            obj->~HeapObject();
             if (bytes <= kLargeObjectThreshold || !old_gen_.IsLargeObject(obj)) {
                 ImmixBlock* block = ImmixBlock::BlockFor(obj);
                 block->ClearObjectStart(obj);
