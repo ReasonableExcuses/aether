@@ -1906,20 +1906,33 @@ void InitializeIteratorHelpersImpl(Realm& realm, JSObject* global, Shape* root, 
 
     auto make_window_or_chunk = [&](const char* name, bool sliding) {
         iter_proto->SetNamedProperty(name, TaggedValue::FromHeapObject(make_iter_method(name, [name, sliding](TaggedValue self, const std::vector<TaggedValue>& args) -> TaggedValue {
-            TaggedValue next_fn;
-            if (!GetIterRecord(self, next_fn)) return TaggedValue::Undefined();
-            double raw = args.empty() ? std::numeric_limits<double>::quiet_NaN() : args[0].ToDouble();
-            if (IterHasExc()) { IterClose(self); return TaggedValue::Undefined(); }
-            double n = std::isfinite(raw) ? std::trunc(raw) : raw;
-            if (std::isnan(n) || n < 1.0 || n > 4294967295.0) {
+            if (!self.IsHeapObject() || !self.AsHeapObject()->IsECMAObject()) {
+                IterThrowType((std::string("Iterator.prototype.") + name + " called on non-object").c_str());
+                return TaggedValue::Undefined();
+            }
+            // Per TC39 iterator-chunking: validate size BEFORE GetIteratorDirect(O)!
+            if (args.empty() || !args[0].IsNumber()) {
+                IterThrowType((std::string("Iterator.prototype.") + name + ": size must be an integral Number").c_str());
                 IterClose(self);
+                return TaggedValue::Undefined();
+            }
+            double raw = args[0].AsNumber();
+            if (!std::isfinite(raw) || std::trunc(raw) != raw) {
+                IterThrowType((std::string("Iterator.prototype.") + name + ": size must be an integral Number").c_str());
+                IterClose(self);
+                return TaggedValue::Undefined();
+            }
+            if (raw < 1.0 || raw > 4294967295.0) {
                 if (Interpreter::Current()) {
                     Interpreter::Current()->SetPendingException(TaggedValue::FromHeapObject(
                         AllocateRuntime<JSError>("RangeError", std::string("Iterator.prototype.") + name + ": invalid size")));
                 }
+                IterClose(self);
                 return TaggedValue::Undefined();
             }
-            const size_t size = static_cast<size_t>(n);
+            TaggedValue next_fn;
+            if (!GetIterRecord(self, next_fn)) return TaggedValue::Undefined();
+            const size_t size = static_cast<size_t>(raw);
             auto buf = std::make_shared<std::vector<TaggedValue>>();
             auto finished = std::make_shared<bool>(false);
             auto* helper = AllocateRuntime<JSObject>(Realm::Current() ? Realm::Current()->GetRootShape() : nullptr);

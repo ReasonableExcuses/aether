@@ -634,19 +634,54 @@ Token Lexer::ScanNumber() {
     bool is_fp = false;
     bool is_bigint = false;
 
+    auto is_ident_start = [](char c) {
+        return std::isalpha(static_cast<unsigned char>(c)) || c == '_' || c == '$';
+    };
+    auto check_trailing = [&]() {
+        if (!IsAtEnd() && (is_ident_start(Peek()) || std::isdigit(static_cast<unsigned char>(Peek())))) {
+            throw std::runtime_error("SyntaxError: Invalid or unexpected token after numeric literal");
+        }
+    };
+    auto scan_digits = [&](auto pred, std::string& out, bool& saw_sep) -> bool {
+        if (!IsAtEnd() && Peek() == '_') {
+            throw std::runtime_error("SyntaxError: Numeric separator is not allowed here");
+        }
+        bool has_digit = false;
+        bool prev_sep = false;
+        while (!IsAtEnd() && (pred(Peek()) || Peek() == '_')) {
+            char ch = Advance();
+            if (ch == '_') {
+                if (prev_sep) {
+                    throw std::runtime_error("SyntaxError: Multiple consecutive numeric separators are not permitted");
+                }
+                prev_sep = true;
+                saw_sep = true;
+            } else {
+                prev_sep = false;
+                has_digit = true;
+                out.push_back(ch);
+            }
+        }
+        if (prev_sep) {
+            throw std::runtime_error("SyntaxError: Numeric separator is not allowed at the end of a numeric literal");
+        }
+        return has_digit;
+    };
+
     // 1. Binary check: 0b or 0B
     if (Peek() == '0' && (PeekNext() == 'b' || PeekNext() == 'B')) {
         Advance(); // 0
         Advance(); // b/B
         std::string raw;
-        while (!IsAtEnd() && (Peek() == '0' || Peek() == '1' || Peek() == '_')) {
-            char ch = Advance();
-            if (ch != '_') raw.push_back(ch);
+        bool saw_sep = false;
+        if (!scan_digits([](char ch) { return ch == '0' || ch == '1'; }, raw, saw_sep)) {
+            throw std::runtime_error("SyntaxError: Invalid binary literal");
         }
         if (!IsAtEnd() && Peek() == 'n') {
             is_bigint = true;
             Advance();
         }
+        check_trailing();
         std::string text(source_.substr(start, cursor_ - start));
         int64_t val = 0;
         for (char ch : raw) {
@@ -661,14 +696,15 @@ Token Lexer::ScanNumber() {
         Advance(); // 0
         Advance(); // o/O
         std::string raw;
-        while (!IsAtEnd() && ((Peek() >= '0' && Peek() <= '7') || Peek() == '_')) {
-            char ch = Advance();
-            if (ch != '_') raw.push_back(ch);
+        bool saw_sep = false;
+        if (!scan_digits([](char ch) { return ch >= '0' && ch <= '7'; }, raw, saw_sep)) {
+            throw std::runtime_error("SyntaxError: Invalid octal literal");
         }
         if (!IsAtEnd() && Peek() == 'n') {
             is_bigint = true;
             Advance();
         }
+        check_trailing();
         std::string text(source_.substr(start, cursor_ - start));
         int64_t val = 0;
         for (char ch : raw) {
@@ -683,14 +719,15 @@ Token Lexer::ScanNumber() {
         Advance(); // 0
         Advance(); // x/X
         std::string raw;
-        while (!IsAtEnd() && (std::isxdigit(static_cast<unsigned char>(Peek())) || Peek() == '_')) {
-            char ch = Advance();
-            if (ch != '_') raw.push_back(ch);
+        bool saw_sep = false;
+        if (!scan_digits([](char ch) { return std::isxdigit(static_cast<unsigned char>(ch)) != 0; }, raw, saw_sep)) {
+            throw std::runtime_error("SyntaxError: Invalid hexadecimal literal");
         }
         if (!IsAtEnd() && Peek() == 'n') {
             is_bigint = true;
             Advance();
         }
+        check_trailing();
         std::string text(source_.substr(start, cursor_ - start));
         int64_t val = std::strtoll(raw.c_str(), nullptr, 16);
         bool is_smi = (!is_bigint && val >= INT32_MIN && val <= INT32_MAX);
@@ -699,27 +736,34 @@ Token Lexer::ScanNumber() {
 
     // 4. Decimal or leading-dot float
     std::string raw;
+    bool saw_int_sep = false;
+    bool saw_frac_sep = false;
+    bool saw_exp_sep = false;
+    bool leading_zero_multi = false;
     if (Peek() == '.') {
         is_fp = true;
         Advance(); // .
         raw.push_back('.');
-        while (!IsAtEnd() && (std::isdigit(static_cast<unsigned char>(Peek())) || Peek() == '_')) {
-            char ch = Advance();
-            if (ch != '_') raw.push_back(ch);
-        }
+        scan_digits([](char ch) { return std::isdigit(static_cast<unsigned char>(ch)) != 0; }, raw, saw_frac_sep);
     } else {
-        while (!IsAtEnd() && (std::isdigit(static_cast<unsigned char>(Peek())) || Peek() == '_')) {
-            char ch = Advance();
-            if (ch != '_') raw.push_back(ch);
+        if (Peek() == '0' && PeekNext() == '_') {
+            throw std::runtime_error("SyntaxError: Numeric separator is not allowed after leading zero");
+        }
+        scan_digits([](char ch) { return std::isdigit(static_cast<unsigned char>(ch)) != 0; }, raw, saw_int_sep);
+        if (raw.size() > 1 && raw[0] == '0') {
+            leading_zero_multi = true;
+            if (saw_int_sep) {
+                throw std::runtime_error("SyntaxError: Numeric separator is not allowed in legacy octal-like literal");
+            }
         }
         if (!IsAtEnd() && Peek() == '.') {
             is_fp = true;
             Advance(); // .
             raw.push_back('.');
-            while (!IsAtEnd() && (std::isdigit(static_cast<unsigned char>(Peek())) || Peek() == '_')) {
-                char ch = Advance();
-                if (ch != '_') raw.push_back(ch);
+            if (!IsAtEnd() && Peek() == '_') {
+                throw std::runtime_error("SyntaxError: Numeric separator is not allowed after decimal point");
             }
+            scan_digits([](char ch) { return std::isdigit(static_cast<unsigned char>(ch)) != 0; }, raw, saw_frac_sep);
         }
     }
 
@@ -729,16 +773,20 @@ Token Lexer::ScanNumber() {
         if (!IsAtEnd() && (Peek() == '+' || Peek() == '-')) {
             raw.push_back(Advance());
         }
-        while (!IsAtEnd() && (std::isdigit(static_cast<unsigned char>(Peek())) || Peek() == '_')) {
-            char ch = Advance();
-            if (ch != '_') raw.push_back(ch);
+        if (!scan_digits([](char ch) { return std::isdigit(static_cast<unsigned char>(ch)) != 0; }, raw, saw_exp_sep)) {
+            throw std::runtime_error("SyntaxError: Invalid exponent in numeric literal");
         }
     }
 
-    if (!is_fp && !IsAtEnd() && Peek() == 'n') {
+    if (!IsAtEnd() && Peek() == 'n') {
+        if (is_fp || leading_zero_multi) {
+            throw std::runtime_error("SyntaxError: Invalid BigInt literal");
+        }
         is_bigint = true;
         Advance(); // n
     }
+
+    check_trailing();
 
     std::string text(source_.substr(start, cursor_ - start));
     if (!is_fp && !is_bigint) {

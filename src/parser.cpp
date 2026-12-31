@@ -2320,7 +2320,11 @@ std::unique_ptr<Expr> Parser::ParsePrefix(Precedence precedence) {
     switch (tok.kind) {
         case TokenKind::Number: {
             if (tok.is_bigint) {
-                std::string s = tok.text;
+                std::string s;
+                s.reserve(tok.text.size());
+                for (char ch : tok.text) {
+                    if (ch != '_') s.push_back(ch);
+                }
                 if (!s.empty() && (s.back() == 'n' || s.back() == 'N')) {
                     s.pop_back();
                 }

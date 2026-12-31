@@ -1698,31 +1698,53 @@ void InitializeDate(Realm& realm) {
         return TaggedValue::FromHeapObject(instance);
     });
 
+    auto require_date_time = [](TaggedValue this_val, std::string_view name, double& out_t) -> bool {
+        if (!this_val.IsHeapObject() || !this_val.AsHeapObject()->IsJSObject() ||
+            !static_cast<JSObject*>(this_val.AsHeapObject())->HasNamedProperty("__time__")) {
+            if (Interpreter::Current()) {
+                Interpreter::Current()->SetPendingException(TaggedValue::FromHeapObject(
+                    AllocateRuntime<JSError>("TypeError", "Date.prototype." + std::string(name) + " called on incompatible receiver")));
+            }
+            return false;
+        }
+        out_t = static_cast<JSObject*>(this_val.AsHeapObject())->GetNamedProperty("__time__").AsNumber();
+        return true;
+    };
+
     date_proto->SetNamedProperty("getTime", TaggedValue::FromHeapObject(
-        make_native("getTime", [](TaggedValue this_val, const std::vector<TaggedValue>&) -> TaggedValue {
-            if (!this_val.IsHeapObject() || !this_val.AsHeapObject()->IsJSObject()) return TaggedValue::FromDouble(0.0);
-            auto* inst = static_cast<JSObject*>(this_val.AsHeapObject());
-            if (inst->HasNamedProperty("__time__")) return inst->GetNamedProperty("__time__");
-            return TaggedValue::FromDouble(0.0);
+        make_native("getTime", [require_date_time](TaggedValue this_val, const std::vector<TaggedValue>&) -> TaggedValue {
+            double t = 0.0;
+            if (!require_date_time(this_val, "getTime", t)) return TaggedValue::Undefined();
+            return TaggedValue::FromDouble(t);
         })), next_sid);
 
     date_proto->SetNamedProperty("valueOf", TaggedValue::FromHeapObject(
-        make_native("valueOf", [](TaggedValue this_val, const std::vector<TaggedValue>&) -> TaggedValue {
-            if (!this_val.IsHeapObject() || !this_val.AsHeapObject()->IsJSObject()) return TaggedValue::FromDouble(0.0);
-            auto* inst = static_cast<JSObject*>(this_val.AsHeapObject());
-            if (inst->HasNamedProperty("__time__")) return inst->GetNamedProperty("__time__");
-            return TaggedValue::FromDouble(0.0);
+        make_native("valueOf", [require_date_time](TaggedValue this_val, const std::vector<TaggedValue>&) -> TaggedValue {
+            double t = 0.0;
+            if (!require_date_time(this_val, "valueOf", t)) return TaggedValue::Undefined();
+            return TaggedValue::FromDouble(t);
         })), next_sid);
 
     date_proto->SetNamedProperty("toISOString", TaggedValue::FromHeapObject(
-        make_native("toISOString", [](TaggedValue this_val, const std::vector<TaggedValue>&) -> TaggedValue {
-            if (!this_val.IsHeapObject() || !this_val.AsHeapObject()->IsJSObject()) return TaggedValue::Undefined();
-            auto* inst = static_cast<JSObject*>(this_val.AsHeapObject());
-            double t = inst->HasNamedProperty("__time__") ? inst->GetNamedProperty("__time__").AsNumber() : 0.0;
+        make_native("toISOString", [require_date_time](TaggedValue this_val, const std::vector<TaggedValue>&) -> TaggedValue {
+            double t = 0.0;
+            if (!require_date_time(this_val, "toISOString", t)) return TaggedValue::Undefined();
+            if (!std::isfinite(t) || std::abs(t) > 8.64e15) {
+                if (Interpreter::Current()) {
+                    Interpreter::Current()->SetPendingException(TaggedValue::FromHeapObject(
+                        AllocateRuntime<JSError>("RangeError", "Invalid time value")));
+                }
+                return TaggedValue::Undefined();
+            }
             BrokenDownDate d = EpochMsToUTC(t);
 
             std::ostringstream ss;
-            ss << std::setfill('0') << std::setw(4) << d.year << "-"
+            if (d.year < 0 || d.year > 9999) {
+                ss << (d.year < 0 ? "-" : "+") << std::setfill('0') << std::setw(6) << std::abs(d.year);
+            } else {
+                ss << std::setfill('0') << std::setw(4) << d.year;
+            }
+            ss << "-"
                << std::setw(2) << d.month << "-"
                << std::setw(2) << d.day << "T"
                << std::setw(2) << d.hour << ":"
@@ -1733,67 +1755,67 @@ void InitializeDate(Realm& realm) {
         })), next_sid);
 
     date_proto->SetNamedProperty("getFullYear", TaggedValue::FromHeapObject(
-        make_native("getFullYear", [](TaggedValue this_val, const std::vector<TaggedValue>&) -> TaggedValue {
-            if (!this_val.IsHeapObject() || !this_val.AsHeapObject()->IsJSObject()) return TaggedValue::FromSmi(1970);
-            auto* inst = static_cast<JSObject*>(this_val.AsHeapObject());
-            double t = inst->HasNamedProperty("__time__") ? inst->GetNamedProperty("__time__").AsNumber() : 0.0;
+        make_native("getFullYear", [require_date_time](TaggedValue this_val, const std::vector<TaggedValue>&) -> TaggedValue {
+            double t = 0.0;
+            if (!require_date_time(this_val, "getFullYear", t)) return TaggedValue::Undefined();
+            if (std::isnan(t)) return TaggedValue::FromDouble(std::numeric_limits<double>::quiet_NaN());
             return TaggedValue::FromSmi(EpochMsToUTC(t).year);
         })), next_sid);
 
     date_proto->SetNamedProperty("getMonth", TaggedValue::FromHeapObject(
-        make_native("getMonth", [](TaggedValue this_val, const std::vector<TaggedValue>&) -> TaggedValue {
-            if (!this_val.IsHeapObject() || !this_val.AsHeapObject()->IsJSObject()) return TaggedValue::FromSmi(0);
-            auto* inst = static_cast<JSObject*>(this_val.AsHeapObject());
-            double t = inst->HasNamedProperty("__time__") ? inst->GetNamedProperty("__time__").AsNumber() : 0.0;
+        make_native("getMonth", [require_date_time](TaggedValue this_val, const std::vector<TaggedValue>&) -> TaggedValue {
+            double t = 0.0;
+            if (!require_date_time(this_val, "getMonth", t)) return TaggedValue::Undefined();
+            if (std::isnan(t)) return TaggedValue::FromDouble(std::numeric_limits<double>::quiet_NaN());
             return TaggedValue::FromSmi(EpochMsToUTC(t).month - 1); // 0-indexed
         })), next_sid);
 
     date_proto->SetNamedProperty("getDate", TaggedValue::FromHeapObject(
-        make_native("getDate", [](TaggedValue this_val, const std::vector<TaggedValue>&) -> TaggedValue {
-            if (!this_val.IsHeapObject() || !this_val.AsHeapObject()->IsJSObject()) return TaggedValue::FromSmi(1);
-            auto* inst = static_cast<JSObject*>(this_val.AsHeapObject());
-            double t = inst->HasNamedProperty("__time__") ? inst->GetNamedProperty("__time__").AsNumber() : 0.0;
+        make_native("getDate", [require_date_time](TaggedValue this_val, const std::vector<TaggedValue>&) -> TaggedValue {
+            double t = 0.0;
+            if (!require_date_time(this_val, "getDate", t)) return TaggedValue::Undefined();
+            if (std::isnan(t)) return TaggedValue::FromDouble(std::numeric_limits<double>::quiet_NaN());
             return TaggedValue::FromSmi(EpochMsToUTC(t).day);
         })), next_sid);
 
     date_proto->SetNamedProperty("getDay", TaggedValue::FromHeapObject(
-        make_native("getDay", [](TaggedValue this_val, const std::vector<TaggedValue>&) -> TaggedValue {
-            if (!this_val.IsHeapObject() || !this_val.AsHeapObject()->IsJSObject()) return TaggedValue::FromSmi(0);
-            auto* inst = static_cast<JSObject*>(this_val.AsHeapObject());
-            double t = inst->HasNamedProperty("__time__") ? inst->GetNamedProperty("__time__").AsNumber() : 0.0;
+        make_native("getDay", [require_date_time](TaggedValue this_val, const std::vector<TaggedValue>&) -> TaggedValue {
+            double t = 0.0;
+            if (!require_date_time(this_val, "getDay", t)) return TaggedValue::Undefined();
+            if (std::isnan(t)) return TaggedValue::FromDouble(std::numeric_limits<double>::quiet_NaN());
             return TaggedValue::FromSmi(EpochMsToUTC(t).weekday);
         })), next_sid);
 
     date_proto->SetNamedProperty("getHours", TaggedValue::FromHeapObject(
-        make_native("getHours", [](TaggedValue this_val, const std::vector<TaggedValue>&) -> TaggedValue {
-            if (!this_val.IsHeapObject() || !this_val.AsHeapObject()->IsJSObject()) return TaggedValue::FromSmi(0);
-            auto* inst = static_cast<JSObject*>(this_val.AsHeapObject());
-            double t = inst->HasNamedProperty("__time__") ? inst->GetNamedProperty("__time__").AsNumber() : 0.0;
+        make_native("getHours", [require_date_time](TaggedValue this_val, const std::vector<TaggedValue>&) -> TaggedValue {
+            double t = 0.0;
+            if (!require_date_time(this_val, "getHours", t)) return TaggedValue::Undefined();
+            if (std::isnan(t)) return TaggedValue::FromDouble(std::numeric_limits<double>::quiet_NaN());
             return TaggedValue::FromSmi(EpochMsToUTC(t).hour);
         })), next_sid);
 
     date_proto->SetNamedProperty("getMinutes", TaggedValue::FromHeapObject(
-        make_native("getMinutes", [](TaggedValue this_val, const std::vector<TaggedValue>&) -> TaggedValue {
-            if (!this_val.IsHeapObject() || !this_val.AsHeapObject()->IsJSObject()) return TaggedValue::FromSmi(0);
-            auto* inst = static_cast<JSObject*>(this_val.AsHeapObject());
-            double t = inst->HasNamedProperty("__time__") ? inst->GetNamedProperty("__time__").AsNumber() : 0.0;
+        make_native("getMinutes", [require_date_time](TaggedValue this_val, const std::vector<TaggedValue>&) -> TaggedValue {
+            double t = 0.0;
+            if (!require_date_time(this_val, "getMinutes", t)) return TaggedValue::Undefined();
+            if (std::isnan(t)) return TaggedValue::FromDouble(std::numeric_limits<double>::quiet_NaN());
             return TaggedValue::FromSmi(EpochMsToUTC(t).minute);
         })), next_sid);
 
     date_proto->SetNamedProperty("getSeconds", TaggedValue::FromHeapObject(
-        make_native("getSeconds", [](TaggedValue this_val, const std::vector<TaggedValue>&) -> TaggedValue {
-            if (!this_val.IsHeapObject() || !this_val.AsHeapObject()->IsJSObject()) return TaggedValue::FromSmi(0);
-            auto* inst = static_cast<JSObject*>(this_val.AsHeapObject());
-            double t = inst->HasNamedProperty("__time__") ? inst->GetNamedProperty("__time__").AsNumber() : 0.0;
+        make_native("getSeconds", [require_date_time](TaggedValue this_val, const std::vector<TaggedValue>&) -> TaggedValue {
+            double t = 0.0;
+            if (!require_date_time(this_val, "getSeconds", t)) return TaggedValue::Undefined();
+            if (std::isnan(t)) return TaggedValue::FromDouble(std::numeric_limits<double>::quiet_NaN());
             return TaggedValue::FromSmi(EpochMsToUTC(t).second);
         })), next_sid);
 
-    auto make_date_getter = [date_proto, root, &next_sid, &make_native](std::string_view name, auto fn) {
+    auto make_date_getter = [date_proto, root, &next_sid, &make_native, require_date_time](std::string_view name, auto fn) {
         date_proto->SetNamedProperty(name, TaggedValue::FromHeapObject(
-            make_native(name, [fn](TaggedValue this_val, const std::vector<TaggedValue>&) -> TaggedValue {
-                if (!this_val.IsHeapObject() || !this_val.AsHeapObject()->IsJSObject()) return TaggedValue::FromDouble(std::numeric_limits<double>::quiet_NaN());
-                auto* inst = static_cast<JSObject*>(this_val.AsHeapObject());
-                double t = inst->HasNamedProperty("__time__") ? inst->GetNamedProperty("__time__").AsNumber() : 0.0;
+            make_native(name, [fn, name, require_date_time](TaggedValue this_val, const std::vector<TaggedValue>&) -> TaggedValue {
+                double t = 0.0;
+                if (!require_date_time(this_val, name, t)) return TaggedValue::Undefined();
+                if (std::isnan(t)) return TaggedValue::FromDouble(std::numeric_limits<double>::quiet_NaN());
                 return TaggedValue::FromSmi(fn(EpochMsToUTC(t)));
             })), next_sid);
     };
@@ -1808,12 +1830,12 @@ void InitializeDate(Realm& realm) {
     make_date_getter("getUTCMilliseconds", [](const BrokenDownDate& d) { return d.ms; });
     make_date_getter("getMilliseconds", [](const BrokenDownDate& d) { return d.ms; });
 
-    auto make_date_setter = [date_proto, root, &next_sid, &make_native](std::string_view name, auto fn) {
+    auto make_date_setter = [date_proto, root, &next_sid, &make_native, require_date_time](std::string_view name, auto fn) {
         date_proto->SetNamedProperty(name, TaggedValue::FromHeapObject(
-            make_native(name, [fn, &next_sid](TaggedValue this_val, const std::vector<TaggedValue>& args) -> TaggedValue {
-                if (!this_val.IsHeapObject() || !this_val.AsHeapObject()->IsJSObject()) return TaggedValue::FromDouble(std::numeric_limits<double>::quiet_NaN());
+            make_native(name, [fn, name, &next_sid, require_date_time](TaggedValue this_val, const std::vector<TaggedValue>& args) -> TaggedValue {
+                double t = 0.0;
+                if (!require_date_time(this_val, name, t)) return TaggedValue::Undefined();
                 auto* inst = static_cast<JSObject*>(this_val.AsHeapObject());
-                double t = inst->HasNamedProperty("__time__") ? inst->GetNamedProperty("__time__").AsNumber() : 0.0;
                 if (!std::isnan(t) && !args.empty()) {
                     BrokenDownDate bd = EpochMsToUTC(t);
                     fn(bd, args);
@@ -1896,23 +1918,20 @@ void InitializeDate(Realm& realm) {
         bd.ms = static_cast<int>(a[0].ToDouble());
     });
     date_proto->SetNamedProperty("setTime", TaggedValue::FromHeapObject(
-        make_native("setTime", [&next_sid](TaggedValue this_val, const std::vector<TaggedValue>& args) -> TaggedValue {
-            if (!this_val.IsHeapObject() || !this_val.AsHeapObject()->IsJSObject()) return TaggedValue::FromDouble(std::numeric_limits<double>::quiet_NaN());
+        make_native("setTime", [&next_sid, require_date_time](TaggedValue this_val, const std::vector<TaggedValue>& args) -> TaggedValue {
+            double old_t = 0.0;
+            if (!require_date_time(this_val, "setTime", old_t)) return TaggedValue::Undefined();
             auto* inst = static_cast<JSObject*>(this_val.AsHeapObject());
             double t = args.empty() ? std::numeric_limits<double>::quiet_NaN() : args[0].ToDouble();
+            if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return TaggedValue::Undefined();
+            if (!std::isfinite(t) || std::abs(t) > 8.64e15) t = std::numeric_limits<double>::quiet_NaN();
+            else t = std::trunc(t);
             inst->SetNamedProperty("__time__", TaggedValue::FromDouble(t), next_sid);
             return TaggedValue::FromDouble(t);
         })), next_sid);
-    auto* get_year_fn = make_native("getYear", [](TaggedValue this_val, const std::vector<TaggedValue>&) -> TaggedValue {
-            if (!this_val.IsHeapObject() || !this_val.AsHeapObject()->IsJSObject() ||
-                !static_cast<JSObject*>(this_val.AsHeapObject())->HasNamedProperty("__time__")) {
-                if (Interpreter::Current()) {
-                    Interpreter::Current()->SetPendingException(TaggedValue::FromHeapObject(
-                        AllocateRuntime<JSError>("TypeError", "Date.prototype.getYear called on incompatible receiver")));
-                }
-                return TaggedValue::Undefined();
-            }
-            double t = static_cast<JSObject*>(this_val.AsHeapObject())->GetNamedProperty("__time__").AsNumber();
+    auto* get_year_fn = make_native("getYear", [require_date_time](TaggedValue this_val, const std::vector<TaggedValue>&) -> TaggedValue {
+            double t = 0.0;
+            if (!require_date_time(this_val, "getYear", t)) return TaggedValue::Undefined();
             if (std::isnan(t)) return TaggedValue::FromDouble(std::numeric_limits<double>::quiet_NaN());
             return TaggedValue::FromSmi(EpochMsToUTC(t).year - 1900);
         });
@@ -1921,18 +1940,12 @@ void InitializeDate(Realm& realm) {
     date_proto->SetNamedProperty("getYear", TaggedValue::FromHeapObject(get_year_fn), next_sid);
     date_proto->SetOwnPropertyAttributes("getYear", PropertyAttributes::Writable | PropertyAttributes::Configurable);
 
-    auto* set_year_fn = make_native("setYear", [&next_sid](TaggedValue this_val, const std::vector<TaggedValue>& args) -> TaggedValue {
-            if (!this_val.IsHeapObject() || !this_val.AsHeapObject()->IsJSObject() ||
-                !static_cast<JSObject*>(this_val.AsHeapObject())->HasNamedProperty("__time__")) {
-                if (Interpreter::Current()) {
-                    Interpreter::Current()->SetPendingException(TaggedValue::FromHeapObject(
-                        AllocateRuntime<JSError>("TypeError", "Date.prototype.setYear called on incompatible receiver")));
-                }
-                return TaggedValue::Undefined();
-            }
+    auto* set_year_fn = make_native("setYear", [&next_sid, require_date_time](TaggedValue this_val, const std::vector<TaggedValue>& args) -> TaggedValue {
+            double t = 0.0;
+            if (!require_date_time(this_val, "setYear", t)) return TaggedValue::Undefined();
             auto* inst = static_cast<JSObject*>(this_val.AsHeapObject());
-            double t = inst->GetNamedProperty("__time__").AsNumber();
             double y = args.empty() ? std::numeric_limits<double>::quiet_NaN() : args[0].ToDouble();
+            if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return TaggedValue::Undefined();
             if (std::isnan(y)) {
                 inst->SetNamedProperty("__time__", TaggedValue::FromDouble(std::numeric_limits<double>::quiet_NaN()), next_sid);
                 return TaggedValue::FromDouble(std::numeric_limits<double>::quiet_NaN());
@@ -1961,10 +1974,10 @@ void InitializeDate(Realm& realm) {
     date_proto->SetNamedProperty("setYear", TaggedValue::FromHeapObject(set_year_fn), next_sid);
     date_proto->SetOwnPropertyAttributes("setYear", PropertyAttributes::Writable | PropertyAttributes::Configurable);
 
-    auto* to_utc_str_fn = make_native("toUTCString", [](TaggedValue this_val, const std::vector<TaggedValue>&) -> TaggedValue {
-            if (!this_val.IsHeapObject() || !this_val.AsHeapObject()->IsJSObject()) return TaggedValue::Undefined();
-            auto* inst = static_cast<JSObject*>(this_val.AsHeapObject());
-            double t = inst->HasNamedProperty("__time__") ? inst->GetNamedProperty("__time__").AsNumber() : 0.0;
+    auto* to_utc_str_fn = make_native("toUTCString", [require_date_time](TaggedValue this_val, const std::vector<TaggedValue>&) -> TaggedValue {
+            double t = 0.0;
+            if (!require_date_time(this_val, "toUTCString", t)) return TaggedValue::Undefined();
+            if (std::isnan(t)) return TaggedValue::FromHeapObject(AllocateRuntime<JSString>("Invalid Date"));
             BrokenDownDate d = EpochMsToUTC(t);
             static const char* const kWeekdays[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
             static const char* const kMonths[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
@@ -1982,10 +1995,10 @@ void InitializeDate(Realm& realm) {
 
     // Localized Date prototype methods per ECMA-402
     date_proto->SetNamedProperty("toLocaleString", TaggedValue::FromHeapObject(
-        make_native("toLocaleString", [](TaggedValue this_val, const std::vector<TaggedValue>& args) -> TaggedValue {
-            if (!this_val.IsHeapObject() || !this_val.AsHeapObject()->IsJSObject()) return TaggedValue::Undefined();
-            auto* inst = static_cast<JSObject*>(this_val.AsHeapObject());
-            double t = inst->HasNamedProperty("__time__") ? inst->GetNamedProperty("__time__").AsNumber() : 0.0;
+        make_native("toLocaleString", [require_date_time](TaggedValue this_val, const std::vector<TaggedValue>& args) -> TaggedValue {
+            double t = 0.0;
+            if (!require_date_time(this_val, "toLocaleString", t)) return TaggedValue::Undefined();
+            if (std::isnan(t)) return TaggedValue::FromHeapObject(AllocateRuntime<JSString>("Invalid Date"));
             DateTimeFormatOptions opts;
             if (!args.empty() && !args[0].IsUndefined()) {
                 auto canon = CanonicalizeLocaleList(args[0]);
@@ -1997,10 +2010,10 @@ void InitializeDate(Realm& realm) {
         })), next_sid);
 
     date_proto->SetNamedProperty("toLocaleDateString", TaggedValue::FromHeapObject(
-        make_native("toLocaleDateString", [](TaggedValue this_val, const std::vector<TaggedValue>& args) -> TaggedValue {
-            if (!this_val.IsHeapObject() || !this_val.AsHeapObject()->IsJSObject()) return TaggedValue::Undefined();
-            auto* inst = static_cast<JSObject*>(this_val.AsHeapObject());
-            double t = inst->HasNamedProperty("__time__") ? inst->GetNamedProperty("__time__").AsNumber() : 0.0;
+        make_native("toLocaleDateString", [require_date_time](TaggedValue this_val, const std::vector<TaggedValue>& args) -> TaggedValue {
+            double t = 0.0;
+            if (!require_date_time(this_val, "toLocaleDateString", t)) return TaggedValue::Undefined();
+            if (std::isnan(t)) return TaggedValue::FromHeapObject(AllocateRuntime<JSString>("Invalid Date"));
             DateTimeFormatOptions opts;
             if (!args.empty() && !args[0].IsUndefined()) {
                 auto canon = CanonicalizeLocaleList(args[0]);
@@ -2016,10 +2029,10 @@ void InitializeDate(Realm& realm) {
         })), next_sid);
 
     date_proto->SetNamedProperty("toLocaleTimeString", TaggedValue::FromHeapObject(
-        make_native("toLocaleTimeString", [](TaggedValue this_val, const std::vector<TaggedValue>& args) -> TaggedValue {
-            if (!this_val.IsHeapObject() || !this_val.AsHeapObject()->IsJSObject()) return TaggedValue::Undefined();
-            auto* inst = static_cast<JSObject*>(this_val.AsHeapObject());
-            double t = inst->HasNamedProperty("__time__") ? inst->GetNamedProperty("__time__").AsNumber() : 0.0;
+        make_native("toLocaleTimeString", [require_date_time](TaggedValue this_val, const std::vector<TaggedValue>& args) -> TaggedValue {
+            double t = 0.0;
+            if (!require_date_time(this_val, "toLocaleTimeString", t)) return TaggedValue::Undefined();
+            if (std::isnan(t)) return TaggedValue::FromHeapObject(AllocateRuntime<JSString>("Invalid Date"));
             DateTimeFormatOptions opts;
             if (!args.empty() && !args[0].IsUndefined()) {
                 auto canon = CanonicalizeLocaleList(args[0]);
@@ -2030,10 +2043,10 @@ void InitializeDate(Realm& realm) {
         })), next_sid);
 
     date_proto->SetNamedProperty("toString", TaggedValue::FromHeapObject(
-        make_native("toString", [](TaggedValue this_val, const std::vector<TaggedValue>&) -> TaggedValue {
-            if (!this_val.IsHeapObject() || !this_val.AsHeapObject()->IsJSObject()) return TaggedValue::Undefined();
-            auto* inst = static_cast<JSObject*>(this_val.AsHeapObject());
-            double t = inst->HasNamedProperty("__time__") ? inst->GetNamedProperty("__time__").AsNumber() : 0.0;
+        make_native("toString", [require_date_time](TaggedValue this_val, const std::vector<TaggedValue>&) -> TaggedValue {
+            double t = 0.0;
+            if (!require_date_time(this_val, "toString", t)) return TaggedValue::Undefined();
+            if (std::isnan(t)) return TaggedValue::FromHeapObject(AllocateRuntime<JSString>("Invalid Date"));
             DateTimeFormatOptions opts;
             opts.locale = "en-US";
             opts.date_style = "full";
