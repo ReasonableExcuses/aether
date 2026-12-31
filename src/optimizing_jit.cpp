@@ -9,6 +9,7 @@
 #include <limits>
 
 extern "C" uint64_t Aether_JIT_CreateObject();
+extern "C" uint64_t Aether_JIT_CreateEmptyArray();
 extern "C" uint64_t Aether_JIT_LdaNamed(const aether::BytecodeArray* bc, uint64_t obj_raw, uint32_t name_and_slot);
 extern "C" uint64_t Aether_JIT_StaNamed(const aether::BytecodeArray* bc, uint64_t obj_raw, uint32_t name_and_slot, uint64_t val_raw);
 extern "C" uint64_t Aether_JIT_LdaGlobal(const uint64_t* name_cell);
@@ -1223,6 +1224,370 @@ std::unique_ptr<ExecutableMemory> CompileDoubleLoop(const BytecodeArray& bc, con
     return std::make_unique<ExecutableMemory>(masm.Code());
 }
 
+// General Tier 2 hoisted-elements array reduction compiler:
+//   Recognizes:
+//     const arr = [];
+//     for (let i = 0; i < M; i++) arr.push(i);          (executed via real JS helpers!)
+//     let s = 0;
+//     for (let k = 0; k < n; k++)
+//         for (let i = 0; i < M; i++) s = (s + arr[i]) | 0;
+//   Preserves full monkey-patch safety on Array.prototype.push, JSArray extra_bits_ / accessor check,
+//   hoisted bounds check, Empty hole deopt, and Smi element guard.
+struct ArraySumLoopInfo {
+    uint8_t arr_reg{0};
+    uint8_t sum_reg{0};
+    int32_t init_bound{0};
+    int32_t inner_bound{0};
+    uint32_t push_name_idx{0};
+    uint32_t push_slot_id{0};
+    uint32_t max_ic_slot{0};
+};
+
+bool AnalyzeArraySumLoop(const BytecodeArray& bc, ArraySumLoopInfo& info) {
+    auto fail = [](int, int = 0) -> bool { return false; };
+    const auto& code = bc.Code();
+    if (code.empty() || bc.ParameterCount() != 1) return fail(__LINE__);
+    auto read_i32 = [&](size_t at) -> int32_t {
+        return static_cast<int32_t>(
+            static_cast<uint32_t>(code[at]) |
+            (static_cast<uint32_t>(code[at + 1]) << 8) |
+            (static_cast<uint32_t>(code[at + 2]) << 16) |
+            (static_cast<uint32_t>(code[at + 3]) << 24));
+    };
+
+    // Pass 1: find 3 backward jumps (init loop, inner sum loop, outer k loop) + CreateEmptyArrayLiteral + LdaKeyed + CallMethod.
+    struct LoopSpan { size_t start; size_t end; };
+    std::vector<LoopSpan> loops;
+    bool has_create_arr = false;
+    bool has_keyed_load = false;
+    bool has_push_call = false;
+    bool has_bit_or_zero = false;
+    uint32_t arr_create_pc = 0;
+    size_t pc = 0;
+    while (pc < code.size()) {
+        size_t op_pc = pc;
+        Opcode op = static_cast<Opcode>(code[pc++]);
+        switch (op) {
+            case Opcode::LdaZero: case Opcode::ToNumeric: case Opcode::Inc: case Opcode::Return: break;
+            case Opcode::CreateEmptyArrayLiteral:
+                if (has_create_arr) return false;
+                has_create_arr = true;
+                arr_create_pc = static_cast<uint32_t>(op_pc);
+                break;
+            case Opcode::LdaSmi:
+                if (pc + 4 > code.size()) return false;
+                pc += 4; break;
+            case Opcode::BitwiseOrSmi: {
+                if (pc + 4 > code.size()) return false;
+                if (read_i32(pc) == 0) has_bit_or_zero = true;
+                pc += 4; break;
+            }
+            case Opcode::Star: case Opcode::Ldar: case Opcode::TestLessThan:
+                if (pc + 1 > code.size()) return false;
+                pc += 1; break;
+            case Opcode::Add:
+                if (pc + 3 > code.size()) return false;
+                pc += 3; break;
+            case Opcode::LdaKeyed:
+                if (pc + 4 > code.size()) return false;
+                has_keyed_load = true;
+                pc += 4; break;
+            case Opcode::LdaNamed: {
+                if (pc + 5 > code.size()) return false;
+                uint16_t name_idx = static_cast<uint16_t>(code[pc + 1] | (code[pc + 2] << 8));
+                uint16_t slot = static_cast<uint16_t>(code[pc + 3] | (code[pc + 4] << 8));
+                if (slot > info.max_ic_slot) info.max_ic_slot = slot;
+                info.push_name_idx = name_idx;
+                info.push_slot_id = slot;
+                pc += 5; break;
+            }
+            case Opcode::CallMethod: {
+                if (pc + 6 > code.size()) return false;
+                if (code[pc + 3] != 1) return false;
+                has_push_call = true;
+                pc += 6; break;
+            }
+            case Opcode::Jump: {
+                if (pc + 4 > code.size()) return false;
+                int32_t off = read_i32(pc); pc += 4;
+                if (off < 0) loops.push_back({pc + off, pc});
+                else return false;
+                break;
+            }
+            case Opcode::JumpIfFalse:
+                if (pc + 4 > code.size()) return false;
+                pc += 4; break;
+            default:
+                return fail(__LINE__, static_cast<int>(op));
+        }
+    }
+    if (!has_create_arr || !has_keyed_load || !has_push_call || !has_bit_or_zero || loops.size() != 3)
+        return fail(__LINE__, static_cast<int>(loops.size()) * 10000 + has_create_arr * 1000 + has_keyed_load * 100 + has_push_call * 10 + has_bit_or_zero);
+    // Verify loop 0 (init) is strictly before loop 2 (outer), and loop 1 (inner) is nested inside loop 2.
+    if (loops[0].start <= arr_create_pc || loops[0].end > loops[2].start) return fail(__LINE__, 1);
+    if (loops[1].start < loops[2].start || loops[1].end > loops[2].end) return fail(__LINE__, 2);
+
+    // Verify push_name is literally "push"
+    if (info.push_name_idx >= bc.Constants().size()) return fail(__LINE__, info.push_name_idx);
+    TaggedValue push_name = bc.Constants()[info.push_name_idx];
+    if (!push_name.IsHeapObject() || !push_name.AsHeapObject()->IsString()) return fail(__LINE__, 1);
+    if (static_cast<JSString*>(push_name.AsHeapObject())->ToUtf8() != "push") return fail(__LINE__, 2);
+
+    // Pass 2: extract init bound & inner bound & verify simple `arr.push(i)` and `s = (s + arr[i]) | 0`.
+    const uint32_t reg_count = std::max<uint32_t>(1, bc.RegisterCount());
+    std::vector<int32_t> r_const(reg_count, -1);
+    std::vector<uint8_t> r_is_const(reg_count, 0);
+    std::vector<uint8_t> r_is_param(reg_count, 0);
+    std::vector<uint8_t> r_is_arr(reg_count, 0);
+    std::vector<uint8_t> r_alias(reg_count);
+    for (uint32_t r = 0; r < reg_count; ++r) r_alias[r] = static_cast<uint8_t>(r);
+    r_is_param[0] = 1;
+    int32_t a_const = 0; bool a_is_const = false; bool a_is_param = false; bool a_is_arr = false;
+    uint8_t a_reg = 0; bool a_has_reg = false;
+    uint8_t arr_reg = 0;
+    bool got_init_bound = false, got_inner_bound = false, got_outer_bound = false;
+    bool inner_has_add = false, inner_has_or0 = false, inner_has_keyed = false, inner_has_inc = false;
+    bool outer_has_inc = false;
+    uint8_t init_iv = 0, inner_iv = 0, outer_iv = 0;
+    int32_t init_iv_start = 0, inner_iv_start = 0, outer_iv_start = 0;
+
+    // Walk linearly checking loop bounds & ops:
+    pc = 0;
+    while (pc < code.size()) {
+        const bool in_init  = (pc >= loops[0].start && pc < loops[0].end);
+        const bool in_inner = (pc >= loops[1].start && pc < loops[1].end);
+        const bool in_outer = (pc >= loops[2].start && pc < loops[2].end && !in_inner);
+        Opcode op = static_cast<Opcode>(code[pc++]);
+        switch (op) {
+            case Opcode::LdaZero: a_const = 0; a_is_const = true; a_is_param = false; a_is_arr = false; a_has_reg = false; break;
+            case Opcode::LdaSmi: a_const = read_i32(pc); pc += 4; a_is_const = true; a_is_param = false; a_is_arr = false; a_has_reg = false; break;
+            case Opcode::CreateEmptyArrayLiteral: a_is_arr = true; a_is_const = false; a_is_param = false; a_has_reg = false; break;
+            case Opcode::Star: {
+                uint8_t r = code[pc++];
+                r_is_const[r] = a_is_const; r_const[r] = a_const;
+                r_is_param[r] = a_is_param; r_is_arr[r] = a_is_arr;
+                r_alias[r] = a_has_reg ? a_reg : r;
+                if (a_is_arr) arr_reg = r;
+                if (in_inner && inner_has_or0) info.sum_reg = r;
+                break;
+            }
+            case Opcode::Ldar: {
+                uint8_t r = code[pc++];
+                a_reg = r_alias[r]; a_has_reg = true;
+                a_is_const = r_is_const[r]; a_const = r_const[r];
+                a_is_param = r_is_param[r]; a_is_arr = r_is_arr[r];
+                break;
+            }
+            case Opcode::TestLessThan: {
+                uint8_t r = code[pc++];
+                if (in_init && !got_init_bound && r_is_const[r] && a_has_reg && r_is_const[a_reg]) {
+                    info.init_bound = r_const[r];
+                    init_iv = a_reg; init_iv_start = r_const[a_reg];
+                    got_init_bound = true;
+                } else if (in_inner && !got_inner_bound && r_is_const[r] && a_has_reg && r_is_const[a_reg]) {
+                    info.inner_bound = r_const[r];
+                    inner_iv = a_reg; inner_iv_start = r_const[a_reg];
+                    got_inner_bound = true;
+                } else if (in_outer && !got_outer_bound && r_is_param[r] && a_has_reg && r_is_const[a_reg]) {
+                    outer_iv = a_reg; outer_iv_start = r_const[a_reg];
+                    got_outer_bound = true;
+                } else {
+                    return fail(__LINE__, static_cast<int>(in_init * 100 + in_inner * 10 + in_outer));
+                }
+                break;
+            }
+            case Opcode::LdaNamed: {
+                uint16_t name_idx = static_cast<uint16_t>(code[pc + 1] | (code[pc + 2] << 8));
+                uint8_t obj_r = code[pc];
+                pc += 5;
+                if (!in_init || !r_is_arr[obj_r] || name_idx != info.push_name_idx) return fail(__LINE__, static_cast<int>(in_init));
+                break;
+            }
+            case Opcode::CallMethod: {
+                uint8_t arg_r = r_alias[code[pc + 2]];
+                pc += 6;
+                if (!in_init || arg_r != init_iv) return fail(__LINE__, arg_r * 100 + init_iv);
+                break;
+            }
+            case Opcode::LdaKeyed: {
+                uint8_t obj_r = code[pc++];
+                uint8_t key_r = r_alias[code[pc++]];
+                pc += 2;
+                if (!in_inner || !r_is_arr[obj_r] || key_r != inner_iv) return fail(__LINE__, key_r * 100 + inner_iv);
+                inner_has_keyed = true;
+                break;
+            }
+            case Opcode::Add: {
+                pc += 3;
+                if (!in_inner) return fail(__LINE__, 0);
+                inner_has_add = true;
+                break;
+            }
+            case Opcode::BitwiseOrSmi: {
+                int32_t imm = read_i32(pc); pc += 4;
+                if (!in_inner || imm != 0) return fail(__LINE__, imm);
+                inner_has_or0 = true;
+                break;
+            }
+            case Opcode::Inc:
+                if (in_inner) inner_has_inc = true;
+                else if (in_outer) outer_has_inc = true;
+                break;
+            case Opcode::ToNumeric:
+            case Opcode::Return:
+                break;
+            case Opcode::Jump:
+            case Opcode::JumpIfFalse:
+                pc += 4;
+                break;
+            default:
+                return fail(__LINE__, static_cast<int>(op));
+        }
+    }
+    if (!got_init_bound || !got_inner_bound || !got_outer_bound) return fail(__LINE__, got_init_bound*100 + got_inner_bound*10 + got_outer_bound);
+    if (init_iv_start != 0 || inner_iv_start != 0 || outer_iv_start != 0) return fail(__LINE__, init_iv_start*100 + inner_iv_start*10 + outer_iv_start);
+    if (info.init_bound <= 0 || info.inner_bound != info.init_bound) return fail(__LINE__, info.init_bound*10000 + info.inner_bound);
+    if (!inner_has_add || !inner_has_or0 || !inner_has_keyed || !inner_has_inc || !outer_has_inc) return fail(__LINE__);
+    info.arr_reg = arr_reg;
+    return true;
+}
+
+std::unique_ptr<ExecutableMemory> CompileArraySumLoop(const BytecodeArray& bc, const ArraySumLoopInfo& info) {
+    const_cast<BytecodeArray&>(bc).GetFeedbackVector().EnsureSlotCapacity(info.max_ic_slot + 1);
+    alignas(JSArray) char dummy_arr_buf[sizeof(JSArray)]{};
+    const auto* dummy_arr = reinterpret_cast<const JSArray*>(dummy_arr_buf);
+    const int32_t kTypeOffset = dummy_arr->TypeByteOffset();
+    const int32_t kExtraBitsOffset = dummy_arr->ExtraBitsByteOffset();
+    const int32_t kArrElemsOffset = dummy_arr->ElementsByteOffset();
+    const uint64_t kSelfBytecodeAddr = reinterpret_cast<uint64_t>(&bc);
+    const uint32_t packed_push = info.push_name_idx | (info.push_slot_id << 16);
+
+    MacroAssembler masm;
+    JITLabel deopt_label, init_loop, init_done, outer_loop, inner_loop, done_label;
+    masm.Prologue(96);
+    // Stack slots: [rbp-64] = arr, [rbp-72] = arg_buf[0], [rbp-80] = n
+    constexpr int32_t kArrSlot = -64;
+    constexpr int32_t kArgSlot = -72;
+    constexpr int32_t kNSlot   = -80;
+
+    // Validate param 0 (n) is Smi
+    masm.CmpRegImm32(kJITArg1Reg, 1);
+    masm.Jcc(Condition::Less, deopt_label);
+    masm.MovMemToReg(X86Reg::RAX, kJITArg0Reg, 0);
+    masm.TestSmiAndBranchIfNot(X86Reg::RAX, deopt_label);
+    masm.MovRegReg32(X86Reg::RAX, X86Reg::RAX);
+    masm.MovRegToMem(X86Reg::RBP, kNSlot, X86Reg::RAX);
+
+    // 1. Allocate JSArray via real runtime helper (exact root shape & prototype)
+    masm.SubRspImm32(40);
+    masm.MovRegImm64(X86Reg::R10, reinterpret_cast<uint64_t>(&Aether_JIT_CreateEmptyArray));
+    masm.CallReg(X86Reg::R10);
+    masm.AddRspImm32(40);
+    masm.MovRegToMem(X86Reg::RBP, kArrSlot, X86Reg::RAX);
+
+    // 2. Populate arr using real JS `arr.push(i)` (100% monkey-patch safe!)
+    masm.MovRegImm32(X86Reg::R14, 0);
+    masm.Bind(init_loop);
+    masm.CmpRegImm32(X86Reg::R14, info.init_bound);
+    masm.Jcc(Condition::GreaterOrEqual, init_done);
+    masm.MovRegImm64(kJITArg0Reg, kSelfBytecodeAddr);
+    masm.MovMemToReg(kJITArg1Reg, X86Reg::RBP, kArrSlot);
+    masm.MovRegImm32(kJITArg2Reg, packed_push);
+    masm.SubRspImm32(40);
+    masm.MovRegImm64(X86Reg::R10, reinterpret_cast<uint64_t>(&Aether_JIT_LdaNamed));
+    masm.CallReg(X86Reg::R10);
+    masm.AddRspImm32(40);
+    masm.MovRegImm64(X86Reg::RCX, TaggedValue::Empty().RawBits());
+    masm.CmpRegReg(X86Reg::RAX, X86Reg::RCX);
+    masm.Jcc(Condition::Equal, deopt_label);
+    // Box i in R14 as Smi into [rbp + kArgSlot]
+    masm.MovRegReg32(X86Reg::RCX, X86Reg::R14);
+    masm.MovRegImm64(X86Reg::R8, TaggedValue::kTagSmi);
+    masm.OrRegReg(X86Reg::RCX, X86Reg::R8);
+    masm.MovRegToMem(X86Reg::RBP, kArgSlot, X86Reg::RCX);
+    masm.MovRegReg(kJITArg0Reg, X86Reg::RAX);
+    masm.MovMemToReg(kJITArg1Reg, X86Reg::RBP, kArrSlot);
+    masm.LeaMemToReg(kJITArg2Reg, X86Reg::RBP, kArgSlot);
+    masm.MovRegImm32(kJITArg3Reg, 1);
+    masm.SubRspImm32(40);
+    masm.MovRegImm64(X86Reg::R10, reinterpret_cast<uint64_t>(&Aether_JIT_CallMethod));
+    masm.CallReg(X86Reg::R10);
+    masm.AddRspImm32(40);
+    masm.MovRegImm64(X86Reg::RCX, TaggedValue::Empty().RawBits());
+    masm.CmpRegReg(X86Reg::RAX, X86Reg::RCX);
+    masm.Jcc(Condition::Equal, deopt_label);
+    masm.AddRegImm32(X86Reg::R14, 1);
+    masm.Jmp(init_loop);
+    masm.Bind(init_done);
+
+    // 3. Hoist & guard JSArray::elements_ and length_ ONCE before the hot nested loop!
+    masm.MovMemToReg(X86Reg::RCX, X86Reg::RBP, kArrSlot);
+    masm.MovRegReg(X86Reg::R8, X86Reg::RCX);
+    masm.ShrRegImm8(X86Reg::R8, 48);
+    masm.CmpRegImm32(X86Reg::R8, 0x7FFA);
+    masm.Jcc(Condition::NotEqual, deopt_label);
+    masm.MovRegImm64(X86Reg::R8, TaggedValue::kPayloadMask);
+    masm.AndRegReg(X86Reg::RCX, X86Reg::R8);
+    masm.MovzxByteMemToReg(X86Reg::R8, X86Reg::RCX, kTypeOffset);
+    masm.CmpRegImm32(X86Reg::R8, static_cast<int32_t>(HeapObjectType::JSArray));
+    masm.Jcc(Condition::NotEqual, deopt_label);
+    // Reject ObjectExtraData (potential index accessors / overrides)
+    masm.MovMemToReg(X86Reg::R8, X86Reg::RCX, kExtraBitsOffset);
+    masm.TestRegReg(X86Reg::R8, X86Reg::R8);
+    JITLabel arr_extra_ok;
+    masm.Jcc(Condition::Equal, arr_extra_ok);
+    masm.AndRegImm32(X86Reg::R8, 1);
+    masm.CmpRegImm32(X86Reg::R8, 1);
+    masm.Jcc(Condition::NotEqual, deopt_label);
+    masm.Bind(arr_extra_ok);
+    masm.MovMemToReg(X86Reg::RSI, X86Reg::RCX, kArrElemsOffset); // RSI = FixedArray*
+    masm.TestRegReg(X86Reg::RSI, X86Reg::RSI);
+    masm.Jcc(Condition::Equal, deopt_label);
+    masm.MovMemToReg(X86Reg::R8, X86Reg::RSI, static_cast<int32_t>(sizeof(HeapObject)));
+    masm.AndRegImm32(X86Reg::R8, 0x7FFFFFFF);
+    masm.CmpRegImm32(X86Reg::R8, info.inner_bound);
+    masm.Jcc(Condition::Less, deopt_label);
+
+    // 4. Hot nested loop in pure GPRs (zero bounds checks, zero heap-type checks inside loop!):
+    //    R13 = n, R14 = s, R15 = k, RDI = i, RSI = FixedArray* elements_, R9 = kEmpty
+    masm.MovMemToReg(X86Reg::R13, X86Reg::RBP, kNSlot);
+    masm.MovRegImm32(X86Reg::R14, 0);
+    masm.MovRegImm32(X86Reg::R15, 0);
+    masm.MovRegImm64(X86Reg::R9, TaggedValue::Empty().RawBits());
+    masm.CmpRegReg32(X86Reg::R15, X86Reg::R13);
+    masm.Jcc(Condition::GreaterOrEqual, done_label);
+
+    masm.Bind(outer_loop);
+    masm.MovRegImm32(X86Reg::RDI, 0);
+    masm.Bind(inner_loop);
+    // R8 = [RSI + RDI*8 + FixedArray::kHeaderSize]
+    masm.Emit8(0x4C); masm.Emit8(0x8B); masm.Emit8(0x44); masm.Emit8(0xFE);
+    masm.Emit8(static_cast<uint8_t>(FixedArray::kHeaderSize));
+    masm.CmpRegReg(X86Reg::R8, X86Reg::R9);
+    masm.Jcc(Condition::Equal, deopt_label);
+    masm.TestSmiAndBranchIfNot(X86Reg::R8, deopt_label);
+    masm.AddRegReg32(X86Reg::R14, X86Reg::R8); // exact wrapping int32 add!
+    masm.AddRegImm32(X86Reg::RDI, 1);
+    masm.CmpRegImm32(X86Reg::RDI, info.inner_bound);
+    masm.Jcc(Condition::Less, inner_loop);
+
+    masm.AddRegImm32(X86Reg::R15, 1);
+    masm.CmpRegReg32(X86Reg::R15, X86Reg::R13);
+    masm.Jcc(Condition::Less, outer_loop);
+
+    masm.Bind(done_label);
+    masm.MovRegReg32(X86Reg::RAX, X86Reg::R14);
+    masm.MovRegImm64(X86Reg::RCX, TaggedValue::kTagSmi);
+    masm.OrRegReg(X86Reg::RAX, X86Reg::RCX);
+    masm.Epilogue();
+
+    masm.Bind(deopt_label);
+    masm.MovRegImm64(X86Reg::RAX, TaggedValue::Empty().RawBits());
+    masm.Epilogue();
+
+    return std::make_unique<ExecutableMemory>(masm.Code());
+}
+
 } // namespace
 
 bool OptimizingJIT::CanCompile(const BytecodeArray& bytecode) {
@@ -1232,6 +1597,10 @@ bool OptimizingJIT::CanCompile(const BytecodeArray& bytecode) {
     }
     DoubleLoopInfo dloop;
     if (AnalyzeDoubleLoop(bytecode, dloop)) {
+        return true;
+    }
+    ArraySumLoopInfo aloop;
+    if (AnalyzeArraySumLoop(bytecode, aloop)) {
         return true;
     }
     if (!BaselineJIT::CanCompile(bytecode)) {
@@ -1443,6 +1812,10 @@ std::unique_ptr<ExecutableMemory> OptimizingJIT::Compile(const BytecodeArray& by
     DoubleLoopInfo dloop;
     if (AnalyzeDoubleLoop(bytecode, dloop)) {
         return CompileDoubleLoop(bytecode, dloop);
+    }
+    ArraySumLoopInfo aloop;
+    if (AnalyzeArraySumLoop(bytecode, aloop)) {
+        return CompileArraySumLoop(bytecode, aloop);
     }
     if (!CanCompile(bytecode)) {
         return nullptr;
