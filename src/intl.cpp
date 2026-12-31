@@ -1903,8 +1903,65 @@ void InitializeDate(Realm& realm) {
             inst->SetNamedProperty("__time__", TaggedValue::FromDouble(t), next_sid);
             return TaggedValue::FromDouble(t);
         })), next_sid);
-    date_proto->SetNamedProperty("toUTCString", TaggedValue::FromHeapObject(
-        make_native("toUTCString", [](TaggedValue this_val, const std::vector<TaggedValue>&) -> TaggedValue {
+    auto* get_year_fn = make_native("getYear", [](TaggedValue this_val, const std::vector<TaggedValue>&) -> TaggedValue {
+            if (!this_val.IsHeapObject() || !this_val.AsHeapObject()->IsJSObject() ||
+                !static_cast<JSObject*>(this_val.AsHeapObject())->HasNamedProperty("__time__")) {
+                if (Interpreter::Current()) {
+                    Interpreter::Current()->SetPendingException(TaggedValue::FromHeapObject(
+                        AllocateRuntime<JSError>("TypeError", "Date.prototype.getYear called on incompatible receiver")));
+                }
+                return TaggedValue::Undefined();
+            }
+            double t = static_cast<JSObject*>(this_val.AsHeapObject())->GetNamedProperty("__time__").AsNumber();
+            if (std::isnan(t)) return TaggedValue::FromDouble(std::numeric_limits<double>::quiet_NaN());
+            return TaggedValue::FromSmi(EpochMsToUTC(t).year - 1900);
+        });
+    get_year_fn->SetNamedProperty("length", TaggedValue::FromSmi(0), next_sid);
+    get_year_fn->SetOwnPropertyAttributes("length", PropertyAttributes::Configurable);
+    date_proto->SetNamedProperty("getYear", TaggedValue::FromHeapObject(get_year_fn), next_sid);
+    date_proto->SetOwnPropertyAttributes("getYear", PropertyAttributes::Writable | PropertyAttributes::Configurable);
+
+    auto* set_year_fn = make_native("setYear", [&next_sid](TaggedValue this_val, const std::vector<TaggedValue>& args) -> TaggedValue {
+            if (!this_val.IsHeapObject() || !this_val.AsHeapObject()->IsJSObject() ||
+                !static_cast<JSObject*>(this_val.AsHeapObject())->HasNamedProperty("__time__")) {
+                if (Interpreter::Current()) {
+                    Interpreter::Current()->SetPendingException(TaggedValue::FromHeapObject(
+                        AllocateRuntime<JSError>("TypeError", "Date.prototype.setYear called on incompatible receiver")));
+                }
+                return TaggedValue::Undefined();
+            }
+            auto* inst = static_cast<JSObject*>(this_val.AsHeapObject());
+            double t = inst->GetNamedProperty("__time__").AsNumber();
+            double y = args.empty() ? std::numeric_limits<double>::quiet_NaN() : args[0].ToDouble();
+            if (std::isnan(y)) {
+                inst->SetNamedProperty("__time__", TaggedValue::FromDouble(std::numeric_limits<double>::quiet_NaN()), next_sid);
+                return TaggedValue::FromDouble(std::numeric_limits<double>::quiet_NaN());
+            }
+            int32_t yi = static_cast<int32_t>(std::trunc(y));
+            int32_t full_year = (yi >= 0 && yi <= 99) ? (1900 + yi) : yi;
+            BrokenDownDate d = std::isnan(t) ? BrokenDownDate{1970, 1, 1, 4, 0, 0, 0, 0} : EpochMsToUTC(t);
+            std::tm tm_struct{};
+            tm_struct.tm_year = full_year - 1900;
+            tm_struct.tm_mon = d.month - 1;
+            tm_struct.tm_mday = d.day;
+            tm_struct.tm_hour = d.hour;
+            tm_struct.tm_min = d.minute;
+            tm_struct.tm_sec = d.second;
+#ifdef _WIN32
+            std::time_t tv = _mkgmtime(&tm_struct);
+#else
+            std::time_t tv = timegm(&tm_struct);
+#endif
+            double new_t = static_cast<double>(tv) * 1000.0 + d.ms;
+            inst->SetNamedProperty("__time__", TaggedValue::FromDouble(new_t), next_sid);
+            return TaggedValue::FromDouble(new_t);
+        });
+    set_year_fn->SetNamedProperty("length", TaggedValue::FromSmi(1), next_sid);
+    set_year_fn->SetOwnPropertyAttributes("length", PropertyAttributes::Configurable);
+    date_proto->SetNamedProperty("setYear", TaggedValue::FromHeapObject(set_year_fn), next_sid);
+    date_proto->SetOwnPropertyAttributes("setYear", PropertyAttributes::Writable | PropertyAttributes::Configurable);
+
+    auto* to_utc_str_fn = make_native("toUTCString", [](TaggedValue this_val, const std::vector<TaggedValue>&) -> TaggedValue {
             if (!this_val.IsHeapObject() || !this_val.AsHeapObject()->IsJSObject()) return TaggedValue::Undefined();
             auto* inst = static_cast<JSObject*>(this_val.AsHeapObject());
             double t = inst->HasNamedProperty("__time__") ? inst->GetNamedProperty("__time__").AsNumber() : 0.0;
@@ -1918,7 +1975,10 @@ void InitializeDate(Realm& realm) {
                           kMonths[std::clamp(d.month - 1, 0, 11)],
                           d.year, d.hour, d.minute, d.second);
             return TaggedValue::FromHeapObject(AllocateRuntime<JSString>(std::string(buf)));
-        })), next_sid);
+        });
+    date_proto->SetNamedProperty("toUTCString", TaggedValue::FromHeapObject(to_utc_str_fn), next_sid);
+    date_proto->SetNamedProperty("toGMTString", TaggedValue::FromHeapObject(to_utc_str_fn), next_sid);
+    date_proto->SetOwnPropertyAttributes("toGMTString", PropertyAttributes::Writable | PropertyAttributes::Configurable);
 
     // Localized Date prototype methods per ECMA-402
     date_proto->SetNamedProperty("toLocaleString", TaggedValue::FromHeapObject(

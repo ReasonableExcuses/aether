@@ -3501,6 +3501,130 @@ static TaggedValue String_matchAll(TaggedValue this_val, const std::vector<Tagge
     return TaggedValue::FromHeapObject(iter_obj);
 }
 
+static inline bool HasExc() {
+    return Interpreter::Current() && Interpreter::Current()->HasPendingException();
+}
+
+static std::string EscapeHtmlAttr(const std::string& v) {
+    std::string out;
+    out.reserve(v.size());
+    for (char c : v) {
+        if (c == '"') out += "&quot;";
+        else out.push_back(c);
+    }
+    return out;
+}
+
+static TaggedValue String_createHTML(TaggedValue this_val, const char* tag, const char* attr, const std::vector<TaggedValue>& args) {
+    if (this_val.IsNull() || this_val.IsUndefined()) {
+        SetTypeException(std::string("String.prototype HTML method called on null or undefined"));
+        return TaggedValue::Undefined();
+    }
+    std::string s = this_val.ToString();
+    if (HasExc()) return TaggedValue::Undefined();
+    std::string p1 = std::string("<") + tag;
+    if (attr) {
+        std::string v = (args.empty() ? TaggedValue::Undefined() : args[0]).ToString();
+        if (HasExc()) return TaggedValue::Undefined();
+        p1 += std::string(" ") + attr + "=\"" + EscapeHtmlAttr(v) + "\"";
+    }
+    p1 += ">" + s + "</" + tag + ">";
+    return TaggedValue::FromHeapObject(AllocateRuntime<JSString>(p1));
+}
+
+static TaggedValue String_substr(TaggedValue this_val, const std::vector<TaggedValue>& args) {
+    if (this_val.IsNull() || this_val.IsUndefined()) {
+        SetTypeException("String.prototype.substr called on null or undefined");
+        return TaggedValue::Undefined();
+    }
+    std::string s = this_val.ToString();
+    if (HasExc()) return TaggedValue::Undefined();
+    const int64_t size = static_cast<int64_t>(s.size());
+    double start_d = args.empty() ? 0.0 : args[0].ToDouble();
+    if (HasExc()) return TaggedValue::Undefined();
+    int64_t int_start = std::isnan(start_d) ? 0 : (std::isfinite(start_d) ? static_cast<int64_t>(std::trunc(start_d)) : (start_d < 0 ? -size - 1 : size));
+    int64_t int_len = size;
+    if (args.size() > 1 && !args[1].IsUndefined()) {
+        double len_d = args[1].ToDouble();
+        if (HasExc()) return TaggedValue::Undefined();
+        int_len = std::isnan(len_d) ? 0 : (std::isfinite(len_d) ? static_cast<int64_t>(std::trunc(len_d)) : (len_d < 0 ? 0 : size));
+    }
+    if (int_start < 0) int_start = std::max<int64_t>(size + int_start, 0);
+    if (int_start >= size || int_len <= 0) return TaggedValue::FromHeapObject(AllocateRuntime<JSString>(""));
+    int64_t actual_len = std::min<int64_t>(int_len, size - int_start);
+    return TaggedValue::FromHeapObject(AllocateRuntime<JSString>(s.substr(static_cast<size_t>(int_start), static_cast<size_t>(actual_len))));
+}
+
+static TaggedValue Global_escape(const std::vector<TaggedValue>& args) {
+    std::string s = (args.empty() ? TaggedValue::Undefined() : args[0]).ToString();
+    if (HasExc()) return TaggedValue::Undefined();
+    static const char kHex[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) {
+        bool safe = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                    c == '@' || c == '*' || c == '_' || c == '+' || c == '-' || c == '.' || c == '/';
+        if (safe) {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('%');
+            out.push_back(kHex[(c >> 4) & 0xF]);
+            out.push_back(kHex[c & 0xF]);
+        }
+    }
+    return TaggedValue::FromHeapObject(AllocateRuntime<JSString>(out));
+}
+
+static int HexVal(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static TaggedValue Global_unescape(const std::vector<TaggedValue>& args) {
+    std::string s = (args.empty() ? TaggedValue::Undefined() : args[0]).ToString();
+    if (HasExc()) return TaggedValue::Undefined();
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '%') {
+            if (i + 5 < s.size() && s[i + 1] == 'u') {
+                int h0 = HexVal(s[i + 2]), h1 = HexVal(s[i + 3]), h2 = HexVal(s[i + 4]), h3 = HexVal(s[i + 5]);
+                if (h0 >= 0 && h1 >= 0 && h2 >= 0 && h3 >= 0) {
+                    uint32_t cp = static_cast<uint32_t>((h0 << 12) | (h1 << 8) | (h2 << 4) | h3);
+                    if (cp < 0x80) out.push_back(static_cast<char>(cp));
+                    else if (cp < 0x800) {
+                        out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+                        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                    } else {
+                        out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+                        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+                        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                    }
+                    i += 5;
+                    continue;
+                }
+            }
+            if (i + 2 < s.size()) {
+                int h0 = HexVal(s[i + 1]), h1 = HexVal(s[i + 2]);
+                if (h0 >= 0 && h1 >= 0) {
+                    uint32_t cp = static_cast<uint32_t>((h0 << 4) | h1);
+                    if (cp < 0x80) out.push_back(static_cast<char>(cp));
+                    else {
+                        out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+                        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        out.push_back(s[i]);
+    }
+    return TaggedValue::FromHeapObject(AllocateRuntime<JSString>(out));
+}
+
 static TaggedValue String_search(TaggedValue this_val, const std::vector<TaggedValue>& args) {
     if (this_val.IsNull() || this_val.IsUndefined()) {
         SetTypeException("String.prototype.search called on null or undefined");
@@ -5430,6 +5554,10 @@ static TaggedValue Promise_allKeyedImpl(const std::vector<TaggedValue>& args, bo
             return TaggedValue::Undefined();
         });
         elem_p->AddReaction(TaggedValue::FromHeapObject(on_f), TaggedValue::FromHeapObject(on_r), nullptr, CurrentMicrotaskQueue());
+        on_f->AddCapturedRoot(TaggedValue::FromHeapObject(p));
+        on_f->AddCapturedRoot(TaggedValue::FromHeapObject(out));
+        on_r->AddCapturedRoot(TaggedValue::FromHeapObject(p));
+        on_r->AddCapturedRoot(TaggedValue::FromHeapObject(out));
     }
     return TaggedValue::FromHeapObject(p);
 }
@@ -7634,6 +7762,32 @@ void Realm::InitializeIntrinsics(Heap& heap) {
     string_prototype_->SetNamedProperty("at", TaggedValue::FromHeapObject(make_native("at", &String_at, 1)), next_shape_id_);
     string_prototype_->SetNamedProperty("match", TaggedValue::FromHeapObject(make_native("match", &String_match, 1)), next_shape_id_);
     string_prototype_->SetNamedProperty("matchAll", TaggedValue::FromHeapObject(make_native("matchAll", &String_matchAll, 1)), next_shape_id_);
+    string_prototype_->SetNamedProperty("substr", TaggedValue::FromHeapObject(make_native("substr", &String_substr, 2)), next_shape_id_);
+    string_prototype_->SetOwnPropertyAttributes("substr", PropertyAttributes::Writable | PropertyAttributes::Configurable);
+    auto reg_html = [&](const char* name, const char* tag, const char* attr, uint32_t arity) {
+        auto* nf = make_native(name, [tag, attr](TaggedValue tv, const std::vector<TaggedValue>& a) {
+            return String_createHTML(tv, tag, attr, a);
+        }, arity);
+        string_prototype_->SetNamedProperty(name, TaggedValue::FromHeapObject(nf), next_shape_id_);
+        string_prototype_->SetOwnPropertyAttributes(name, PropertyAttributes::Writable | PropertyAttributes::Configurable);
+    };
+    reg_html("anchor", "a", "name", 1);
+    reg_html("big", "big", nullptr, 0);
+    reg_html("blink", "blink", nullptr, 0);
+    reg_html("bold", "b", nullptr, 0);
+    reg_html("fixed", "tt", nullptr, 0);
+    reg_html("fontcolor", "font", "color", 1);
+    reg_html("fontsize", "font", "size", 1);
+    reg_html("italics", "i", nullptr, 0);
+    reg_html("link", "a", "href", 1);
+    reg_html("small", "small", nullptr, 0);
+    reg_html("strike", "strike", nullptr, 0);
+    reg_html("sub", "sub", nullptr, 0);
+    reg_html("sup", "sup", nullptr, 0);
+    global_object_->SetNamedProperty("escape", TaggedValue::FromHeapObject(make_native("escape", &Global_escape, 1)), next_shape_id_);
+    global_object_->SetOwnPropertyAttributes("escape", PropertyAttributes::Writable | PropertyAttributes::Configurable);
+    global_object_->SetNamedProperty("unescape", TaggedValue::FromHeapObject(make_native("unescape", &Global_unescape, 1)), next_shape_id_);
+    global_object_->SetOwnPropertyAttributes("unescape", PropertyAttributes::Writable | PropertyAttributes::Configurable);
     string_prototype_->SetNamedProperty("search", TaggedValue::FromHeapObject(make_native("search", &String_search, 1)), next_shape_id_);
     string_prototype_->SetNamedProperty("isWellFormed", TaggedValue::FromHeapObject(make_native("isWellFormed", &String_isWellFormed, 0)), next_shape_id_);
     string_prototype_->SetNamedProperty("toWellFormed", TaggedValue::FromHeapObject(make_native("toWellFormed", &String_toWellFormed, 0)), next_shape_id_);

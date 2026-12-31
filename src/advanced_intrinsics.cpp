@@ -1852,6 +1852,125 @@ void InitializeIteratorHelpersImpl(Realm& realm, JSObject* global, Shape* root, 
         }
     })), next_sid);
 
+    iter_proto->SetNamedProperty("includes", TaggedValue::FromHeapObject(make_iter_method("includes", [](TaggedValue self, const std::vector<TaggedValue>& args) -> TaggedValue {
+        TaggedValue next_fn;
+        if (!GetIterRecord(self, next_fn)) return TaggedValue::Undefined();
+        TaggedValue search = args.empty() ? TaggedValue::Undefined() : args[0];
+        auto same_value_zero = [](TaggedValue a, TaggedValue b) -> bool {
+            if (a == b) return true;
+            if (a.IsNumber() && b.IsNumber()) {
+                double da = a.AsNumber(), db = b.AsNumber();
+                if (std::isnan(da) && std::isnan(db)) return true;
+                return da == db;
+            }
+            if (a.IsHeapObject() && b.IsHeapObject()) {
+                HeapObject* ha = a.AsHeapObject();
+                HeapObject* hb = b.AsHeapObject();
+                if (ha->IsString() && hb->IsString()) {
+                    return static_cast<JSString*>(ha)->Equals(static_cast<JSString*>(hb));
+                }
+                return ha == hb;
+            }
+            return false;
+        };
+        while (true) {
+            TaggedValue val; bool done = false;
+            if (!IterStep(self, next_fn, val, done)) return TaggedValue::Undefined();
+            if (done) return TaggedValue::FromBoolean(false);
+            if (same_value_zero(val, search)) {
+                IterClose(self);
+                return TaggedValue::FromBoolean(true);
+            }
+        }
+    }, 1)), next_sid);
+
+    iter_proto->SetNamedProperty("join", TaggedValue::FromHeapObject(make_iter_method("join", [](TaggedValue self, const std::vector<TaggedValue>& args) -> TaggedValue {
+        TaggedValue next_fn;
+        if (!GetIterRecord(self, next_fn)) return TaggedValue::Undefined();
+        std::string sep = (!args.empty() && !args[0].IsUndefined()) ? args[0].ToString() : ",";
+        if (IterHasExc()) { IterClose(self); return TaggedValue::Undefined(); }
+        std::string out;
+        bool first = true;
+        while (true) {
+            TaggedValue val; bool done = false;
+            if (!IterStep(self, next_fn, val, done)) return TaggedValue::Undefined();
+            if (done) return TaggedValue::FromHeapObject(AllocateRuntime<JSString>(out));
+            if (!first) out += sep;
+            first = false;
+            if (!val.IsNull() && !val.IsUndefined()) {
+                out += val.ToString();
+                if (IterHasExc()) { IterClose(self); return TaggedValue::Undefined(); }
+            }
+        }
+    }, 1)), next_sid);
+
+    auto make_window_or_chunk = [&](const char* name, bool sliding) {
+        iter_proto->SetNamedProperty(name, TaggedValue::FromHeapObject(make_iter_method(name, [name, sliding](TaggedValue self, const std::vector<TaggedValue>& args) -> TaggedValue {
+            TaggedValue next_fn;
+            if (!GetIterRecord(self, next_fn)) return TaggedValue::Undefined();
+            double raw = args.empty() ? std::numeric_limits<double>::quiet_NaN() : args[0].ToDouble();
+            if (IterHasExc()) { IterClose(self); return TaggedValue::Undefined(); }
+            double n = std::isfinite(raw) ? std::trunc(raw) : raw;
+            if (std::isnan(n) || n < 1.0 || n > 4294967295.0) {
+                IterClose(self);
+                if (Interpreter::Current()) {
+                    Interpreter::Current()->SetPendingException(TaggedValue::FromHeapObject(
+                        AllocateRuntime<JSError>("RangeError", std::string("Iterator.prototype.") + name + ": invalid size")));
+                }
+                return TaggedValue::Undefined();
+            }
+            const size_t size = static_cast<size_t>(n);
+            auto buf = std::make_shared<std::vector<TaggedValue>>();
+            auto finished = std::make_shared<bool>(false);
+            auto* helper = AllocateRuntime<JSObject>(Realm::Current() ? Realm::Current()->GetRootShape() : nullptr);
+            if (Realm::Current() && Realm::Current()->GetIteratorPrototype()) {
+                helper->SetPrototype(Realm::Current()->GetIteratorPrototype());
+            }
+            auto* helper_next = AllocateRuntime<JSNativeFunction>("next", [self, next_fn, buf, finished, size, sliding](const std::vector<TaggedValue>&) -> TaggedValue {
+                if (*finished) return TaggedValue::FromHeapObject(CreateIterResult(TaggedValue::Undefined(), true));
+                while (buf->size() < size) {
+                    TaggedValue v; bool done = false;
+                    if (!IterStep(self, next_fn, v, done)) { *finished = true; return TaggedValue::Undefined(); }
+                    if (done) {
+                        *finished = true;
+                        if (!sliding && !buf->empty()) {
+                            auto* arr = AllocateRuntime<JSArray>(Realm::Current() ? Realm::Current()->GetRootShape() : nullptr);
+                            if (Realm::Current() && Realm::Current()->GetArrayPrototype()) arr->SetPrototype(Realm::Current()->GetArrayPrototype());
+                            for (TaggedValue e : *buf) arr->Push(e);
+                            buf->clear();
+                            return TaggedValue::FromHeapObject(CreateIterResult(TaggedValue::FromHeapObject(arr), false));
+                        }
+                        return TaggedValue::FromHeapObject(CreateIterResult(TaggedValue::Undefined(), true));
+                    }
+                    buf->push_back(v);
+                }
+                auto* arr = AllocateRuntime<JSArray>(Realm::Current() ? Realm::Current()->GetRootShape() : nullptr);
+                if (Realm::Current() && Realm::Current()->GetArrayPrototype()) arr->SetPrototype(Realm::Current()->GetArrayPrototype());
+                for (TaggedValue e : *buf) arr->Push(e);
+                if (sliding) {
+                    buf->erase(buf->begin());
+                } else {
+                    buf->clear();
+                }
+                return TaggedValue::FromHeapObject(CreateIterResult(TaggedValue::FromHeapObject(arr), false));
+            });
+            helper_next->AddCapturedRoot(self);
+            helper_next->AddCapturedRoot(next_fn);
+            uint32_t sid = 8900;
+            helper->SetNamedProperty("next", TaggedValue::FromHeapObject(helper_next), sid);
+            auto* helper_ret = AllocateRuntime<JSNativeFunction>("return", [self, finished](const std::vector<TaggedValue>&) -> TaggedValue {
+                *finished = true;
+                IterClose(self);
+                return TaggedValue::FromHeapObject(CreateIterResult(TaggedValue::Undefined(), true));
+            });
+            helper_ret->AddCapturedRoot(self);
+            helper->SetNamedProperty("return", TaggedValue::FromHeapObject(helper_ret), sid);
+            return TaggedValue::FromHeapObject(helper);
+        }, 1)), next_sid);
+    };
+    make_window_or_chunk("windows", true);
+    make_window_or_chunk("chunks", false);
+
     global->SetNamedProperty("Iterator", TaggedValue::FromHeapObject(iter_ctor), next_sid);
 }
 
