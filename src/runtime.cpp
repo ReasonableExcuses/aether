@@ -4464,40 +4464,52 @@ static TaggedValue Map_ctor(const std::vector<TaggedValue>& args) {
     return TaggedValue::FromHeapObject(m);
 }
 
+static JSMap* RequireMapReceiver(TaggedValue this_val, const char* method_name) {
+    if (!this_val.IsHeapObject() || !this_val.AsHeapObject()->IsMap()) {
+        SetTypeException(std::string("Method Map.prototype.") + method_name + " called on incompatible receiver");
+        return nullptr;
+    }
+    return static_cast<JSMap*>(this_val.AsHeapObject());
+}
+
 static TaggedValue Map_set(TaggedValue this_val, const std::vector<TaggedValue>& args) {
-    if (!this_val.IsHeapObject() || !this_val.AsHeapObject()->IsMap()) return this_val;
-    auto* m = static_cast<JSMap*>(this_val.AsHeapObject());
+    JSMap* m = RequireMapReceiver(this_val, "set");
+    if (!m) return TaggedValue::Undefined();
     TaggedValue k = args.size() > 0 ? args[0] : TaggedValue::Undefined();
+    if (k.IsDouble() && k.AsDouble() == 0.0) k = TaggedValue::FromSmi(0);
     TaggedValue v = args.size() > 1 ? args[1] : TaggedValue::Undefined();
     m->Set(k, v);
     return this_val;
 }
 
 static TaggedValue Map_get(TaggedValue this_val, const std::vector<TaggedValue>& args) {
-    if (!this_val.IsHeapObject() || !this_val.AsHeapObject()->IsMap()) return TaggedValue::Undefined();
-    auto* m = static_cast<JSMap*>(this_val.AsHeapObject());
+    JSMap* m = RequireMapReceiver(this_val, "get");
+    if (!m) return TaggedValue::Undefined();
     TaggedValue k = args.size() > 0 ? args[0] : TaggedValue::Undefined();
+    if (k.IsDouble() && k.AsDouble() == 0.0) k = TaggedValue::FromSmi(0);
     return m->Get(k);
 }
 
 static TaggedValue Map_has(TaggedValue this_val, const std::vector<TaggedValue>& args) {
-    if (!this_val.IsHeapObject() || !this_val.AsHeapObject()->IsMap()) return TaggedValue::FromBoolean(false);
-    auto* m = static_cast<JSMap*>(this_val.AsHeapObject());
+    JSMap* m = RequireMapReceiver(this_val, "has");
+    if (!m) return TaggedValue::Undefined();
     TaggedValue k = args.size() > 0 ? args[0] : TaggedValue::Undefined();
+    if (k.IsDouble() && k.AsDouble() == 0.0) k = TaggedValue::FromSmi(0);
     return TaggedValue::FromBoolean(m->Has(k));
 }
 
 static TaggedValue Map_delete(TaggedValue this_val, const std::vector<TaggedValue>& args) {
-    if (!this_val.IsHeapObject() || !this_val.AsHeapObject()->IsMap()) return TaggedValue::FromBoolean(false);
-    auto* m = static_cast<JSMap*>(this_val.AsHeapObject());
+    JSMap* m = RequireMapReceiver(this_val, "delete");
+    if (!m) return TaggedValue::Undefined();
     TaggedValue k = args.size() > 0 ? args[0] : TaggedValue::Undefined();
+    if (k.IsDouble() && k.AsDouble() == 0.0) k = TaggedValue::FromSmi(0);
     return TaggedValue::FromBoolean(m->Delete(k));
 }
 
 static TaggedValue Map_clear(TaggedValue this_val, const std::vector<TaggedValue>& args) {
     (void)args;
-    if (!this_val.IsHeapObject() || !this_val.AsHeapObject()->IsMap()) return TaggedValue::Undefined();
-    auto* m = static_cast<JSMap*>(this_val.AsHeapObject());
+    JSMap* m = RequireMapReceiver(this_val, "clear");
+    if (!m) return TaggedValue::Undefined();
     m->Clear();
     return TaggedValue::Undefined();
 }
@@ -6692,8 +6704,8 @@ static TaggedValue String_iterator(TaggedValue this_val, const std::vector<Tagge
 }
 
 static TaggedValue Map_entries(TaggedValue this_val, const std::vector<TaggedValue>&) {
-    auto* map = (this_val.IsHeapObject() && this_val.AsHeapObject()->IsMap())
-                ? static_cast<JSMap*>(this_val.AsHeapObject()) : nullptr;
+    JSMap* map = RequireMapReceiver(this_val, "entries");
+    if (!map) return TaggedValue::Undefined();
     auto idx_ptr = std::make_shared<size_t>(0);
     auto* iter_obj = AllocateRuntime<JSObject>(Realm::Current() ? Realm::Current()->GetRootShape() : nullptr);
     auto* next_fn = AllocateRuntime<JSNativeFunction>("next", [map, idx_ptr](const std::vector<TaggedValue>&) -> TaggedValue {
@@ -6723,8 +6735,8 @@ static TaggedValue Map_entries(TaggedValue this_val, const std::vector<TaggedVal
 }
 
 static TaggedValue Map_keys(TaggedValue this_val, const std::vector<TaggedValue>&) {
-    auto* map = (this_val.IsHeapObject() && this_val.AsHeapObject()->IsMap())
-                ? static_cast<JSMap*>(this_val.AsHeapObject()) : nullptr;
+    JSMap* map = RequireMapReceiver(this_val, "keys");
+    if (!map) return TaggedValue::Undefined();
     auto idx_ptr = std::make_shared<size_t>(0);
     auto* iter_obj = AllocateRuntime<JSObject>(Realm::Current() ? Realm::Current()->GetRootShape() : nullptr);
     auto* next_fn = AllocateRuntime<JSNativeFunction>("next", [map, idx_ptr](const std::vector<TaggedValue>&) -> TaggedValue {
@@ -6747,8 +6759,8 @@ static TaggedValue Map_keys(TaggedValue this_val, const std::vector<TaggedValue>
 }
 
 static TaggedValue Map_values(TaggedValue this_val, const std::vector<TaggedValue>&) {
-    auto* map = (this_val.IsHeapObject() && this_val.AsHeapObject()->IsMap())
-                ? static_cast<JSMap*>(this_val.AsHeapObject()) : nullptr;
+    JSMap* map = RequireMapReceiver(this_val, "values");
+    if (!map) return TaggedValue::Undefined();
     auto idx_ptr = std::make_shared<size_t>(0);
     auto* iter_obj = AllocateRuntime<JSObject>(Realm::Current() ? Realm::Current()->GetRootShape() : nullptr);
     auto* next_fn = AllocateRuntime<JSNativeFunction>("next", [map, idx_ptr](const std::vector<TaggedValue>&) -> TaggedValue {
@@ -7323,22 +7335,30 @@ void Realm::InitializeIntrinsics(Heap& heap) {
     json_object_->SetOwnPropertyAttributes("@@toStringTag", PropertyAttributes::Configurable);
 
     // Map Prototype & Constructor
-    map_prototype_->SetNamedProperty("set", TaggedValue::FromHeapObject(make_native("set", &Map_set)), next_shape_id_);
-    map_prototype_->SetNamedProperty("get", TaggedValue::FromHeapObject(make_native("get", &Map_get)), next_shape_id_);
-    map_prototype_->SetNamedProperty("has", TaggedValue::FromHeapObject(make_native("has", &Map_has)), next_shape_id_);
-    map_prototype_->SetNamedProperty("delete", TaggedValue::FromHeapObject(make_native("delete", &Map_delete)), next_shape_id_);
-    map_prototype_->SetNamedProperty("clear", TaggedValue::FromHeapObject(make_native("clear", &Map_clear)), next_shape_id_);
-    auto* map_entries = make_native("entries", &Map_entries);
-    auto* map_keys = make_native("keys", &Map_keys);
-    auto* map_values = make_native("values", &Map_values);
+    map_prototype_->SetNamedProperty("set", TaggedValue::FromHeapObject(make_native("set", &Map_set, 2)), next_shape_id_);
+    map_prototype_->SetNamedProperty("get", TaggedValue::FromHeapObject(make_native("get", &Map_get, 1)), next_shape_id_);
+    map_prototype_->SetNamedProperty("has", TaggedValue::FromHeapObject(make_native("has", &Map_has, 1)), next_shape_id_);
+    map_prototype_->SetNamedProperty("delete", TaggedValue::FromHeapObject(make_native("delete", &Map_delete, 1)), next_shape_id_);
+    map_prototype_->SetNamedProperty("clear", TaggedValue::FromHeapObject(make_native("clear", &Map_clear, 0)), next_shape_id_);
+    auto* map_entries = make_native("entries", &Map_entries, 0);
+    auto* map_keys = make_native("keys", &Map_keys, 0);
+    auto* map_values = make_native("values", &Map_values, 0);
     map_prototype_->SetNamedProperty("entries", TaggedValue::FromHeapObject(map_entries), next_shape_id_);
     map_prototype_->SetNamedProperty("keys", TaggedValue::FromHeapObject(map_keys), next_shape_id_);
     map_prototype_->SetNamedProperty("values", TaggedValue::FromHeapObject(map_values), next_shape_id_);
     map_prototype_->SetNamedProperty("@@iterator", TaggedValue::FromHeapObject(map_entries), next_shape_id_);
-    auto* map_ctor = make_native("Map", &Map_ctor);
+    for (const char* m_meth : {"set", "get", "has", "delete", "clear", "entries", "keys", "values", "@@iterator"}) {
+        map_prototype_->SetOwnPropertyAttributes(m_meth, PropertyAttributes::Writable | PropertyAttributes::Configurable);
+    }
+    auto* map_ctor = make_native("Map", &Map_ctor, 0);
     map_ctor->SetIsConstructor(true);
     map_ctor->SetNamedProperty("prototype", TaggedValue::FromHeapObject(map_prototype_), next_shape_id_);
     map_prototype_->SetNamedProperty("constructor", TaggedValue::FromHeapObject(map_ctor), next_shape_id_);
+    map_prototype_->SetOwnPropertyAttributes("constructor", PropertyAttributes::Writable | PropertyAttributes::Configurable);
+    auto* map_species_get = heap.AllocateOld<JSNativeFunction>("get [Symbol.species]", [](TaggedValue this_val, const std::vector<TaggedValue>&) -> TaggedValue {
+        return this_val;
+    }, nullptr, 0);
+    map_ctor->SetAccessor("@@species", TaggedValue::FromHeapObject(map_species_get), TaggedValue::Undefined(), PropertyAttributes::Configurable);
 
     // Set Prototype & Constructor
     set_prototype_->SetNamedProperty("add", TaggedValue::FromHeapObject(make_native("add", &Set_add, 1)), next_shape_id_);

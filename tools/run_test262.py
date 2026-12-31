@@ -165,6 +165,14 @@ def bundle_test(source, meta, harness_dir):
                 parts.append(done_js)
                 parts.append('\nglobalThis.$DONE = $DONE;\n')
 
+        if "detachArrayBuffer.js" in meta["includes"]:
+            parts.append(
+                'if (typeof $262 === "undefined") { globalThis.$262 = {}; }\n'
+                'if (typeof $262.detachArrayBuffer !== "function") { '
+                '$262.detachArrayBuffer = function(buf) { '
+                'ArrayBuffer.prototype.transfer.call(buf); }; }\n'
+            )
+
         for inc in meta["includes"]:
             if inc not in ("assert.js", "sta.js", "doneprintHandle.js"):
                 inc_text = load_harness(harness_dir, inc)
