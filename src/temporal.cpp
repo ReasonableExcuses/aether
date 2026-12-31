@@ -885,10 +885,49 @@ bool RegulateTime(IsoTime& t, std::string_view overflow) {
 }
 
 bool ValidateCalendarId(std::string_view raw, std::string& out_id) {
+    if (raw.empty()) {
+        ThrowRange("Calendar identifier cannot be empty");
+        return false;
+    }
     std::string low = ToLowerAscii(raw);
     if (low == "iso8601") { out_id = "iso8601"; return true; }
+    if (low == "gregory") { out_id = "gregory"; return true; }
     ThrowRange("Unsupported calendar: " + std::string(raw));
     return false;
+}
+
+bool ValidateRoundingMode(std::string_view m) {
+    return m == "ceil" || m == "floor" || m == "expand" || m == "trunc" ||
+           m == "halfCeil" || m == "halfFloor" || m == "halfExpand" ||
+           m == "halfTrunc" || m == "halfEven";
+}
+
+std::string FormatCalendarAnnotation(std::string_view cal, std::string_view cal_name) {
+    if (cal_name == "never") return "";
+    if (cal_name == "always") return "[u-ca=" + std::string(cal) + "]";
+    if (cal_name == "critical") return "[!u-ca=" + std::string(cal) + "]";
+    // auto
+    if (cal == "iso8601") return "";
+    return "[u-ca=" + std::string(cal) + "]";
+}
+
+bool ReadCalendarNameOption(TaggedValue opts, std::string& out_cn) {
+    out_cn = "auto";
+    if (opts.IsUndefined()) return true;
+    if (!opts.IsHeapObject() || !opts.AsHeapObject()->IsJSObject()) {
+        ThrowType("Options must be an object");
+        return false;
+    }
+    TaggedValue v = GetProperty(opts, "calendarName");
+    if (HasExc()) return false;
+    if (!v.IsUndefined()) {
+        if (!ToStringStrict(v, out_cn)) return false;
+        if (out_cn != "auto" && out_cn != "always" && out_cn != "never" && out_cn != "critical") {
+            ThrowRange("Invalid calendarName option: " + out_cn);
+            return false;
+        }
+    }
+    return true;
 }
 
 // ============================================================================
@@ -909,7 +948,8 @@ struct ParsedIso {
 };
 
 bool ParseIsoAnnotations(std::string_view s, size_t& pos, ParsedIso& out) {
-    bool saw_ca = false;
+    int ca_count = 0;
+    bool ca_any_critical = false;
     bool saw_tz = false;
     while (pos < s.size() && s[pos] == '[') {
         ++pos;
@@ -919,6 +959,7 @@ bool ParseIsoAnnotations(std::string_view s, size_t& pos, ParsedIso& out) {
         if (close == std::string_view::npos) return false;
         std::string_view inner = s.substr(pos, close - pos);
         pos = close + 1;
+        if (inner.empty()) return false;
         size_t eq = inner.find('=');
         if (eq == std::string_view::npos) {
             if (saw_tz) return false;
@@ -928,13 +969,17 @@ bool ParseIsoAnnotations(std::string_view s, size_t& pos, ParsedIso& out) {
         } else {
             std::string_view k = inner.substr(0, eq);
             std::string_view v = inner.substr(eq + 1);
+            if (k.empty() || v.empty()) return false;
+            // Annotation keys must be lowercase [a-z_][a-z0-9_-]*
+            if (!((k[0] >= 'a' && k[0] <= 'z') || k[0] == '_')) return false;
+            for (char ch : k) {
+                if (!((ch >= 'a' && ch <= 'z') || IsAsciiDigit(ch) || ch == '_' || ch == '-')) return false;
+            }
             if (k == "u-ca") {
-                if (!saw_ca) {
-                    saw_ca = true;
-                    out.calendar = ToLowerAscii(v);
-                } else if (critical) {
-                    return false;
-                }
+                ++ca_count;
+                if (critical) ca_any_critical = true;
+                if (ca_count > 1 && ca_any_critical) return false;
+                if (ca_count == 1) out.calendar = ToLowerAscii(v);
             } else if (critical) {
                 return false;
             }
@@ -1995,9 +2040,10 @@ void InitializeTemporal(Realm& realm) {
     DefGetter(pd_proto, "inLeapYear", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue {
         auto* o = RequireTemporal(self, "PlainDate", "inLeapYear"); return o ? TaggedValue::FromBoolean(IsLeapYear(GetHiddenInt(o, "__t_y__"))) : TaggedValue::Undefined();
     }, sid);
-    DefMethod(pd_proto, "toString", 0, [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue {
-        auto* o = RequireTemporal(self, "PlainDate", "toString");
-        return o ? TaggedValue::FromHeapObject(AllocateRuntime<JSString>(FormatIsoDate(ExtractDate(o)))) : TaggedValue::Undefined();
+    DefMethod(pd_proto, "toString", 0, [](TaggedValue self, const std::vector<TaggedValue>& args) -> TaggedValue {
+        auto* o = RequireTemporal(self, "PlainDate", "toString"); if (!o) return TaggedValue::Undefined();
+        std::string cn; if (!ReadCalendarNameOption(args.empty() ? TaggedValue::Undefined() : args[0], cn)) return TaggedValue::Undefined();
+        return TaggedValue::FromHeapObject(AllocateRuntime<JSString>(FormatIsoDate(ExtractDate(o)) + FormatCalendarAnnotation(GetHiddenStr(o, "__t_cal__"), cn)));
     }, sid);
     DefMethod(pd_proto, "toJSON", 0, [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue {
         auto* o = RequireTemporal(self, "PlainDate", "toJSON");
@@ -2171,7 +2217,12 @@ void InitializeTemporal(Realm& realm) {
         IsoDateTime dt = ExtractDateTime(o);
         return TaggedValue::FromHeapObject(AllocateRuntime<JSString>(FormatIsoDate(dt.date) + "T" + FormatIsoTime(dt.time)));
     };
-    DefMethod(pdt_proto, "toString", 0, pdt_str, sid);
+    DefMethod(pdt_proto, "toString", 0, [](TaggedValue self, const std::vector<TaggedValue>& args) -> TaggedValue {
+        auto* o = RequireTemporal(self, "PlainDateTime", "toString"); if (!o) return TaggedValue::Undefined();
+        std::string cn; if (!ReadCalendarNameOption(args.empty() ? TaggedValue::Undefined() : args[0], cn)) return TaggedValue::Undefined();
+        IsoDateTime dt = ExtractDateTime(o);
+        return TaggedValue::FromHeapObject(AllocateRuntime<JSString>(FormatIsoDate(dt.date) + "T" + FormatIsoTime(dt.time) + FormatCalendarAnnotation(GetHiddenStr(o, "__t_cal__"), cn)));
+    }, sid);
     DefMethod(pdt_proto, "toJSON", 0, pdt_str, sid);
     DefMethod(pdt_proto, "toLocaleString", 0, pdt_str, sid);
     DefMethod(pdt_proto, "equals", 1, [](TaggedValue self, const std::vector<TaggedValue>& args) -> TaggedValue {
@@ -2369,7 +2420,21 @@ void InitializeTemporal(Realm& realm) {
         char buf[40]; std::snprintf(buf, sizeof(buf), "%s-%02d", FormatYear(GetHiddenInt(o, "__t_y__")).c_str(), static_cast<int32_t>(GetHiddenInt(o, "__t_m__")));
         return TaggedValue::FromHeapObject(AllocateRuntime<JSString>(buf));
     };
-    DefMethod(pym_proto, "toString", 0, pym_str, sid);
+    DefMethod(pym_proto, "toString", 0, [](TaggedValue self, const std::vector<TaggedValue>& args) -> TaggedValue {
+        auto* o = RequireTemporal(self, "PlainYearMonth", "toString"); if (!o) return TaggedValue::Undefined();
+        std::string cn; if (!ReadCalendarNameOption(args.empty() ? TaggedValue::Undefined() : args[0], cn)) return TaggedValue::Undefined();
+        std::string cal = GetHiddenStr(o, "__t_cal__");
+        int64_t y = GetHiddenInt(o, "__t_y__");
+        int32_t m = static_cast<int32_t>(GetHiddenInt(o, "__t_m__"));
+        int32_t d = static_cast<int32_t>(GetHiddenInt(o, "__t_d__"));
+        char buf[48];
+        if (cn == "always" || cn == "critical" || cal != "iso8601") {
+            std::snprintf(buf, sizeof(buf), "%s-%02d-%02d", FormatYear(y).c_str(), m, d);
+            return TaggedValue::FromHeapObject(AllocateRuntime<JSString>(std::string(buf) + FormatCalendarAnnotation(cal, cn)));
+        }
+        std::snprintf(buf, sizeof(buf), "%s-%02d", FormatYear(y).c_str(), m);
+        return TaggedValue::FromHeapObject(AllocateRuntime<JSString>(buf));
+    }, sid);
     DefMethod(pym_proto, "toJSON", 0, pym_str, sid);
     DefMethod(pym_proto, "toLocaleString", 0, pym_str, sid);
     auto to_ym = [](TaggedValue v, TaggedValue opts, int64_t& oy, int32_t& om, std::string& ocal) -> bool {
@@ -2507,7 +2572,21 @@ void InitializeTemporal(Realm& realm) {
         char buf[16]; std::snprintf(buf, sizeof(buf), "%02d-%02d", static_cast<int32_t>(GetHiddenInt(o, "__t_m__")), static_cast<int32_t>(GetHiddenInt(o, "__t_d__")));
         return TaggedValue::FromHeapObject(AllocateRuntime<JSString>(buf));
     };
-    DefMethod(pmd_proto, "toString", 0, pmd_str, sid);
+    DefMethod(pmd_proto, "toString", 0, [](TaggedValue self, const std::vector<TaggedValue>& args) -> TaggedValue {
+        auto* o = RequireTemporal(self, "PlainMonthDay", "toString"); if (!o) return TaggedValue::Undefined();
+        std::string cn; if (!ReadCalendarNameOption(args.empty() ? TaggedValue::Undefined() : args[0], cn)) return TaggedValue::Undefined();
+        std::string cal = GetHiddenStr(o, "__t_cal__");
+        int64_t y = GetHiddenInt(o, "__t_y__");
+        int32_t m = static_cast<int32_t>(GetHiddenInt(o, "__t_m__"));
+        int32_t d = static_cast<int32_t>(GetHiddenInt(o, "__t_d__"));
+        char buf[48];
+        if (cn == "always" || cn == "critical" || cal != "iso8601") {
+            std::snprintf(buf, sizeof(buf), "%s-%02d-%02d", FormatYear(y).c_str(), m, d);
+            return TaggedValue::FromHeapObject(AllocateRuntime<JSString>(std::string(buf) + FormatCalendarAnnotation(cal, cn)));
+        }
+        std::snprintf(buf, sizeof(buf), "%02d-%02d", m, d);
+        return TaggedValue::FromHeapObject(AllocateRuntime<JSString>(buf));
+    }, sid);
     DefMethod(pmd_proto, "toJSON", 0, pmd_str, sid);
     DefMethod(pmd_proto, "toLocaleString", 0, pmd_str, sid);
     auto to_md = [](TaggedValue v, TaggedValue opts, int32_t& om, int32_t& od, std::string& ocal) -> bool {
@@ -2626,7 +2705,27 @@ void InitializeTemporal(Realm& realm) {
         auto* o = RequireTemporal(self, "Duration", "toString");
         return o ? TaggedValue::FromHeapObject(AllocateRuntime<JSString>(FormatDuration(ExtractDuration(o)))) : TaggedValue::Undefined();
     };
-    DefMethod(dur_proto, "toString", 0, dur_str, sid);
+    DefMethod(dur_proto, "toString", 0, [](TaggedValue self, const std::vector<TaggedValue>& args) -> TaggedValue {
+        auto* o = RequireTemporal(self, "Duration", "toString"); if (!o) return TaggedValue::Undefined();
+        if (!args.empty() && !args[0].IsUndefined()) {
+            if (!args[0].IsHeapObject() || !args[0].AsHeapObject()->IsJSObject()) {
+                ThrowType("Options must be an object"); return TaggedValue::Undefined();
+            }
+            auto* opts = static_cast<JSObject*>(args[0].AsHeapObject());
+            TaggedValue rmv = opts->GetNamedProperty("roundingMode"); if (HasExc()) return TaggedValue::Undefined();
+            if (!rmv.IsUndefined()) {
+                std::string rm; if (!ToStringStrict(rmv, rm)) return TaggedValue::Undefined();
+                if (!ValidateRoundingMode(rm)) { ThrowRange("Invalid roundingMode: " + rm); return TaggedValue::Undefined(); }
+            }
+            TaggedValue suv = opts->GetNamedProperty("smallestUnit"); if (HasExc()) return TaggedValue::Undefined();
+            if (!suv.IsUndefined()) {
+                std::string su; if (!ToStringStrict(suv, su)) return TaggedValue::Undefined();
+                int64_t uns = UnitToNs(su);
+                if (uns == 0 || uns > kNsPerSec) { ThrowRange("Invalid smallestUnit for Duration.toString"); return TaggedValue::Undefined(); }
+            }
+        }
+        return TaggedValue::FromHeapObject(AllocateRuntime<JSString>(FormatDuration(ExtractDuration(o))));
+    }, sid);
     DefMethod(dur_proto, "toJSON", 0, dur_str, sid);
     DefMethod(dur_proto, "toLocaleString", 0, dur_str, sid);
     DefMethod(dur_proto, "negated", 0, [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue {
@@ -2902,7 +3001,14 @@ void InitializeTemporal(Realm& realm) {
         std::string s = FormatIsoDate(dt.date) + "T" + FormatIsoTime(dt.time) + FormatOffset(GetTimeZoneOffsetNs(tz, e)) + "[" + tz + "]";
         return TaggedValue::FromHeapObject(AllocateRuntime<JSString>(s));
     };
-    DefMethod(zdt_proto, "toString", 0, zdt_str, sid);
+    DefMethod(zdt_proto, "toString", 0, [](TaggedValue self, const std::vector<TaggedValue>& args) -> TaggedValue {
+        auto* o = RequireTemporal(self, "ZonedDateTime", "toString"); if (!o) return TaggedValue::Undefined();
+        std::string cn; if (!ReadCalendarNameOption(args.empty() ? TaggedValue::Undefined() : args[0], cn)) return TaggedValue::Undefined();
+        EpochNs e = ExtractEpochNs(o); std::string tz = GetHiddenStr(o, "__t_tz__");
+        IsoDateTime dt = EpochToLocalDateTime(e, tz);
+        std::string s = FormatIsoDate(dt.date) + "T" + FormatIsoTime(dt.time) + FormatOffset(GetTimeZoneOffsetNs(tz, e)) + "[" + tz + "]" + FormatCalendarAnnotation(GetHiddenStr(o, "__t_cal__"), cn);
+        return TaggedValue::FromHeapObject(AllocateRuntime<JSString>(s));
+    }, sid);
     DefMethod(zdt_proto, "toJSON", 0, zdt_str, sid);
     DefMethod(zdt_proto, "toLocaleString", 0, zdt_str, sid);
     DefMethod(zdt_proto, "toInstant", 0, [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue {

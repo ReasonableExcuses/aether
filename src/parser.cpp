@@ -2074,7 +2074,6 @@ std::unique_ptr<Stmt> Parser::ParseClassDecl() {
             super_expr = ParseExpression(Precedence::Call);
             if (auto* id = dynamic_cast<IdentifierExpr*>(super_expr.get())) {
                 super_name = id->Name();
-                super_expr.reset();
             } else {
                 super_name = "__expr__";
             }

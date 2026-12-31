@@ -2863,13 +2863,50 @@ void BytecodeEmitter::VisitNew(NewExpr* node) {
     bytecode_->EmitOpcode(Opcode::Star);
     bytecode_->EmitU8(ctor_reg);
 
-    // 2. Evaluate arguments into contiguous registers
-    uint8_t arg_count = static_cast<uint8_t>(node->Args().size());
-    uint8_t args_start = AllocateRegisterRange(arg_count);
-    for (uint8_t i = 0; i < arg_count; ++i) {
-        node->Args()[i]->Accept(this);
+    // 2. Evaluate arguments into contiguous registers (or spread via Reflect.construct)
+    bool has_spread = false;
+    uint8_t arr_reg = 0, args_start = 0, arg_count = 0;
+    EmitCallArguments(node->Args(), has_spread, arr_reg, args_start, arg_count);
+
+    if (has_spread) {
+        // Reflect.construct(ctor_reg, arr_reg)
+        uint16_t refl_idx = bytecode_->AddConstant(TaggedValue::FromHeapObject(InternString("Reflect")));
+        uint16_t cstr_idx = bytecode_->AddConstant(TaggedValue::FromHeapObject(InternString("construct")));
+        bytecode_->EmitOpcode(Opcode::LdaGlobal);
+        bytecode_->EmitU16(refl_idx);
+        uint8_t refl_reg = AllocateRegister();
         bytecode_->EmitOpcode(Opcode::Star);
-        bytecode_->EmitU8(static_cast<uint8_t>(args_start + i));
+        bytecode_->EmitU8(refl_reg);
+
+        bytecode_->EmitOpcode(Opcode::LdaNamed);
+        bytecode_->EmitU8(refl_reg);
+        bytecode_->EmitU16(cstr_idx);
+        bytecode_->EmitU16(next_feedback_slot_++);
+        uint8_t cstr_fn_reg = AllocateRegister();
+        bytecode_->EmitOpcode(Opcode::Star);
+        bytecode_->EmitU8(cstr_fn_reg);
+
+        uint8_t c_args = AllocateRegisterRange(2);
+        bytecode_->EmitOpcode(Opcode::Mov);
+        bytecode_->EmitU8(ctor_reg);
+        bytecode_->EmitU8(c_args);
+        bytecode_->EmitOpcode(Opcode::Mov);
+        bytecode_->EmitU8(arr_reg);
+        bytecode_->EmitU8(static_cast<uint8_t>(c_args + 1));
+
+        bytecode_->EmitOpcode(Opcode::CallMethod);
+        bytecode_->EmitU8(cstr_fn_reg);
+        bytecode_->EmitU8(refl_reg);
+        bytecode_->EmitU8(c_args);
+        bytecode_->EmitU8(2);
+        bytecode_->EmitU16(next_feedback_slot_++);
+
+        FreeRegisterRange(c_args, 2);
+        FreeRegister(cstr_fn_reg);
+        FreeRegister(refl_reg);
+        CleanupCallArguments(true, arr_reg, 0, 0);
+        FreeRegister(ctor_reg);
+        return;
     }
 
     // 3. Emit Construct
@@ -2880,7 +2917,7 @@ void BytecodeEmitter::VisitNew(NewExpr* node) {
     bytecode_->EmitU8(arg_count);
     bytecode_->EmitU16(slot);
 
-    FreeRegisterRange(args_start, arg_count);
+    CleanupCallArguments(false, 0, args_start, arg_count);
     FreeRegister(ctor_reg);
 }
 
@@ -3340,7 +3377,13 @@ JSFunction* BytecodeEmitter::EmitClassDefinition(TClassNode* node, ClassRuntimeI
 template <typename TClassNode>
 void BytecodeEmitter::EmitClassRuntimeSetup(TClassNode* node, uint8_t ctor_reg, const ClassRuntimeInfo& info) {
     // 1. Evaluate arbitrary heritage expression if present and link prototypes
-    if (node->SuperExpr()) {
+    bool need_runtime_super = (node->SuperExpr() != nullptr);
+    if (need_runtime_super && !node->SuperName().empty() && node->SuperName() != "__expr__" && node->SuperName() != "null") {
+        if (LookupFunction(node->SuperName()) != nullptr) {
+            need_runtime_super = false;
+        }
+    }
+    if (need_runtime_super) {
         node->SuperExpr()->Accept(this);
         uint8_t super_reg = AllocateRegister();
         bytecode_->EmitOpcode(Opcode::Star);
