@@ -1604,12 +1604,19 @@ std::unique_ptr<Stmt> Parser::ParseFor(bool is_for_await) {
         if (is_for_await && is_for_in) {
             throw std::runtime_error("SyntaxError: for-in loop cannot be used with 'await'");
         }
-        if (Match(TokenKind::Var) || Match(TokenKind::Let) || Match(TokenKind::Const)) {
-            // Consumed declaration keyword
+        bool for_is_const = false;
+        VarDeclStmt::Kind for_decl_kind = VarDeclStmt::Kind::Var;
+        if (Match(TokenKind::Var)) {
+            for_decl_kind = VarDeclStmt::Kind::Var;
+        } else if (Match(TokenKind::Let)) {
+            for_decl_kind = VarDeclStmt::Kind::Let;
+        } else if (Match(TokenKind::Const)) {
+            for_decl_kind = VarDeclStmt::Kind::Const;
+            for_is_const = true;
         }
         if (is_destruct) {
             temp_val = "$item_" + std::to_string(++s_destruct_counter);
-            ParsePatternDestructuring(temp_val, for_destruct_stmts, nullptr);
+            ParsePatternDestructuring(temp_val, for_destruct_stmts, nullptr, for_is_const, for_decl_kind);
         } else {
             Advance(); // Consume identifier
         }
@@ -1730,7 +1737,7 @@ std::unique_ptr<Stmt> Parser::ParseFor(bool is_for_await) {
                 std::make_unique<IdentifierExpr>(step_var),
                 "value"
             );
-            loop_body->AddStatement(std::make_unique<VarDeclStmt>(var_name, std::move(step_val)));
+            loop_body->AddStatement(std::make_unique<VarDeclStmt>(var_name, std::move(step_val), for_is_const, for_decl_kind));
         }
 
         loop_body->AddStatement(std::move(body));
