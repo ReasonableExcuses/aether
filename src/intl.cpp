@@ -2194,12 +2194,26 @@ void InitializeNumber(Realm& realm) {
     };
 
     auto* number_proto = AllocateRuntime<JSObject>(root);
+    if (realm.GetObjectPrototype()) {
+        number_proto->SetPrototype(realm.GetObjectPrototype());
+    }
+    number_proto->SetNamedProperty("__number_data__", TaggedValue::FromDouble(0.0), next_sid);
     realm.SetNumberPrototype(number_proto);
 
     auto* number_ctor = make_native("Number", [number_proto, root, &next_sid](const std::vector<TaggedValue>& args) -> TaggedValue {
         double d = 0.0;
         if (!args.empty()) {
-            d = args[0].ToDouble();
+            if (args[0].IsBigInt()) {
+                d = std::stod(args[0].ToString());
+            } else if (args[0].IsSymbol()) {
+                if (Interpreter::Current()) {
+                    Interpreter::Current()->SetPendingException(TaggedValue::FromHeapObject(
+                        AllocateRuntime<JSError>("TypeError", "Cannot convert a Symbol value to a number")));
+                }
+                return TaggedValue::Undefined();
+            } else {
+                d = args[0].ToDouble();
+            }
         }
         bool is_construct = Interpreter::Current() && !Interpreter::Current()->GetNewTarget().IsUndefined();
         if (is_construct) {
@@ -2241,66 +2255,82 @@ void InitializeNumber(Realm& realm) {
             return TaggedValue::FromHeapObject(AllocateRuntime<JSString>(res));
         })), next_sid);
 
-    number_proto->SetNamedProperty("toFixed", TaggedValue::FromHeapObject(
-        make_native("toFixed", [](TaggedValue this_val, const std::vector<TaggedValue>& args) -> TaggedValue {
-            double val = 0.0;
-            if (this_val.IsNumber()) {
-                val = this_val.AsNumber();
-            } else if (this_val.IsHeapObject() && this_val.AsHeapObject()->IsJSObject()) {
-                auto* o = static_cast<JSObject*>(this_val.AsHeapObject());
-                if (o->HasNamedProperty("__number_data__")) {
-                    val = o->GetNamedProperty("__number_data__").AsNumber();
-                } else {
-                    val = this_val.ToDouble();
-                }
-            } else {
-                val = this_val.ToDouble();
+    auto require_number_val = [](TaggedValue this_val, const char* name, double& out_val) -> bool {
+        if (this_val.IsNumber()) {
+            out_val = this_val.AsNumber();
+            return true;
+        }
+        if (this_val.IsHeapObject() && this_val.AsHeapObject()->IsJSObject()) {
+            auto* o = static_cast<JSObject*>(this_val.AsHeapObject());
+            if (o->HasNamedProperty("__number_data__")) {
+                out_val = o->GetNamedProperty("__number_data__").AsNumber();
+                return true;
             }
-            int digits = args.empty() ? 0 : static_cast<int>(args[0].AsNumber());
-            if (digits < 0) digits = 0;
-            if (digits > 100) digits = 100;
+        }
+        if (Interpreter::Current()) {
+            Interpreter::Current()->SetPendingException(TaggedValue::FromHeapObject(
+                AllocateRuntime<JSError>("TypeError", std::string("Number.prototype.") + name + " requires that 'this' be a Number")));
+        }
+        return false;
+    };
 
+    number_proto->SetNamedProperty("toFixed", TaggedValue::FromHeapObject(
+        make_native("toFixed", [require_number_val](TaggedValue this_val, const std::vector<TaggedValue>& args) -> TaggedValue {
+            double val = 0.0;
+            if (!require_number_val(this_val, "toFixed", val)) return TaggedValue::Undefined();
+            double d_digits = args.empty() ? 0.0 : args[0].ToDouble();
+            if (std::isnan(d_digits)) d_digits = 0.0;
+            d_digits = std::trunc(d_digits);
+            if (d_digits < 0.0 || d_digits > 100.0) {
+                if (Interpreter::Current()) {
+                    Interpreter::Current()->SetPendingException(TaggedValue::FromHeapObject(
+                        AllocateRuntime<JSError>("RangeError", "toFixed() digits argument must be between 0 and 100")));
+                }
+                return TaggedValue::Undefined();
+            }
+            if (std::isnan(val)) return TaggedValue::FromHeapObject(AllocateRuntime<JSString>("NaN"));
+            if (std::isinf(val)) return TaggedValue::FromHeapObject(AllocateRuntime<JSString>(val < 0 ? "-Infinity" : "Infinity"));
+            int digits = static_cast<int>(d_digits);
             std::ostringstream ss;
             ss << std::fixed << std::setprecision(digits) << val;
             return TaggedValue::FromHeapObject(AllocateRuntime<JSString>(ss.str()));
         })), next_sid);
 
     number_proto->SetNamedProperty("valueOf", TaggedValue::FromHeapObject(
-        make_native("valueOf", [](TaggedValue this_val, const std::vector<TaggedValue>&) -> TaggedValue {
-            if (this_val.IsNumber()) return this_val;
-            if (this_val.IsHeapObject() && this_val.AsHeapObject()->IsJSObject()) {
-                auto* o = static_cast<JSObject*>(this_val.AsHeapObject());
-                if (o->HasNamedProperty("__number_data__")) return o->GetNamedProperty("__number_data__");
-            }
-            return TaggedValue::FromDouble(this_val.AsNumber());
+        make_native("valueOf", [require_number_val](TaggedValue this_val, const std::vector<TaggedValue>&) -> TaggedValue {
+            double val = 0.0;
+            if (!require_number_val(this_val, "valueOf", val)) return TaggedValue::Undefined();
+            return this_val.IsNumber() ? this_val : TaggedValue::FromDouble(val);
         })), next_sid);
 
     number_proto->SetNamedProperty("toString", TaggedValue::FromHeapObject(
-        make_native("toString", [](TaggedValue this_val, const std::vector<TaggedValue>& args) -> TaggedValue {
+        make_native("toString", [require_number_val](TaggedValue this_val, const std::vector<TaggedValue>& args) -> TaggedValue {
             double val = 0.0;
-            if (this_val.IsNumber()) {
-                val = this_val.AsNumber();
-            } else if (this_val.IsHeapObject() && this_val.AsHeapObject()->IsJSObject()) {
-                auto* o = static_cast<JSObject*>(this_val.AsHeapObject());
-                if (o->HasNamedProperty("__number_data__")) {
-                    val = o->GetNamedProperty("__number_data__").AsNumber();
-                } else {
-                    val = this_val.AsNumber();
+            if (!require_number_val(this_val, "toString", val)) return TaggedValue::Undefined();
+            int radix = 10;
+            if (!args.empty() && !args[0].IsUndefined()) {
+                double rd = args[0].ToDouble();
+                if (std::isnan(rd)) rd = 0.0;
+                rd = std::trunc(rd);
+                if (rd < 2.0 || rd > 36.0) {
+                    if (Interpreter::Current()) {
+                        Interpreter::Current()->SetPendingException(TaggedValue::FromHeapObject(
+                            AllocateRuntime<JSError>("RangeError", "toString() radix argument must be between 2 and 36")));
+                    }
+                    return TaggedValue::Undefined();
                 }
-            } else {
-                val = this_val.AsNumber();
+                radix = static_cast<int>(rd);
             }
             if (std::isnan(val)) return TaggedValue::FromHeapObject(AllocateRuntime<JSString>("NaN"));
             if (std::isinf(val)) return TaggedValue::FromHeapObject(AllocateRuntime<JSString>(val < 0 ? "-Infinity" : "Infinity"));
             if (val == 0.0) return TaggedValue::FromHeapObject(AllocateRuntime<JSString>("0"));
 
-            if (args.empty() || args[0].AsNumber() == 10) {
+            if (radix == 10) {
                 if (this_val.IsSmi()) return TaggedValue::FromHeapObject(AllocateRuntime<JSString>(std::to_string(this_val.AsSmi())));
                 std::ostringstream ss;
                 ss << val;
                 return TaggedValue::FromHeapObject(AllocateRuntime<JSString>(ss.str()));
             }
-            int radix = static_cast<int>(args[0].AsNumber());
             if (radix == 16) {
                 std::ostringstream ss;
                 ss << std::hex << static_cast<int64_t>(val);
@@ -2321,33 +2351,55 @@ void InitializeNumber(Realm& realm) {
     number_ctor->SetNamedProperty("MAX_SAFE_INTEGER", TaggedValue::FromDouble(9007199254740991.0), next_sid);
     number_ctor->SetNamedProperty("MIN_SAFE_INTEGER", TaggedValue::FromDouble(-9007199254740991.0), next_sid);
 
-    number_ctor->SetNamedProperty("isNaN", TaggedValue::FromHeapObject(
-        make_native("isNaN", [](const std::vector<TaggedValue>& args) -> TaggedValue {
+    auto set_num_len = [&next_sid](JSNativeFunction* fn, int32_t len) {
+        fn->SetNamedProperty("length", TaggedValue::FromSmi(len), next_sid);
+        fn->SetOwnPropertyAttributes("length", PropertyAttributes::Configurable);
+    };
+
+    auto* is_nan_fn = make_native("isNaN", [](const std::vector<TaggedValue>& args) -> TaggedValue {
             if (args.empty()) return TaggedValue::FromBoolean(false);
             if (!args[0].IsNumber()) return TaggedValue::FromBoolean(false);
             return TaggedValue::FromBoolean(std::isnan(args[0].AsNumber()));
-        })), next_sid);
+        });
+    set_num_len(is_nan_fn, 1);
+    number_ctor->SetNamedProperty("isNaN", TaggedValue::FromHeapObject(is_nan_fn), next_sid);
+    number_ctor->SetOwnPropertyAttributes("isNaN", PropertyAttributes::Writable | PropertyAttributes::Configurable);
 
-    number_ctor->SetNamedProperty("isFinite", TaggedValue::FromHeapObject(
-        make_native("isFinite", [](const std::vector<TaggedValue>& args) -> TaggedValue {
+    auto* is_fin_fn = make_native("isFinite", [](const std::vector<TaggedValue>& args) -> TaggedValue {
             if (args.empty()) return TaggedValue::FromBoolean(false);
             if (!args[0].IsNumber()) return TaggedValue::FromBoolean(false);
             return TaggedValue::FromBoolean(std::isfinite(args[0].AsNumber()));
-        })), next_sid);
+        });
+    set_num_len(is_fin_fn, 1);
+    number_ctor->SetNamedProperty("isFinite", TaggedValue::FromHeapObject(is_fin_fn), next_sid);
+    number_ctor->SetOwnPropertyAttributes("isFinite", PropertyAttributes::Writable | PropertyAttributes::Configurable);
 
-    number_ctor->SetNamedProperty("isInteger", TaggedValue::FromHeapObject(
-        make_native("isInteger", [](const std::vector<TaggedValue>& args) -> TaggedValue {
+    auto* is_int_fn = make_native("isInteger", [](const std::vector<TaggedValue>& args) -> TaggedValue {
             if (args.empty() || !args[0].IsNumber()) return TaggedValue::FromBoolean(false);
             double d = args[0].AsNumber();
             return TaggedValue::FromBoolean(std::isfinite(d) && std::floor(d) == d);
-        })), next_sid);
+        });
+    set_num_len(is_int_fn, 1);
+    number_ctor->SetNamedProperty("isInteger", TaggedValue::FromHeapObject(is_int_fn), next_sid);
+    number_ctor->SetOwnPropertyAttributes("isInteger", PropertyAttributes::Writable | PropertyAttributes::Configurable);
 
-    number_ctor->SetNamedProperty("isSafeInteger", TaggedValue::FromHeapObject(
-        make_native("isSafeInteger", [](const std::vector<TaggedValue>& args) -> TaggedValue {
+    auto* is_safe_fn = make_native("isSafeInteger", [](const std::vector<TaggedValue>& args) -> TaggedValue {
             if (args.empty() || !args[0].IsNumber()) return TaggedValue::FromBoolean(false);
             double d = args[0].AsNumber();
             return TaggedValue::FromBoolean(std::isfinite(d) && std::floor(d) == d && d >= -9007199254740991.0 && d <= 9007199254740991.0);
-        })), next_sid);
+        });
+    set_num_len(is_safe_fn, 1);
+    number_ctor->SetNamedProperty("isSafeInteger", TaggedValue::FromHeapObject(is_safe_fn), next_sid);
+    number_ctor->SetOwnPropertyAttributes("isSafeInteger", PropertyAttributes::Writable | PropertyAttributes::Configurable);
+
+    if (realm.GetGlobalObject()->HasNamedProperty("parseFloat")) {
+        number_ctor->SetNamedProperty("parseFloat", realm.GetGlobalObject()->GetNamedProperty("parseFloat"), next_sid);
+        number_ctor->SetOwnPropertyAttributes("parseFloat", PropertyAttributes::Writable | PropertyAttributes::Configurable);
+    }
+    if (realm.GetGlobalObject()->HasNamedProperty("parseInt")) {
+        number_ctor->SetNamedProperty("parseInt", realm.GetGlobalObject()->GetNamedProperty("parseInt"), next_sid);
+        number_ctor->SetOwnPropertyAttributes("parseInt", PropertyAttributes::Writable | PropertyAttributes::Configurable);
+    }
 
     number_ctor->SetNamedProperty("length", TaggedValue::FromSmi(1), next_sid);
     number_ctor->AddCapturedRoot(TaggedValue::FromHeapObject(number_proto));

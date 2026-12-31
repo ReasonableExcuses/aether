@@ -752,8 +752,22 @@ TaggedValue JSObject::GetNamedPropertyWithReceiver(std::string_view key, TaggedV
         }
         size_t idx = 0;
         if (TryParseArrayIndex(key, idx)) {
+            if (AccessorCount() > 0) {
+                if (const AccessorDescriptor* acc = GetAccessor(key)) {
+                    if (acc->getter.IsHeapObject() && acc->getter.AsHeapObject()->IsFunction()) {
+                        return CallFunction(acc->getter, receiver, {});
+                    }
+                    return TaggedValue::Undefined();
+                }
+            }
             const auto* arr = static_cast<const JSArray*>(this);
-            return arr->GetElement(idx);
+            if (arr->HasElement(idx)) {
+                return arr->GetElement(idx);
+            }
+            if (prototype_ != nullptr) {
+                return prototype_->GetNamedPropertyWithReceiver(key, receiver);
+            }
+            return TaggedValue::Undefined();
         }
     } else if (IsMap()) {
         if (key == "size") {
@@ -888,8 +902,10 @@ bool JSObject::HasNamedProperty(std::string_view key) const {
         if (key == "length") return true;
         size_t idx = 0;
         if (TryParseArrayIndex(key, idx)) {
+            if (AccessorCount() > 0 && HasAccessor(key)) return true;
             const auto* arr = static_cast<const JSArray*>(this);
-            return arr->HasElement(idx);
+            if (arr->HasElement(idx)) return true;
+            return prototype_ != nullptr && prototype_->HasNamedProperty(key);
         }
     } else if (IsMap()) {
         if (key == "size") return true;
@@ -1028,6 +1044,7 @@ bool JSObject::HasOwnProperty(std::string_view key) const {
         if (key == "length") return true;
         size_t idx = 0;
         if (TryParseArrayIndex(key, idx)) {
+            if (AccessorCount() > 0 && HasAccessor(key)) return true;
             const auto* arr = static_cast<const JSArray*>(this);
             return arr->HasElement(idx);
         }
