@@ -19,6 +19,58 @@
 namespace aether {
 
 namespace {
+thread_local LexicalEnvironment* g_jit_current_env = nullptr;
+} // namespace
+
+extern "C" uint64_t Aether_JIT_LdaCurrentContextSlot(uint32_t slot) {
+    if (!g_jit_current_env || slot >= g_jit_current_env->SlotCount()) return TaggedValue::Empty().RawBits();
+    return g_jit_current_env->GetSlot(slot).RawBits();
+}
+
+extern "C" uint64_t Aether_JIT_LdaContextSlot(uint32_t depth, uint32_t slot) {
+    LexicalEnvironment* env = g_jit_current_env;
+    while (env && depth > 0) {
+        env = env->Outer();
+        --depth;
+    }
+    if (!env || slot >= env->SlotCount()) return TaggedValue::Empty().RawBits();
+    return env->GetSlot(slot).RawBits();
+}
+
+extern "C" uint64_t Aether_JIT_LdaGlobal(const uint64_t* name_cell) {
+    if (!name_cell || !Realm::Current() || !Realm::Current()->GetGlobalObject()) {
+        return TaggedValue::Empty().RawBits();
+    }
+    TaggedValue name_val(*name_cell);
+    if (!name_val.IsHeapObject() || !name_val.AsHeapObject()->IsString()) return TaggedValue::Empty().RawBits();
+    std::string fallback;
+    std::string_view name = GetStringViewOrUtf8(static_cast<JSString*>(name_val.AsHeapObject()), fallback);
+    auto* g = Realm::Current()->GetGlobalObject();
+    if (g->HasNamedProperty(name)) {
+        return g->GetNamedProperty(name).RawBits();
+    }
+    return TaggedValue::Empty().RawBits();
+}
+
+extern "C" uint64_t Aether_JIT_Call(uint64_t callee_raw, const uint64_t* args_ptr, uint32_t count) {
+    Interpreter* interp = Interpreter::Current();
+    if (!interp) return TaggedValue::Empty().RawBits();
+    TaggedValue callee(callee_raw);
+    if (!callee.IsHeapObject()) return TaggedValue::Empty().RawBits();
+    auto* ho = callee.AsHeapObject();
+    if (!ho->IsUserFunction()) return TaggedValue::Empty().RawBits();
+    auto* fn = static_cast<JSFunction*>(ho);
+    const BytecodeArray* bc = fn->GetBytecode();
+    if (!bc) return TaggedValue::Empty().RawBits();
+    std::vector<TaggedValue> args;
+    args.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) args.emplace_back(args_ptr[i]);
+    TaggedValue res = interp->Execute(*bc, args, TaggedValue::Undefined(), fn->GetEnvironment());
+    if (interp->HasPendingException()) return TaggedValue::Empty().RawBits();
+    return res.RawBits();
+}
+
+namespace {
 IsolateHeap& ExecutionHeap() {
     auto* heap = IsolateHeap::Current();
     return heap ? *heap : IsolateHeap::RuntimeFallbackHeap();
@@ -798,6 +850,13 @@ TaggedValue Interpreter::ExecuteImpl(const BytecodeArray& bytecode, const std::v
     } depth_guard(call_depth_);
 
     if (!Options::Get().interpreter_only) {
+        struct JITEnvGuard {
+            LexicalEnvironment* prev;
+            explicit JITEnvGuard(LexicalEnvironment* cur) : prev(g_jit_current_env) {
+                if (cur) g_jit_current_env = cur;
+            }
+            ~JITEnvGuard() { g_jit_current_env = prev; }
+        } jit_env_guard(env);
         // 1. Direct dispatch to Tier 2 Optimizing JIT if already compiled
         if (auto t2 = bytecode.GetTier2SharedCode()) {
             TaggedValue res = BaselineJIT::Invoke(*t2, args.empty() ? nullptr : args.data(), static_cast<uint32_t>(args.size()));

@@ -31,16 +31,24 @@ enum class X86Reg : uint8_t {
 #if defined(_WIN32)
 inline constexpr X86Reg kJITArg0Reg = X86Reg::RCX;
 inline constexpr X86Reg kJITArg1Reg = X86Reg::RDX;
+inline constexpr X86Reg kJITArg2Reg = X86Reg::R8;
 #else
 inline constexpr X86Reg kJITArg0Reg = X86Reg::RDI;
 inline constexpr X86Reg kJITArg1Reg = X86Reg::RSI;
+inline constexpr X86Reg kJITArg2Reg = X86Reg::RDX;
 #endif
 
 enum class Condition : uint8_t {
     Overflow            = 0x80, // jo
     NotOverflow         = 0x81, // jno
+    Below               = 0x82, // jb  (unsigned <)
+    AboveOrEqual        = 0x83, // jae (unsigned >=)
     Equal               = 0x84, // je
     NotEqual            = 0x85, // jne
+    BelowOrEqual        = 0x86, // jbe (unsigned <=)
+    Above               = 0x87, // ja  (unsigned >)
+    Parity              = 0x8A, // jp  (NaN)
+    NotParity           = 0x8B, // jnp
     Less                = 0x8C, // jl
     LessOrEqual         = 0x8E, // jle
     Greater             = 0x8F, // jg
@@ -89,7 +97,19 @@ public:
     void MovRegReg(X86Reg dst, X86Reg src);
     void MovRegReg32(X86Reg dst, X86Reg src);
     void MovMemToReg(X86Reg dst, X86Reg base, int32_t disp);
+    void MovzxByteMemToReg(X86Reg dst, X86Reg base, int32_t disp);
     void MovRegToMem(X86Reg base, int32_t disp, X86Reg src);
+    void LeaMemToReg(X86Reg dst, X86Reg base, int32_t disp);
+
+    // SSE2 Scalar Double
+    void MovqXmmReg(uint8_t xmm, X86Reg src);
+    void MovqRegXmm(X86Reg dst, uint8_t xmm);
+    void Addsd(uint8_t dst, uint8_t src);
+    void Subsd(uint8_t dst, uint8_t src);
+    void Mulsd(uint8_t dst, uint8_t src);
+    void Divsd(uint8_t dst, uint8_t src);
+    void Cvtsi2sd(uint8_t xmm, X86Reg src);
+    void Ucomisd(uint8_t a, uint8_t b);
 
     // Arithmetic & Logic (64-bit)
     void AddRegReg(X86Reg dst, X86Reg src);
@@ -139,6 +159,7 @@ public:
     void Jcc(Condition cond, JITLabel& label);
     void Bind(JITLabel& label);
     void CallReg(X86Reg reg);
+    void CallLabel(JITLabel& label);
 
     // Stack Adjustment
     void SubRspImm32(int32_t imm);

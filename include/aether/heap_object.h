@@ -255,6 +255,9 @@ public:
     AETHER_ALWAYS_INLINE void SetShape(Shape* shape) noexcept { shape_ = shape; }
 
     AETHER_ALWAYS_INLINE HeapObjectType GetType() const noexcept { return type_; }
+    int32_t TypeByteOffset() const noexcept {
+        return static_cast<int32_t>(reinterpret_cast<const char*>(&type_) - reinterpret_cast<const char*>(this));
+    }
     AETHER_ALWAYS_INLINE bool IsJSObject() const noexcept {
         return type_ == HeapObjectType::JSObject ||
                type_ == HeapObjectType::JSArray  ||
@@ -1511,6 +1514,14 @@ public:
 
     const std::string& Name() const noexcept;
     const BytecodeArray* GetBytecode() const noexcept { return fn_data_ ? fn_data_->bytecode : nullptr; }
+    int32_t FnDataByteOffset() const noexcept {
+        return static_cast<int32_t>(reinterpret_cast<const char*>(&fn_data_) - reinterpret_cast<const char*>(this));
+    }
+    static int32_t FunctionDataBytecodeOffset() noexcept {
+        alignas(FunctionData) char storage[sizeof(FunctionData)]{};
+        const auto* p = reinterpret_cast<const FunctionData*>(storage);
+        return static_cast<int32_t>(reinterpret_cast<const char*>(&p->bytecode) - storage);
+    }
     void SetBytecode(const BytecodeArray* bytecode) noexcept { 
         auto& d = EnsureFnData();
         d.bytecode = bytecode; 

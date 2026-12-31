@@ -417,6 +417,89 @@ void MacroAssembler::CallReg(X86Reg reg) {
     Emit8(static_cast<uint8_t>(0xD0 | (static_cast<uint8_t>(reg) & 7)));
 }
 
+void MacroAssembler::CallLabel(JITLabel& label) {
+    Emit8(0xE8); // call rel32
+    if (label.offset != -1) {
+        int32_t rel = label.offset - static_cast<int32_t>(code_.size() + 4);
+        Emit32(static_cast<uint32_t>(rel));
+    } else {
+        label.unresolved_branches.push_back(code_.size());
+        Emit32(0);
+    }
+}
+
+void MacroAssembler::MovzxByteMemToReg(X86Reg dst, X86Reg base, int32_t disp) {
+    EmitRex(false, dst, base);
+    Emit8(0x0F); Emit8(0xB6);
+    EmitModRM(0b10, dst, base);
+    if ((static_cast<uint8_t>(base) & 7) == 4) Emit8(0x24);
+    Emit32(static_cast<uint32_t>(disp));
+}
+
+void MacroAssembler::LeaMemToReg(X86Reg dst, X86Reg base, int32_t disp) {
+    EmitRex(true, dst, base);
+    Emit8(0x8D);
+    EmitModRM(0b10, dst, base);
+    if ((static_cast<uint8_t>(base) & 7) == 4) Emit8(0x24);
+    Emit32(static_cast<uint32_t>(disp));
+}
+
+void MacroAssembler::MovqXmmReg(uint8_t xmm, X86Reg src) {
+    Emit8(0x66);
+    EmitRex(true, static_cast<X86Reg>(xmm), src);
+    Emit8(0x0F); Emit8(0x6E);
+    EmitModRM(0b11, static_cast<X86Reg>(xmm), src);
+}
+
+void MacroAssembler::MovqRegXmm(X86Reg dst, uint8_t xmm) {
+    Emit8(0x66);
+    EmitRex(true, static_cast<X86Reg>(xmm), dst);
+    Emit8(0x0F); Emit8(0x7E);
+    EmitModRM(0b11, static_cast<X86Reg>(xmm), dst);
+}
+
+void MacroAssembler::Addsd(uint8_t dst, uint8_t src) {
+    Emit8(0xF2);
+    if (dst >= 8 || src >= 8) EmitRex(false, static_cast<X86Reg>(dst), static_cast<X86Reg>(src));
+    Emit8(0x0F); Emit8(0x58);
+    EmitModRM(0b11, static_cast<X86Reg>(dst), static_cast<X86Reg>(src));
+}
+
+void MacroAssembler::Subsd(uint8_t dst, uint8_t src) {
+    Emit8(0xF2);
+    if (dst >= 8 || src >= 8) EmitRex(false, static_cast<X86Reg>(dst), static_cast<X86Reg>(src));
+    Emit8(0x0F); Emit8(0x5C);
+    EmitModRM(0b11, static_cast<X86Reg>(dst), static_cast<X86Reg>(src));
+}
+
+void MacroAssembler::Mulsd(uint8_t dst, uint8_t src) {
+    Emit8(0xF2);
+    if (dst >= 8 || src >= 8) EmitRex(false, static_cast<X86Reg>(dst), static_cast<X86Reg>(src));
+    Emit8(0x0F); Emit8(0x59);
+    EmitModRM(0b11, static_cast<X86Reg>(dst), static_cast<X86Reg>(src));
+}
+
+void MacroAssembler::Divsd(uint8_t dst, uint8_t src) {
+    Emit8(0xF2);
+    if (dst >= 8 || src >= 8) EmitRex(false, static_cast<X86Reg>(dst), static_cast<X86Reg>(src));
+    Emit8(0x0F); Emit8(0x5E);
+    EmitModRM(0b11, static_cast<X86Reg>(dst), static_cast<X86Reg>(src));
+}
+
+void MacroAssembler::Cvtsi2sd(uint8_t xmm, X86Reg src) {
+    Emit8(0xF2);
+    if (xmm >= 8 || static_cast<uint8_t>(src) >= 8) EmitRex(false, static_cast<X86Reg>(xmm), src);
+    Emit8(0x0F); Emit8(0x2A);
+    EmitModRM(0b11, static_cast<X86Reg>(xmm), src);
+}
+
+void MacroAssembler::Ucomisd(uint8_t a, uint8_t b) {
+    Emit8(0x66);
+    if (a >= 8 || b >= 8) EmitRex(false, static_cast<X86Reg>(a), static_cast<X86Reg>(b));
+    Emit8(0x0F); Emit8(0x2E);
+    EmitModRM(0b11, static_cast<X86Reg>(a), static_cast<X86Reg>(b));
+}
+
 void MacroAssembler::SubRspImm32(int32_t imm) {
     Emit8(0x48); Emit8(0x81); Emit8(0xEC);
     Emit32(static_cast<uint32_t>(imm));
