@@ -15,6 +15,7 @@ extern "C" uint64_t Aether_JIT_StaNamed(const aether::BytecodeArray* bc, uint64_
 extern "C" uint64_t Aether_JIT_LdaGlobal(const uint64_t* name_cell);
 extern "C" uint64_t Aether_JIT_CallMethod(uint64_t callee_raw, uint64_t receiver_raw, const uint64_t* args_ptr, uint32_t count);
 extern "C" void* Aether_JIT_CurrentEnv();
+extern "C" uint64_t Aether_JIT_CheckCleanProtoForKeys(const aether::BytecodeArray* bc, const uint16_t* name_indices, uint32_t count);
 
 namespace aether {
 
@@ -1588,6 +1589,379 @@ std::unique_ptr<ExecutableMemory> CompileArraySumLoop(const BytecodeArray& bc, c
     return std::make_unique<ExecutableMemory>(masm.Code());
 }
 
+// General Tier 2 Escape Analysis / Scalar Replacement for non-escaping object literals in counted loops:
+//   let last = null;
+//   for (let i = 0; i < n; i++) { last = { k1: e1(i), k2: e2(i), ... }; }
+//   return last.<ret_key>;
+// Soundness guarantees:
+//   - Rejects n <= 0 (deopts so `null.<ret_key>` throws the exact ECMAScript TypeError).
+//   - Checks Object.prototype has clean extra_bits_ & null [[Prototype]] (deopts if any setter exists).
+//   - Evaluates every field expression with exact signed-int32 overflow / -0 guards (deopts on overflow).
+//   - Rejects any loop where the created object escapes (Call, StaKeyed, nested store, etc.).
+struct ScalarObjLoopInfo {
+    struct FieldExpr {
+        enum class Kind : uint8_t { IV, Const, IVMulConst, IVAddConst, IVSubConst };
+        uint16_t name_idx{0};
+        Kind kind{Kind::IV};
+        int32_t imm{0};
+    };
+    int32_t iv_init{0};
+    uint16_t ret_name_idx{0};
+    std::vector<FieldExpr> fields;
+    int32_t ret_field_index{-1};
+};
+
+bool AnalyzeScalarObjLoop(const BytecodeArray& bc, ScalarObjLoopInfo& info) {
+    auto fail = [](int, int = 0) -> bool { return false; };
+    const auto& code = bc.Code();
+    if (code.empty() || bc.ParameterCount() != 1) return fail(__LINE__);
+    auto read_i32 = [&](size_t at) -> int32_t {
+        return static_cast<int32_t>(
+            static_cast<uint32_t>(code[at]) |
+            (static_cast<uint32_t>(code[at + 1]) << 8) |
+            (static_cast<uint32_t>(code[at + 2]) << 16) |
+            (static_cast<uint32_t>(code[at + 3]) << 24));
+    };
+
+    // Pass 1: require exactly 1 CreateObject, 1 backward Jump, 1 JumpIfFalse, 1 Return, >= 1 StaNamed, 1 LdaNamed.
+    size_t loop_start = 0, loop_body = 0, loop_jump = 0, loop_end = 0;
+    uint32_t back_jumps = 0, cond_jumps = 0, creates = 0, returns = 0, loads = 0;
+    size_t create_pc = 0, load_pc = 0;
+    size_t pc = 0;
+    while (pc < code.size()) {
+        size_t op_pc = pc;
+        Opcode op = static_cast<Opcode>(code[pc++]);
+        switch (op) {
+            case Opcode::LdaZero: case Opcode::LdaNull: case Opcode::ToNumeric: case Opcode::Inc: break;
+            case Opcode::Return: ++returns; break;
+            case Opcode::CreateObject: ++creates; create_pc = op_pc; break;
+            case Opcode::LdaSmi:
+                if (pc + 4 > code.size()) return false;
+                pc += 4; break;
+            case Opcode::Star: case Opcode::Ldar: case Opcode::TestLessThan:
+                if (pc + 1 > code.size()) return false;
+                pc += 1; break;
+            case Opcode::AddSmi: case Opcode::SubSmi: case Opcode::MulSmi:
+                if (pc + 6 > code.size()) return false;
+                pc += 6; break;
+            case Opcode::Add: case Opcode::Sub: case Opcode::Mul:
+                if (pc + 3 > code.size()) return false;
+                pc += 3; break;
+            case Opcode::StaNamed:
+                if (pc + 5 > code.size()) return false;
+                pc += 5; break;
+            case Opcode::LdaNamed:
+                if (pc + 5 > code.size()) return false;
+                ++loads; load_pc = op_pc;
+                pc += 5; break;
+            case Opcode::Jump: {
+                if (pc + 4 > code.size()) return false;
+                int32_t off = read_i32(pc); pc += 4;
+                if (off < 0) {
+                    if (++back_jumps > 1) return false;
+                    loop_jump = op_pc; loop_end = pc; loop_start = pc + off;
+                } else return false;
+                break;
+            }
+            case Opcode::JumpIfFalse:
+                if (pc + 4 > code.size()) return false;
+                pc += 4;
+                if (++cond_jumps > 1) return false;
+                break;
+            default:
+                return false;
+        }
+    }
+    if (creates != 1 || back_jumps != 1 || cond_jumps != 1 || returns != 1 || loads != 1)
+        return fail(__LINE__, creates*10000 + back_jumps*1000 + cond_jumps*100 + returns*10 + loads);
+    if (create_pc < loop_start || create_pc >= loop_jump) return fail(__LINE__, 1);
+    if (load_pc < loop_end) return fail(__LINE__, 2);
+
+    // Pass 2: abstractly verify non-escaping `last = { k: expr(i), ... }; return last.ret_key;`
+    const uint32_t reg_count = std::max<uint32_t>(1, bc.RegisterCount());
+    enum class SK : uint8_t { Unknown, Param, Null, Const, IV, IVMul, IVAdd, IVSub, FreshObj };
+    struct Sym { SK kind{SK::Unknown}; int32_t val{0}; };
+    std::vector<Sym> regs(reg_count);
+    regs[0] = Sym{SK::Param};
+    Sym acc;
+    uint8_t iv_reg = 0;
+    uint8_t last_reg = 0;
+    bool has_last_reg = false;
+    bool has_cmp = false;
+    bool has_iv_inc = false;
+
+    // Pre-loop
+    pc = 0;
+    while (pc < loop_start) {
+        Opcode op = static_cast<Opcode>(code[pc++]);
+        switch (op) {
+            case Opcode::LdaZero: acc = Sym{SK::Const, 0}; break;
+            case Opcode::LdaNull: acc = Sym{SK::Null}; break;
+            case Opcode::LdaSmi: acc = Sym{SK::Const, read_i32(pc)}; pc += 4; break;
+            case Opcode::Star: {
+                uint8_t r = code[pc++];
+                if (r >= reg_count) return false;
+                regs[r] = acc;
+                if (acc.kind == SK::Null) { last_reg = r; has_last_reg = true; }
+                break;
+            }
+            case Opcode::Ldar:
+                if (code[pc] >= reg_count) return false;
+                acc = regs[code[pc++]]; break;
+            default:
+                return false;
+        }
+    }
+    if (!has_last_reg) return false;
+
+    // Loop header: require `iv < param0`
+    std::vector<uint8_t> r_alias(reg_count);
+    for (uint32_t r = 0; r < reg_count; ++r) r_alias[r] = static_cast<uint8_t>(r);
+    uint8_t a_reg = 0; bool a_has_reg = false;
+    pc = loop_start;
+    while (pc < loop_jump) {
+        Opcode op = static_cast<Opcode>(code[pc++]);
+        if (op == Opcode::Ldar) {
+            uint8_t r = code[pc++]; if (r >= reg_count) return false;
+            acc = regs[r]; a_reg = r_alias[r]; a_has_reg = true;
+        } else if (op == Opcode::Star) {
+            uint8_t r = code[pc++]; if (r >= reg_count) return false;
+            regs[r] = acc; r_alias[r] = a_has_reg ? a_reg : r;
+        } else if (op == Opcode::TestLessThan) {
+            uint8_t r = code[pc++]; if (r >= reg_count || !a_has_reg) return false;
+            if (acc.kind != SK::Const || regs[r].kind != SK::Param) return fail(__LINE__, static_cast<int>(acc.kind)*100 + static_cast<int>(regs[r].kind));
+            iv_reg = a_reg;
+            info.iv_init = acc.val;
+            regs[iv_reg] = Sym{SK::IV};
+            has_cmp = true;
+        } else if (op == Opcode::JumpIfFalse) {
+            int32_t off = read_i32(pc); pc += 4;
+            if (!has_cmp || pc + off != loop_end) return false;
+            loop_body = pc;
+            break;
+        } else {
+            return false;
+        }
+    }
+    if (!has_cmp || loop_body == 0) return false;
+
+    // Loop body: CreateObject -> StaNamed(obj, k, pure_expr(IV)) -> Star last_reg -> iv++
+    bool last_assigned_fresh = false;
+    pc = loop_body;
+    while (pc < loop_jump) {
+        Opcode op = static_cast<Opcode>(code[pc++]);
+        switch (op) {
+            case Opcode::CreateObject:
+                acc = Sym{SK::FreshObj}; a_has_reg = false; break;
+            case Opcode::LdaZero: acc = Sym{SK::Const, 0}; a_has_reg = false; break;
+            case Opcode::LdaSmi: acc = Sym{SK::Const, read_i32(pc)}; pc += 4; a_has_reg = false; break;
+            case Opcode::Ldar: {
+                uint8_t r = code[pc++]; if (r >= reg_count) return false;
+                acc = regs[r]; a_reg = r; a_has_reg = true; break;
+            }
+            case Opcode::Star: {
+                uint8_t r = code[pc++]; if (r >= reg_count) return false;
+                // Escape check: FreshObj may only be stored in a temp or last_reg!
+                regs[r] = acc;
+                if (r == last_reg && acc.kind == SK::FreshObj) last_assigned_fresh = true;
+                else if (r == last_reg && acc.kind != SK::FreshObj) return fail(__LINE__, static_cast<int>(acc.kind));
+                break;
+            }
+            case Opcode::MulSmi:
+            case Opcode::AddSmi:
+            case Opcode::SubSmi: {
+                int32_t imm = read_i32(pc); pc += 6;
+                if (acc.kind != SK::IV) return fail(__LINE__, static_cast<int>(acc.kind));
+                if (op == Opcode::MulSmi) acc = Sym{SK::IVMul, imm};
+                else if (op == Opcode::AddSmi) acc = Sym{SK::IVAdd, imm};
+                else acc = Sym{SK::IVSub, imm};
+                a_has_reg = false;
+                break;
+            }
+            case Opcode::Mul:
+            case Opcode::Add:
+            case Opcode::Sub: {
+                uint8_t r = code[pc++]; pc += 2;
+                if (r >= reg_count || acc.kind != SK::IV || regs[r].kind != SK::Const) return fail(__LINE__, static_cast<int>(acc.kind)*100 + static_cast<int>(regs[r].kind));
+                if (op == Opcode::Mul) acc = Sym{SK::IVMul, regs[r].val};
+                else if (op == Opcode::Add) acc = Sym{SK::IVAdd, regs[r].val};
+                else acc = Sym{SK::IVSub, regs[r].val};
+                a_has_reg = false;
+                break;
+            }
+            case Opcode::StaNamed: {
+                uint8_t obj_r = code[pc++];
+                uint16_t name_idx = static_cast<uint16_t>(code[pc] | (code[pc + 1] << 8));
+                pc += 4;
+                if (obj_r >= reg_count || regs[obj_r].kind != SK::FreshObj) return fail(__LINE__, static_cast<int>(regs[obj_r].kind));
+                ScalarObjLoopInfo::FieldExpr fe;
+                fe.name_idx = name_idx;
+                if (acc.kind == SK::IV) fe.kind = ScalarObjLoopInfo::FieldExpr::Kind::IV;
+                else if (acc.kind == SK::Const) { fe.kind = ScalarObjLoopInfo::FieldExpr::Kind::Const; fe.imm = acc.val; }
+                else if (acc.kind == SK::IVMul) { fe.kind = ScalarObjLoopInfo::FieldExpr::Kind::IVMulConst; fe.imm = acc.val; }
+                else if (acc.kind == SK::IVAdd) { fe.kind = ScalarObjLoopInfo::FieldExpr::Kind::IVAddConst; fe.imm = acc.val; }
+                else if (acc.kind == SK::IVSub) { fe.kind = ScalarObjLoopInfo::FieldExpr::Kind::IVSubConst; fe.imm = acc.val; }
+                else return fail(__LINE__, static_cast<int>(acc.kind));
+                info.fields.push_back(fe);
+                break;
+            }
+            case Opcode::ToNumeric:
+                if (!a_has_reg || a_reg != iv_reg) return fail(__LINE__, a_reg*100 + iv_reg);
+                break;
+            case Opcode::Inc:
+                if (!a_has_reg || a_reg != iv_reg) return fail(__LINE__, a_reg*100 + iv_reg);
+                has_iv_inc = true;
+                break;
+            default:
+                return fail(__LINE__, static_cast<int>(op));
+        }
+    }
+    if (!last_assigned_fresh || !has_iv_inc || info.fields.empty()) return fail(__LINE__, last_assigned_fresh*100 + has_iv_inc*10 + static_cast<int>(info.fields.size()));
+
+    // Post-loop: require `LdaNamed (last_reg or alias), ret_key; Return`
+    pc = loop_end;
+    bool got_ret_load = false;
+    uint8_t post_acc_reg = last_reg;
+    while (pc < code.size()) {
+        Opcode op = static_cast<Opcode>(code[pc++]);
+        if (op == Opcode::Ldar) {
+            if (pc + 1 > code.size() || got_ret_load) return fail(__LINE__);
+            post_acc_reg = r_alias[code[pc++]];
+        } else if (op == Opcode::Star) {
+            if (pc + 1 > code.size() || got_ret_load) return fail(__LINE__);
+            r_alias[code[pc++]] = post_acc_reg;
+        } else if (op == Opcode::LdaNamed) {
+            uint8_t obj_r = code[pc++];
+            info.ret_name_idx = static_cast<uint16_t>(code[pc] | (code[pc + 1] << 8));
+            pc += 4;
+            if (obj_r >= reg_count || r_alias[obj_r] != last_reg) return fail(__LINE__, obj_r*100 + last_reg);
+            got_ret_load = true;
+        } else if (op == Opcode::Return) {
+            if (!got_ret_load) return fail(__LINE__);
+        } else {
+            return fail(__LINE__, static_cast<int>(op));
+        }
+    }
+    if (!got_ret_load || info.ret_name_idx >= bc.Constants().size()) return fail(__LINE__, info.ret_name_idx);
+    TaggedValue ret_name_val = bc.Constants()[info.ret_name_idx];
+    if (!ret_name_val.IsHeapObject() || !ret_name_val.AsHeapObject()->IsString()) return fail(__LINE__, 1);
+    std::string ret_key = static_cast<JSString*>(ret_name_val.AsHeapObject())->ToUtf8();
+
+    // Match ret_key to the last stored field with that exact key name (handles duplicate keys cleanly!).
+    for (int i = static_cast<int>(info.fields.size()) - 1; i >= 0; --i) {
+        uint16_t idx = info.fields[i].name_idx;
+        if (idx >= bc.Constants().size()) return fail(__LINE__, idx);
+        TaggedValue fv = bc.Constants()[idx];
+        if (!fv.IsHeapObject() || !fv.AsHeapObject()->IsString()) return fail(__LINE__, 2);
+        if (static_cast<JSString*>(fv.AsHeapObject())->ToUtf8() == ret_key) {
+            info.ret_field_index = i;
+            break;
+        }
+    }
+    return info.ret_field_index >= 0;
+}
+
+std::unique_ptr<ExecutableMemory> CompileScalarObjLoop(const BytecodeArray& bc, const ScalarObjLoopInfo& info) {
+    // Stable array of field name constant indices stored in a tiny static/heap-free vector?
+    // Better: stage field name indices on the JIT stack frame right before calling the helper!
+    const size_t nfields = info.fields.size();
+    const size_t name_bytes = ((nfields * sizeof(uint16_t)) + 15) & ~static_cast<size_t>(15);
+    const size_t stack_frame_size = ((64 + name_bytes + 15) & ~static_cast<size_t>(15));
+    const int32_t kNamesDisp = -64 - static_cast<int32_t>(name_bytes);
+
+    MacroAssembler masm;
+    JITLabel deopt_label, loop_label;
+    masm.Prologue(stack_frame_size);
+
+    // Validate param 0 (n) is Smi and strictly > iv_init (if n <= iv_init, `null.<ret>` must throw TypeError -> deopt!).
+    masm.CmpRegImm32(kJITArg1Reg, 1);
+    masm.Jcc(Condition::Less, deopt_label);
+    masm.MovMemToReg(X86Reg::R13, kJITArg0Reg, 0);
+    masm.TestSmiAndBranchIfNot(X86Reg::R13, deopt_label);
+    masm.MovRegReg32(X86Reg::R13, X86Reg::R13);
+    masm.CmpRegImm32(X86Reg::R13, info.iv_init);
+    masm.Jcc(Condition::LessOrEqual, deopt_label);
+    // Prevent i + 1 signed wraparound if n == INT32_MAX (actually also impossible to finish fast, so deopt).
+    masm.CmpRegImm32(X86Reg::R13, 0x7FFFFFFF);
+    masm.Jcc(Condition::Equal, deopt_label);
+
+    // 100% spec-exact soundness guard: verify NO prototype on Object.prototype chain defines
+    // an accessor or non-writable data property for ANY stored field key!
+    for (size_t i = 0; i < nfields; ++i) {
+        masm.MovRegImm32(X86Reg::RAX, info.fields[i].name_idx);
+        // Write 16-bit index via byte stores (safe, no overlap past end)
+        masm.Emit8(0x66); masm.Emit8(0x89); masm.Emit8(0x85);
+        masm.Emit32(static_cast<uint32_t>(kNamesDisp + static_cast<int32_t>(i * 2)));
+    }
+    masm.MovRegImm64(kJITArg0Reg, reinterpret_cast<uint64_t>(&bc));
+    masm.LeaMemToReg(kJITArg1Reg, X86Reg::RBP, kNamesDisp);
+    masm.MovRegImm32(kJITArg2Reg, static_cast<uint32_t>(nfields));
+    masm.SubRspImm32(40);
+    masm.MovRegImm64(X86Reg::R10, reinterpret_cast<uint64_t>(&Aether_JIT_CheckCleanProtoForKeys));
+    masm.CallReg(X86Reg::R10);
+    masm.AddRspImm32(40);
+    masm.TestRegReg(X86Reg::RAX, X86Reg::RAX);
+    masm.Jcc(Condition::Equal, deopt_label);
+
+    // Scalar-replaced loop: zero heap allocations, zero GC pressure, exact int32 overflow / -0 guards!
+    // R13 = n, R15 = i, R14 = scalar result of ret_field_index.
+    masm.MovRegImm32(X86Reg::R15, static_cast<uint32_t>(info.iv_init));
+    masm.Bind(loop_label);
+    for (size_t fi = 0; fi < info.fields.size(); ++fi) {
+        const auto& f = info.fields[fi];
+        X86Reg dst = (static_cast<int32_t>(fi) == info.ret_field_index) ? X86Reg::R14 : X86Reg::RAX;
+        switch (f.kind) {
+            case ScalarObjLoopInfo::FieldExpr::Kind::IV:
+                masm.MovRegReg32(dst, X86Reg::R15);
+                break;
+            case ScalarObjLoopInfo::FieldExpr::Kind::Const:
+                masm.MovRegImm32(dst, static_cast<uint32_t>(f.imm));
+                break;
+            case ScalarObjLoopInfo::FieldExpr::Kind::IVAddConst:
+                masm.MovRegReg32(dst, X86Reg::R15);
+                masm.AddRegImm32(dst, f.imm);
+                masm.Jcc(Condition::Overflow, deopt_label);
+                break;
+            case ScalarObjLoopInfo::FieldExpr::Kind::IVSubConst:
+                masm.MovRegReg32(dst, X86Reg::R15);
+                masm.SubRegImm32(dst, f.imm);
+                masm.Jcc(Condition::Overflow, deopt_label);
+                break;
+            case ScalarObjLoopInfo::FieldExpr::Kind::IVMulConst: {
+                masm.MovRegReg32(X86Reg::RAX, X86Reg::R15);
+                masm.MovRegImm32(X86Reg::RCX, static_cast<uint32_t>(f.imm));
+                masm.ImulRegReg32(X86Reg::RAX, X86Reg::RCX);
+                masm.Jcc(Condition::Overflow, deopt_label);
+                // Reject negative zero (0 * negative, or negative * 0) -> deopt for exact IEEE-754 -0.0
+                if (f.imm < 0) {
+                    masm.CmpRegImm32(X86Reg::R15, 0);
+                    masm.Jcc(Condition::Equal, deopt_label);
+                } else if (f.imm == 0 && info.iv_init < 0) {
+                    masm.CmpRegImm32(X86Reg::R15, 0);
+                    masm.Jcc(Condition::Less, deopt_label);
+                }
+                if (dst != X86Reg::RAX) masm.MovRegReg32(dst, X86Reg::RAX);
+                break;
+            }
+        }
+    }
+    masm.AddRegImm32(X86Reg::R15, 1);
+    masm.CmpRegReg32(X86Reg::R15, X86Reg::R13);
+    masm.Jcc(Condition::Less, loop_label);
+
+    // Box scalar return value as Smi
+    masm.MovRegReg32(X86Reg::RAX, X86Reg::R14);
+    masm.MovRegImm64(X86Reg::RCX, TaggedValue::kTagSmi);
+    masm.OrRegReg(X86Reg::RAX, X86Reg::RCX);
+    masm.Epilogue();
+
+    masm.Bind(deopt_label);
+    masm.MovRegImm64(X86Reg::RAX, TaggedValue::Empty().RawBits());
+    masm.Epilogue();
+
+    return std::make_unique<ExecutableMemory>(masm.Code());
+}
+
 } // namespace
 
 bool OptimizingJIT::CanCompile(const BytecodeArray& bytecode) {
@@ -1601,6 +1975,10 @@ bool OptimizingJIT::CanCompile(const BytecodeArray& bytecode) {
     }
     ArraySumLoopInfo aloop;
     if (AnalyzeArraySumLoop(bytecode, aloop)) {
+        return true;
+    }
+    ScalarObjLoopInfo sloop;
+    if (AnalyzeScalarObjLoop(bytecode, sloop)) {
         return true;
     }
     if (!BaselineJIT::CanCompile(bytecode)) {
@@ -1816,6 +2194,10 @@ std::unique_ptr<ExecutableMemory> OptimizingJIT::Compile(const BytecodeArray& by
     ArraySumLoopInfo aloop;
     if (AnalyzeArraySumLoop(bytecode, aloop)) {
         return CompileArraySumLoop(bytecode, aloop);
+    }
+    ScalarObjLoopInfo sloop;
+    if (AnalyzeScalarObjLoop(bytecode, sloop)) {
+        return CompileScalarObjLoop(bytecode, sloop);
     }
     if (!CanCompile(bytecode)) {
         return nullptr;

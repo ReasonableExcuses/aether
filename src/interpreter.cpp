@@ -26,6 +26,30 @@ extern "C" void* Aether_JIT_CurrentEnv() {
     return g_jit_current_env;
 }
 
+extern "C" uint64_t Aether_JIT_CheckCleanProtoForKeys(const BytecodeArray* bc, const uint16_t* name_indices, uint32_t count) {
+    Realm* realm = Realm::Current();
+    if (!bc || !realm) return 0;
+    JSObject* proto = realm->GetObjectPrototype();
+    while (proto) {
+        for (uint32_t i = 0; i < count; ++i) {
+            uint16_t idx = name_indices[i];
+            if (idx >= bc->Constants().size()) return 0;
+            TaggedValue nv = bc->Constants()[idx];
+            if (!nv.IsHeapObject() || !nv.AsHeapObject()->IsString()) return 0;
+            std::string fallback;
+            std::string_view key = GetStringViewOrUtf8(static_cast<JSString*>(nv.AsHeapObject()), fallback);
+            if (proto->HasAccessor(key)) return 0;
+            if (Shape* sh = proto->GetShape()) {
+                if (const auto* desc = sh->LookupProperty(key)) {
+                    if (!(desc->attributes & PropertyAttributes::Writable)) return 0;
+                }
+            }
+        }
+        proto = proto->GetPrototype();
+    }
+    return 1;
+}
+
 extern "C" uint64_t Aether_JIT_LdaCurrentContextSlot(uint32_t slot) {
     if (!g_jit_current_env || slot >= g_jit_current_env->SlotCount()) return TaggedValue::Empty().RawBits();
     return g_jit_current_env->GetSlot(slot).RawBits();
