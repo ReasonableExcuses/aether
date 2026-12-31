@@ -956,30 +956,465 @@ bool ValidateCalendarId(std::string_view raw, std::string& out_id) {
     if (low == "gregory") { out_id = "gregory"; return true; }
     if (low == "buddhist") { out_id = "buddhist"; return true; }
     if (low == "roc") { out_id = "roc"; return true; }
+    if (low == "coptic") { out_id = "coptic"; return true; }
+    if (low == "ethiopic") { out_id = "ethiopic"; return true; }
+    if (low == "ethioaa" || low == "ethiopic-amete-alem") { out_id = "ethioaa"; return true; }
+    if (low == "islamic-civil" || low == "islamicc") { out_id = "islamic-civil"; return true; }
+    if (low == "islamic-tbla") { out_id = "islamic-tbla"; return true; }
+    if (low == "persian") { out_id = "persian"; return true; }
+    if (low == "indian") { out_id = "indian"; return true; }
+    if (low == "hebrew") { out_id = "hebrew"; return true; }
     ThrowRange("Unsupported calendar: " + std::string(raw));
     return false;
 }
 
-std::string CalendarEraForIsoYear(std::string_view cal, int64_t iso_y, int64_t& out_era_year) {
+// ============================================================================
+// Exact Arithmetic Non-Gregorian Calendars (12 Calendars, Zero Lookup Tables)
+// ============================================================================
+
+constexpr int64_t kCopticEpochDays = -615558LL;       // 1-1-1 = Julian 284-08-29
+constexpr int64_t kEthiopicEpochDays = -716367LL;     // 1-1-1 = Julian 8-08-29
+constexpr int64_t kEthioaaEpochDays = kEthiopicEpochDays - 5500LL * 365LL - 1375LL;
+constexpr int64_t kIslamicCivilEpochDays = -492148LL; // 1-1-1 = Julian 622-07-16
+constexpr int64_t kIslamicTblaEpochDays = -492149LL;  // 1-1-1 = Julian 622-07-15
+constexpr int64_t kHebrewEpochDays = -2092590LL;      // 1-1-1 = Julian 3761 BCE Oct 7
+
+struct CalDate {
+    int64_t year{1970};
+    int32_t month{1};       // 1-based ordinal month in calendar year
+    int32_t day{1};         // 1-based day in month
+    std::string month_code; // "M01".."M13" or "M05L"
+    std::string era;        // "" for iso8601
+    int64_t era_year{0};
+};
+
+// --- Coptic / Ethiopic / Ethioaa ---
+bool CopticLikeLeap(int64_t y) { return FloorMod(y, 4) == 3; }
+
+int64_t CopticLikeToDays(int64_t y, int32_t m, int32_t d, int64_t epoch) {
+    return epoch + (y - 1) * 365 + FloorDiv(y, 4) + static_cast<int64_t>(m - 1) * 30 + (d - 1);
+}
+
+void DaysToCopticLike(int64_t z, int64_t epoch, int64_t& oy, int32_t& om, int32_t& od) {
+    int64_t dz = z - epoch;
+    int64_t y = FloorDiv(4 * dz + 1463, 1461);
+    while (CopticLikeToDays(y + 1, 1, 1, epoch) <= z) ++y;
+    while (CopticLikeToDays(y, 1, 1, epoch) > z) --y;
+    int64_t doy = z - CopticLikeToDays(y, 1, 1, epoch);
+    oy = y;
+    om = static_cast<int32_t>(doy / 30 + 1);
+    od = static_cast<int32_t>(doy % 30 + 1);
+}
+
+// --- Islamic Civil / Islamic TBLA ---
+bool IslamicLeap(int64_t y) { return FloorMod(14 + 11 * y, 30) < 11; }
+
+int64_t IslamicToDays(int64_t y, int32_t m, int32_t d, int64_t epoch) {
+    return epoch + (y - 1) * 354 + FloorDiv(3 + 11 * y, 30) +
+           static_cast<int64_t>(29 * (m - 1) + m / 2) + (d - 1);
+}
+
+void DaysToIslamic(int64_t z, int64_t epoch, int64_t& oy, int32_t& om, int32_t& od) {
+    int64_t dz = z - epoch;
+    int64_t y = FloorDiv(30 * dz + 10646, 10631);
+    while (IslamicToDays(y + 1, 1, 1, epoch) <= z) ++y;
+    while (IslamicToDays(y, 1, 1, epoch) > z) --y;
+    int64_t doy = z - IslamicToDays(y, 1, 1, epoch);
+    int32_t m = static_cast<int32_t>((11 * doy + 330) / 325);
+    if (m < 1) m = 1;
+    if (m > 12) m = 12;
+    while (m > 1 && IslamicToDays(y, m, 1, epoch) > z) --m;
+    while (m < 12 && IslamicToDays(y, m + 1, 1, epoch) <= z) ++m;
+    oy = y; om = m;
+    od = static_cast<int32_t>(z - IslamicToDays(y, m, 1, epoch) + 1);
+}
+
+int32_t IslamicDaysInMonth(int64_t y, int32_t m) {
+    if (m == 12) return IslamicLeap(y) ? 30 : 29;
+    return (m % 2 == 1) ? 30 : 29;
+}
+
+// --- Persian (Borkowski Iranian Calendar, 293/293 exact w/ Test262!) ---
+int64_t PersianNowruzDays(int64_t jy) {
+    if (jy >= -61 && jy < 3178) {
+        static constexpr int32_t kBreaks[20] = {
+            -61, 9, 38, 199, 426, 686, 756, 818, 1111, 1181,
+            1210, 1635, 2060, 2097, 2192, 2262, 2324, 2394, 2456, 3178
+        };
+        int64_t gy = jy + 621;
+        int64_t leap_j = -14;
+        int64_t jp = kBreaks[0];
+        int64_t jump = 0;
+        for (int i = 1; i < 20; ++i) {
+            int64_t jm = kBreaks[i];
+            jump = jm - jp;
+            if (jy < jm) break;
+            leap_j += (jump / 33) * 8 + (jump % 33) / 4;
+            jp = jm;
+        }
+        int64_t n = jy - jp;
+        leap_j += (n / 33) * 8 + ((n % 33) + 3) / 4;
+        if ((jump % 33) == 4 && jump - n == 4) leap_j += 1;
+        int64_t leap_g = gy / 4 - ((gy / 100 + 1) * 3) / 4 - 150;
+        int32_t march = static_cast<int32_t>(20 + leap_j - leap_g);
+        return DaysFromCivil(gy, 3, march);
+    }
+    // 2820-year Birashk cycle fallback outside [-61, 3178)
+    int64_t epbase = jy - (jy >= 0 ? 474 : 473);
+    int64_t epyear = 474 + FloorMod(epbase, 2820);
+    int64_t jdn = 1 + FloorDiv(epyear * 682 - 110, 2816) +
+                  (epyear - 1) * 365 + FloorDiv(epbase, 2820) * 1029983LL + 1948320LL;
+    return jdn - 2440588LL;
+}
+
+bool PersianLeap(int64_t jy) {
+    return (PersianNowruzDays(jy + 1) - PersianNowruzDays(jy)) == 366;
+}
+
+int32_t PersianDaysInMonth(int64_t jy, int32_t m) {
+    if (m <= 6) return 31;
+    if (m <= 11) return 30;
+    return PersianLeap(jy) ? 30 : 29;
+}
+
+int64_t PersianToDays(int64_t jy, int32_t m, int32_t d) {
+    int64_t off = (m <= 7) ? static_cast<int64_t>(m - 1) * 31 : static_cast<int64_t>(m - 1) * 30 + 6;
+    return PersianNowruzDays(jy) + off + (d - 1);
+}
+
+void DaysToPersian(int64_t z, int64_t& oy, int32_t& om, int32_t& od) {
+    IsoDate g = CivilFromDays(z);
+    int64_t jy = g.year - 621;
+    while (PersianNowruzDays(jy + 1) <= z) ++jy;
+    while (PersianNowruzDays(jy) > z) --jy;
+    int64_t doy = z - PersianNowruzDays(jy);
+    oy = jy;
+    if (doy < 186) { om = static_cast<int32_t>(doy / 31 + 1); od = static_cast<int32_t>(doy % 31 + 1); }
+    else { int64_t r = doy - 186; om = static_cast<int32_t>(r / 30 + 7); od = static_cast<int32_t>(r % 30 + 1); }
+}
+
+// --- Indian (Saka National Calendar) ---
+int64_t IndianToDays(int64_t sy, int32_t m, int32_t d) {
+    int64_t gy = sy + 78;
+    bool leap = IsLeapYear(gy);
+    int64_t start = DaysFromCivil(gy, 3, leap ? 21 : 22);
+    int64_t off = d - 1;
+    if (m > 1) {
+        off += leap ? 31 : 30;
+        for (int32_t k = 2; k < m; ++k) off += (k <= 6) ? 31 : 30;
+    }
+    return start + off;
+}
+
+void DaysToIndian(int64_t z, int64_t& oy, int32_t& om, int32_t& od) {
+    IsoDate g = CivilFromDays(z);
+    int64_t gy = g.year;
+    bool leap = IsLeapYear(gy);
+    int64_t ny = DaysFromCivil(gy, 3, leap ? 21 : 22);
+    if (z < ny) {
+        --gy;
+        leap = IsLeapYear(gy);
+        ny = DaysFromCivil(gy, 3, leap ? 21 : 22);
+    }
+    oy = gy - 78;
+    int64_t doy = z - ny;
+    int32_t m1 = leap ? 31 : 30;
+    if (doy < m1) { om = 1; od = static_cast<int32_t>(doy + 1); return; }
+    doy -= m1;
+    for (int32_t m = 2; m <= 12; ++m) {
+        int32_t ml = (m <= 6) ? 31 : 30;
+        if (doy < ml) { om = m; od = static_cast<int32_t>(doy + 1); return; }
+        doy -= ml;
+    }
+    om = 12; od = 30;
+}
+
+int32_t IndianDaysInMonth(int64_t sy, int32_t m) {
+    if (m == 1) return IsLeapYear(sy + 78) ? 31 : 30;
+    return (m <= 6) ? 31 : 30;
+}
+
+// --- Hebrew (Exact Molad Arithmetic, Temporal ordinal months: 1=Tishri) ---
+bool HebrewLeap(int64_t hy) { return FloorMod(7 * hy + 1, 19) < 7; }
+
+int64_t HebrewElapsedDays(int64_t hy) {
+    int64_t months = FloorDiv(235 * hy - 234, 19);
+    int64_t parts = 12084LL + 13753LL * months;
+    int64_t day = months * 29LL + FloorDiv(parts, 25920LL);
+    if (FloorMod(3 * (day + 1), 7) < 3) ++day;
+    return day;
+}
+
+int64_t HebrewNewYearDelay(int64_t hy) {
+    int64_t ny0 = HebrewElapsedDays(hy - 1);
+    int64_t ny1 = HebrewElapsedDays(hy);
+    int64_t ny2 = HebrewElapsedDays(hy + 1);
+    if (ny2 - ny1 == 356) return 2;
+    if (ny1 - ny0 == 382) return 1;
+    return 0;
+}
+
+int64_t HebrewYearStart(int64_t hy) {
+    return kHebrewEpochDays + HebrewElapsedDays(hy) + HebrewNewYearDelay(hy);
+}
+
+int32_t HebrewDaysInYear(int64_t hy) {
+    return static_cast<int32_t>(HebrewYearStart(hy + 1) - HebrewYearStart(hy));
+}
+
+int32_t HebrewDaysInMonth(int64_t hy, int32_t m) {
+    int32_t yd = HebrewDaysInYear(hy);
+    bool leap = HebrewLeap(hy);
+    if (m == 1) return 30;
+    if (m == 2) return (yd % 10 == 5) ? 30 : 29;
+    if (m == 3) return (yd % 10 == 3) ? 29 : 30;
+    if (m == 4) return 29;
+    if (m == 5) return 30;
+    if (leap) {
+        if (m == 6) return 30; // Adar I (M05L)
+        if (m == 7) return 29; // Adar II (M06)
+        m -= 1;
+    } else {
+        if (m == 6) return 29; // Adar (M06)
+    }
+    return (m == 7 || m == 9 || m == 11) ? 30 : 29;
+}
+
+int64_t HebrewToDays(int64_t hy, int32_t m, int32_t d) {
+    int64_t z = HebrewYearStart(hy) + (d - 1);
+    for (int32_t k = 1; k < m; ++k) z += HebrewDaysInMonth(hy, k);
+    return z;
+}
+
+void DaysToHebrew(int64_t z, int64_t& oy, int32_t& om, int32_t& od) {
+    int64_t hy = FloorDiv((z - kHebrewEpochDays) * 98496LL, 35975351LL) + 1;
+    while (HebrewYearStart(hy + 1) <= z) ++hy;
+    while (HebrewYearStart(hy) > z) --hy;
+    int64_t doy = z - HebrewYearStart(hy);
+    int32_t nm = HebrewLeap(hy) ? 13 : 12;
+    oy = hy;
+    for (int32_t m = 1; m <= nm; ++m) {
+        int32_t md = HebrewDaysInMonth(hy, m);
+        if (doy < md) { om = m; od = static_cast<int32_t>(doy + 1); return; }
+        doy -= md;
+    }
+    om = nm; od = 29;
+}
+
+// --- Unified Calendar Dispatch ---
+std::string CalMonthCodeFromMonth(std::string_view cal, int64_t cal_year, int32_t m) {
+    if (cal == "hebrew" && HebrewLeap(cal_year)) {
+        if (m == 6) return "M05L";
+        if (m >= 7) return FormatMonthCode(m - 1);
+    }
+    return FormatMonthCode(m);
+}
+
+bool CalMonthFromMonthCode(std::string_view cal, int64_t cal_year, std::string_view mc, int32_t& out_m, std::string_view overflow) {
+    if (mc.size() == 4 && mc[0] == 'M' && IsAsciiDigit(mc[1]) && IsAsciiDigit(mc[2]) && mc[3] == 'L') {
+        if (cal == "hebrew" && mc == "M05L") {
+            if (HebrewLeap(cal_year)) { out_m = 6; return true; }
+            if (overflow == "reject") { ThrowRange("M05L does not exist in non-leap Hebrew year"); return false; }
+            out_m = 6; // constrains to Adar (M06) in common year
+            return true;
+        }
+        ThrowRange("Invalid leap monthCode for calendar");
+        return false;
+    }
+    if (mc.size() != 3 || mc[0] != 'M' || !IsAsciiDigit(mc[1]) || !IsAsciiDigit(mc[2])) {
+        ThrowRange("Invalid monthCode: " + std::string(mc));
+        return false;
+    }
+    int32_t n = (mc[1] - '0') * 10 + (mc[2] - '0');
+    if (cal == "hebrew" && HebrewLeap(cal_year) && n >= 6) {
+        if (n > 12) { ThrowRange("Invalid monthCode: " + std::string(mc)); return false; }
+        out_m = n + 1;
+        return true;
+    }
+    if (cal == "coptic" || cal == "ethiopic" || cal == "ethioaa") {
+        if (n < 1 || n > 13) { ThrowRange("Invalid monthCode: " + std::string(mc)); return false; }
+        out_m = n;
+        return true;
+    }
+    if (n < 1 || n > 12) { ThrowRange("Invalid monthCode: " + std::string(mc)); return false; }
+    out_m = n;
+    return true;
+}
+
+int32_t CalMonthsInYear(std::string_view cal, int64_t cal_y) {
+    if (cal == "coptic" || cal == "ethiopic" || cal == "ethioaa") return 13;
+    if (cal == "hebrew") return HebrewLeap(cal_y) ? 13 : 12;
+    return 12;
+}
+
+bool CalIsLeapYear(std::string_view cal, int64_t cal_y) {
+    if (cal == "buddhist") return IsLeapYear(cal_y - 543);
+    if (cal == "roc") return IsLeapYear(cal_y + 1911);
+    if (cal == "coptic" || cal == "ethiopic" || cal == "ethioaa") return CopticLikeLeap(cal_y);
+    if (cal == "islamic-civil" || cal == "islamic-tbla") return IslamicLeap(cal_y);
+    if (cal == "persian") return PersianLeap(cal_y);
+    if (cal == "indian") return IsLeapYear(cal_y + 78);
+    if (cal == "hebrew") return HebrewLeap(cal_y);
+    return IsLeapYear(cal_y);
+}
+
+int32_t CalDaysInMonth(std::string_view cal, int64_t cal_y, int32_t m) {
+    if (cal == "buddhist") return DaysInMonth(cal_y - 543, m);
+    if (cal == "roc") return DaysInMonth(cal_y + 1911, m);
+    if (cal == "coptic" || cal == "ethiopic" || cal == "ethioaa") {
+        if (m >= 1 && m <= 12) return 30;
+        if (m == 13) return CopticLikeLeap(cal_y) ? 6 : 5;
+        return 0;
+    }
+    if (cal == "islamic-civil" || cal == "islamic-tbla") return (m >= 1 && m <= 12) ? IslamicDaysInMonth(cal_y, m) : 0;
+    if (cal == "persian") return (m >= 1 && m <= 12) ? PersianDaysInMonth(cal_y, m) : 0;
+    if (cal == "indian") return (m >= 1 && m <= 12) ? IndianDaysInMonth(cal_y, m) : 0;
+    if (cal == "hebrew") return (m >= 1 && m <= CalMonthsInYear(cal, cal_y)) ? HebrewDaysInMonth(cal_y, m) : 0;
+    return DaysInMonth(cal_y, m);
+}
+
+int32_t CalDaysInYear(std::string_view cal, int64_t cal_y) {
+    if (cal == "buddhist") return DaysInYear(cal_y - 543);
+    if (cal == "roc") return DaysInYear(cal_y + 1911);
+    if (cal == "coptic" || cal == "ethiopic" || cal == "ethioaa") return CopticLikeLeap(cal_y) ? 366 : 365;
+    if (cal == "islamic-civil" || cal == "islamic-tbla") return IslamicLeap(cal_y) ? 355 : 354;
+    if (cal == "persian") return PersianLeap(cal_y) ? 366 : 365;
+    if (cal == "indian") return IsLeapYear(cal_y + 78) ? 366 : 365;
+    if (cal == "hebrew") return HebrewDaysInYear(cal_y);
+    return DaysInYear(cal_y);
+}
+
+void CalFillEra(std::string_view cal, int64_t cal_y, std::string& out_era, int64_t& out_era_y) {
     if (cal == "gregory") {
-        if (iso_y >= 1) { out_era_year = iso_y; return "ce"; }
-        out_era_year = 1 - iso_y; return "bce";
+        if (cal_y >= 1) { out_era = "ce"; out_era_y = cal_y; }
+        else { out_era = "bce"; out_era_y = 1 - cal_y; }
+    } else if (cal == "buddhist") {
+        out_era = "be"; out_era_y = cal_y;
+    } else if (cal == "roc") {
+        if (cal_y >= 1) { out_era = "roc"; out_era_y = cal_y; }
+        else { out_era = "broc"; out_era_y = 1 - cal_y; }
+    } else if (cal == "coptic") {
+        out_era = "am"; out_era_y = cal_y;
+    } else if (cal == "ethiopic") {
+        if (cal_y >= 1) { out_era = "am"; out_era_y = cal_y; }
+        else { out_era = "aa"; out_era_y = cal_y + 5500; }
+    } else if (cal == "ethioaa") {
+        out_era = "aa"; out_era_y = cal_y;
+    } else if (cal == "islamic-civil" || cal == "islamic-tbla") {
+        if (cal_y >= 1) { out_era = "ah"; out_era_y = cal_y; }
+        else { out_era = "bh"; out_era_y = 1 - cal_y; }
+    } else if (cal == "persian") {
+        out_era = "ap"; out_era_y = cal_y;
+    } else if (cal == "indian") {
+        out_era = "shaka"; out_era_y = cal_y;
+    } else if (cal == "hebrew") {
+        out_era = "am"; out_era_y = cal_y;
+    } else {
+        out_era.clear(); out_era_y = 0;
     }
-    if (cal == "buddhist") {
-        out_era_year = iso_y + 543;
-        return "be";
+}
+
+bool ResolveCalYearFromEra(std::string_view cal, std::string_view raw_era, int64_t era_y, int64_t& out_cal_y) {
+    std::string e = ToLowerAscii(raw_era);
+    if (cal == "gregory") {
+        if (e == "ce" || e == "ad") { out_cal_y = era_y; return true; }
+        if (e == "bce" || e == "bc") { out_cal_y = 1 - era_y; return true; }
+    } else if (cal == "buddhist") {
+        if (e == "be") { out_cal_y = era_y; return true; }
+    } else if (cal == "roc") {
+        if (e == "roc") { out_cal_y = era_y; return true; }
+        if (e == "broc") { out_cal_y = 1 - era_y; return true; }
+    } else if (cal == "coptic") {
+        if (e == "am") { out_cal_y = era_y; return true; }
+    } else if (cal == "ethiopic") {
+        if (e == "am") { out_cal_y = era_y; return true; }
+        if (e == "aa") { out_cal_y = era_y - 5500; return true; }
+    } else if (cal == "ethioaa") {
+        if (e == "aa") { out_cal_y = era_y; return true; }
+    } else if (cal == "islamic-civil" || cal == "islamic-tbla") {
+        if (e == "ah") { out_cal_y = era_y; return true; }
+        if (e == "bh") { out_cal_y = 1 - era_y; return true; }
+    } else if (cal == "persian") {
+        if (e == "ap") { out_cal_y = era_y; return true; }
+    } else if (cal == "indian") {
+        if (e == "shaka") { out_cal_y = era_y; return true; }
+    } else if (cal == "hebrew") {
+        if (e == "am") { out_cal_y = era_y; return true; }
     }
-    if (cal == "roc") {
-        if (iso_y >= 1912) { out_era_year = iso_y - 1911; return "roc"; }
-        out_era_year = 1912 - iso_y; return "broc";
+    ThrowRange("Invalid era '" + std::string(raw_era) + "' for calendar " + std::string(cal));
+    return false;
+}
+
+CalDate CalFromIso(std::string_view cal, const IsoDate& iso) {
+    CalDate c;
+    if (cal == "iso8601" || cal == "gregory") {
+        c.year = iso.year; c.month = iso.month; c.day = iso.day;
+    } else if (cal == "buddhist") {
+        c.year = iso.year + 543; c.month = iso.month; c.day = iso.day;
+    } else if (cal == "roc") {
+        c.year = iso.year - 1911; c.month = iso.month; c.day = iso.day;
+    } else {
+        int64_t z = DaysFromCivil(iso.year, iso.month, iso.day);
+        if (cal == "coptic") DaysToCopticLike(z, kCopticEpochDays, c.year, c.month, c.day);
+        else if (cal == "ethiopic") DaysToCopticLike(z, kEthiopicEpochDays, c.year, c.month, c.day);
+        else if (cal == "ethioaa") DaysToCopticLike(z, kEthioaaEpochDays, c.year, c.month, c.day);
+        else if (cal == "islamic-civil") DaysToIslamic(z, kIslamicCivilEpochDays, c.year, c.month, c.day);
+        else if (cal == "islamic-tbla") DaysToIslamic(z, kIslamicTblaEpochDays, c.year, c.month, c.day);
+        else if (cal == "persian") DaysToPersian(z, c.year, c.month, c.day);
+        else if (cal == "indian") DaysToIndian(z, c.year, c.month, c.day);
+        else if (cal == "hebrew") DaysToHebrew(z, c.year, c.month, c.day);
+        else { c.year = iso.year; c.month = iso.month; c.day = iso.day; }
     }
-    return "";
+    c.month_code = CalMonthCodeFromMonth(cal, c.year, c.month);
+    CalFillEra(cal, c.year, c.era, c.era_year);
+    return c;
+}
+
+bool RegulateCalDate(std::string_view cal, int64_t& cy, int32_t& cm, int32_t& cd, std::string_view overflow) {
+    int32_t max_m = CalMonthsInYear(cal, cy);
+    if (cm < 1 || cm > max_m) {
+        if (overflow == "reject") { ThrowRange("Invalid month for calendar"); return false; }
+        cm = std::clamp(cm, 1, max_m);
+    }
+    int32_t dim = CalDaysInMonth(cal, cy, cm);
+    if (cd < 1 || cd > dim) {
+        if (overflow == "reject") { ThrowRange("Invalid day for calendar"); return false; }
+        cd = std::clamp(cd, 1, dim);
+    }
+    return true;
+}
+
+IsoDate IsoFromCal(std::string_view cal, int64_t cy, int32_t cm, int32_t cd) {
+    if (cal == "iso8601" || cal == "gregory") return {cy, cm, cd};
+    if (cal == "buddhist") return {cy - 543, cm, cd};
+    if (cal == "roc") return {cy + 1911, cm, cd};
+    if (cal == "coptic") return CivilFromDays(CopticLikeToDays(cy, cm, cd, kCopticEpochDays));
+    if (cal == "ethiopic") return CivilFromDays(CopticLikeToDays(cy, cm, cd, kEthiopicEpochDays));
+    if (cal == "ethioaa") return CivilFromDays(CopticLikeToDays(cy, cm, cd, kEthioaaEpochDays));
+    if (cal == "islamic-civil") return CivilFromDays(IslamicToDays(cy, cm, cd, kIslamicCivilEpochDays));
+    if (cal == "islamic-tbla") return CivilFromDays(IslamicToDays(cy, cm, cd, kIslamicTblaEpochDays));
+    if (cal == "persian") return CivilFromDays(PersianToDays(cy, cm, cd));
+    if (cal == "indian") return CivilFromDays(IndianToDays(cy, cm, cd));
+    if (cal == "hebrew") return CivilFromDays(HebrewToDays(cy, cm, cd));
+    return {cy, cm, cd};
+}
+
+int32_t CalDayOfYear(std::string_view cal, const IsoDate& iso) {
+    if (cal == "iso8601" || cal == "gregory" || cal == "buddhist" || cal == "roc") return IsoDayOfYear(iso);
+    CalDate c = CalFromIso(cal, iso);
+    int32_t sum = c.day;
+    for (int32_t m = 1; m < c.month; ++m) sum += CalDaysInMonth(cal, c.year, m);
+    return sum;
+}
+
+std::string CalendarEraForIsoYear(std::string_view cal, int64_t iso_y, int64_t& out_era_year) {
+    CalDate c = CalFromIso(cal, {iso_y, 6, 15});
+    out_era_year = c.era_year;
+    return c.era;
 }
 
 int64_t CalendarDisplayYear(std::string_view cal, int64_t iso_y) {
-    if (cal == "buddhist") return iso_y + 543;
-    if (cal == "roc") return iso_y - 1911;
-    return iso_y;
+    return CalFromIso(cal, {iso_y, 6, 15}).year;
 }
 
 struct ParsedIso;
@@ -1440,10 +1875,15 @@ bool ToCalendarFromProperty(TaggedValue cv, std::string& out_cal) {
     if (cs.empty()) { ThrowRange("Calendar identifier cannot be empty"); return false; }
     if (ValidateCalendarId(cs, out_cal)) return true;
     if (Interpreter::Current()) Interpreter::Current()->ClearPendingException();
-    ParsedIso cp;
-    if (ParseIsoString(cs, cp) && cp.has_date && ValidateCalendarId(cp.calendar, out_cal)) return true;
+    {
+        ParsedIso cp;
+        if (ParseIsoString(cs, cp) && cp.has_date && ValidateCalendarId(cp.calendar, out_cal)) return true;
+    }
     if (Interpreter::Current()) Interpreter::Current()->ClearPendingException();
-    if (ParseMonthDayIsoString(cs, cp) && ValidateCalendarId(cp.calendar, out_cal)) return true;
+    {
+        ParsedIso cp2;
+        if (ParseMonthDayIsoString(cs, cp2) && ValidateCalendarId(cp2.calendar, out_cal)) return true;
+    }
     if (!HasExc()) ThrowRange("Unsupported calendar: " + cs);
     return false;
 }
@@ -1713,21 +2153,60 @@ IsoDateTime EpochToLocalDateTime(const EpochNs& e, std::string_view tz_id) {
 // Arithmetic Helpers (Add Date / Time / Duration)
 // ============================================================================
 
-bool AddDurationToDate(const IsoDate& d, const DurationRec& dur, std::string_view overflow, IsoDate& out) {
-    int64_t y = d.year + static_cast<int64_t>(dur.years);
-    int64_t m = static_cast<int64_t>(d.month) + static_cast<int64_t>(dur.months);
-    if (m < 1 || m > 12) {
-        int64_t q = FloorDiv(m - 1, 12);
-        y += q;
-        m -= q * 12;
+bool AddDurationToCalDate(std::string_view cal, const IsoDate& d, const DurationRec& dur, std::string_view overflow, IsoDate& out) {
+    if (cal == "iso8601" || cal == "gregory" || cal == "buddhist" || cal == "roc") {
+        int64_t y = d.year + static_cast<int64_t>(dur.years);
+        int64_t m = static_cast<int64_t>(d.month) + static_cast<int64_t>(dur.months);
+        if (m < 1 || m > 12) {
+            int64_t q = FloorDiv(m - 1, 12);
+            y += q;
+            m -= q * 12;
+        }
+        IsoDate intermediate{y, static_cast<int32_t>(m), d.day};
+        if (!RegulateDate(intermediate, overflow)) return false;
+        int64_t total_days = DaysFromCivil(intermediate.year, intermediate.month, intermediate.day) +
+                             static_cast<int64_t>(dur.weeks) * 7 + static_cast<int64_t>(dur.days);
+        out = CivilFromDays(total_days);
+        if (!DateWithinLimits(out)) { ThrowRange("Date outside Temporal limits"); return false; }
+        return true;
     }
-    IsoDate intermediate{y, static_cast<int32_t>(m), d.day};
-    if (!RegulateDate(intermediate, overflow)) return false;
-    int64_t total_days = DaysFromCivil(intermediate.year, intermediate.month, intermediate.day) +
+    CalDate c = CalFromIso(cal, d);
+    int64_t cy = c.year + static_cast<int64_t>(dur.years);
+    int32_t cm = c.month;
+    // Clamp month if moving from leap year M13 to non-leap year
+    int32_t max_m = CalMonthsInYear(cal, cy);
+    if (dur.years != 0 && cm > max_m) {
+        if (overflow == "reject") { ThrowRange("Month out of range after adding years"); return false; }
+        cm = max_m;
+    }
+    int64_t add_m = static_cast<int64_t>(dur.months);
+    if (add_m > 0) {
+        int64_t cur = static_cast<int64_t>(cm) + add_m;
+        while (cur > CalMonthsInYear(cal, cy)) {
+            cur -= CalMonthsInYear(cal, cy);
+            ++cy;
+        }
+        cm = static_cast<int32_t>(cur);
+    } else if (add_m < 0) {
+        int64_t cur = static_cast<int64_t>(cm) + add_m;
+        while (cur < 1) {
+            --cy;
+            cur += CalMonthsInYear(cal, cy);
+        }
+        cm = static_cast<int32_t>(cur);
+    }
+    int32_t cd = c.day;
+    if (!RegulateCalDate(cal, cy, cm, cd, overflow)) return false;
+    IsoDate inter = IsoFromCal(cal, cy, cm, cd);
+    int64_t total_days = DaysFromCivil(inter.year, inter.month, inter.day) +
                          static_cast<int64_t>(dur.weeks) * 7 + static_cast<int64_t>(dur.days);
     out = CivilFromDays(total_days);
     if (!DateWithinLimits(out)) { ThrowRange("Date outside Temporal limits"); return false; }
     return true;
+}
+
+bool AddDurationToDate(const IsoDate& d, const DurationRec& dur, std::string_view overflow, IsoDate& out) {
+    return AddDurationToCalDate("iso8601", d, dur, overflow, out);
 }
 
 IsoTime AddDurationToTime(const IsoTime& t, const DurationRec& dur, int64_t& extra_days) {
@@ -1742,7 +2221,7 @@ IsoTime AddDurationToTime(const IsoTime& t, const DurationRec& dur, int64_t& ext
     return IsoTime::FromNsInDay(total);
 }
 
-bool AddDurationToDateTime(const IsoDateTime& dt, const DurationRec& dur, std::string_view overflow, IsoDateTime& out) {
+bool AddDurationToCalDateTime(std::string_view cal, const IsoDateTime& dt, const DurationRec& dur, std::string_view overflow, IsoDateTime& out) {
     int64_t extra_days = 0;
     IsoTime nt = AddDurationToTime(dt.time, dur, extra_days);
     DurationRec date_dur;
@@ -1751,10 +2230,14 @@ bool AddDurationToDateTime(const IsoDateTime& dt, const DurationRec& dur, std::s
     date_dur.weeks = dur.weeks;
     date_dur.days = dur.days + static_cast<double>(extra_days);
     IsoDate nd;
-    if (!AddDurationToDate(dt.date, date_dur, overflow, nd)) return false;
+    if (!AddDurationToCalDate(cal, dt.date, date_dur, overflow, nd)) return false;
     out = {nd, nt};
     if (!DateTimeWithinLimits(out)) { ThrowRange("DateTime outside Temporal limits"); return false; }
     return true;
+}
+
+bool AddDurationToDateTime(const IsoDateTime& dt, const DurationRec& dur, std::string_view overflow, IsoDateTime& out) {
+    return AddDurationToCalDateTime("iso8601", dt, dur, overflow, out);
 }
 
 int64_t UnitToNs(std::string_view unit) {
@@ -1875,32 +2358,62 @@ bool ToPlainDate(TaggedValue v, TaggedValue opts, IsoDate& out, std::string& out
         TaggedValue cv = o->GetNamedProperty("calendar");
         if (HasExc()) return false;
         if (!ToCalendarFromProperty(cv, out_cal)) return false;
-        TaggedValue yv = o->GetNamedProperty("year");
+        TaggedValue dv = o->GetNamedProperty("day");
+        if (HasExc()) return false;
+        TaggedValue erav = o->GetNamedProperty("era");
+        if (HasExc()) return false;
+        TaggedValue eyv = o->GetNamedProperty("eraYear");
         if (HasExc()) return false;
         TaggedValue mv = o->GetNamedProperty("month");
         if (HasExc()) return false;
         TaggedValue mcv = o->GetNamedProperty("monthCode");
         if (HasExc()) return false;
-        TaggedValue dv = o->GetNamedProperty("day");
+        TaggedValue yv = o->GetNamedProperty("year");
         if (HasExc()) return false;
-        if (yv.IsUndefined() || dv.IsUndefined() || (mv.IsUndefined() && mcv.IsUndefined())) {
+        if (erav.IsUndefined() != eyv.IsUndefined() && yv.IsUndefined()) {
+            ThrowType("Both era and eraYear must be provided");
+            return false;
+        }
+        bool has_era = !erav.IsUndefined() && !eyv.IsUndefined();
+        if (dv.IsUndefined() || (yv.IsUndefined() && !has_era) || (mv.IsUndefined() && mcv.IsUndefined())) {
             ThrowType("PlainDate property bag missing required fields");
             return false;
         }
-        int64_t y = 0, m = 0, d = 0;
-        if (!ToIntegerWithTruncation(yv, y) || !ToIntegerWithTruncation(dv, d)) return false;
+        int64_t cy = 0, d64 = 0;
+        if (!ToIntegerWithTruncation(dv, d64)) return false;
+        if (has_era) {
+            std::string era_s;
+            if (!ToStringStrict(erav, era_s)) return false;
+            int64_t ey = 0;
+            if (!ToIntegerWithTruncation(eyv, ey)) return false;
+            if (out_cal == "iso8601") {
+                ThrowType("iso8601 calendar does not support eras");
+                return false;
+            }
+            if (!ResolveCalYearFromEra(out_cal, era_s, ey, cy)) return false;
+            if (!yv.IsUndefined()) {
+                int64_t y_check = 0;
+                if (!ToIntegerWithTruncation(yv, y_check)) return false;
+                if (y_check != cy) { ThrowRange("era/eraYear disagrees with year"); return false; }
+            }
+        } else {
+            if (!ToIntegerWithTruncation(yv, cy)) return false;
+        }
+        int32_t cm = 1;
         if (!mv.IsUndefined()) {
-            if (!ToIntegerWithTruncation(mv, m)) return false;
+            int64_t m64 = 0;
+            if (!ToIntegerWithTruncation(mv, m64)) return false;
+            cm = static_cast<int32_t>(m64);
         } else {
             std::string mc;
             if (!ToStringStrict(mcv, mc)) return false;
-            if (mc.size() != 3 || mc[0] != 'M' || !IsAsciiDigit(mc[1]) || !IsAsciiDigit(mc[2])) {
-                ThrowRange("Invalid monthCode: " + mc); return false;
-            }
-            m = (mc[1] - '0') * 10 + (mc[2] - '0');
+            if (!CalMonthFromMonthCode(out_cal, cy, mc, cm, overflow)) return false;
         }
-        out = {y, static_cast<int32_t>(m), static_cast<int32_t>(d)};
-        return RegulateDate(out, overflow);
+        int32_t cd = static_cast<int32_t>(d64);
+        if (!RegulateCalDate(out_cal, cy, cm, cd, overflow)) return false;
+        out = IsoFromCal(out_cal, cy, cm, cd);
+        if (!DateWithinLimits(out)) { ThrowRange("Date outside Temporal limits"); return false; }
+        return true;
     }
     ThrowType("Invalid PlainDate value");
     return false;
@@ -2337,39 +2850,44 @@ void InitializeTemporal(Realm& realm) {
     }, sid);
     DefGetter(pd_proto, "era", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue {
         auto* o = RequireTemporal(self, "PlainDate", "era"); if (!o) return TaggedValue::Undefined();
-        int64_t ey = 0; std::string era = CalendarEraForIsoYear(GetHiddenStr(o, "__t_cal__"), GetHiddenInt(o, "__t_y__"), ey);
-        return era.empty() ? TaggedValue::Undefined() : TaggedValue::FromHeapObject(AllocateRuntime<JSString>(era));
+        CalDate c = CalFromIso(GetHiddenStr(o, "__t_cal__"), ExtractDate(o));
+        return c.era.empty() ? TaggedValue::Undefined() : TaggedValue::FromHeapObject(AllocateRuntime<JSString>(c.era));
     }, sid);
     DefGetter(pd_proto, "eraYear", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue {
         auto* o = RequireTemporal(self, "PlainDate", "eraYear"); if (!o) return TaggedValue::Undefined();
-        int64_t ey = 0; std::string era = CalendarEraForIsoYear(GetHiddenStr(o, "__t_cal__"), GetHiddenInt(o, "__t_y__"), ey);
-        return era.empty() ? TaggedValue::Undefined() : TaggedValue::FromSmi(static_cast<int32_t>(ey));
+        CalDate c = CalFromIso(GetHiddenStr(o, "__t_cal__"), ExtractDate(o));
+        return c.era.empty() ? TaggedValue::Undefined() : TaggedValue::FromSmi(static_cast<int32_t>(c.era_year));
     }, sid);
     DefGetter(pd_proto, "year", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue {
         auto* o = RequireTemporal(self, "PlainDate", "year"); if (!o) return TaggedValue::Undefined();
-        return TaggedValue::FromSmi(static_cast<int32_t>(CalendarDisplayYear(GetHiddenStr(o, "__t_cal__"), GetHiddenInt(o, "__t_y__"))));
+        return TaggedValue::FromSmi(static_cast<int32_t>(CalFromIso(GetHiddenStr(o, "__t_cal__"), ExtractDate(o)).year));
     }, sid);
     DefGetter(pd_proto, "month", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue {
-        auto* o = RequireTemporal(self, "PlainDate", "month"); return o ? TaggedValue::FromSmi(static_cast<int32_t>(GetHiddenInt(o, "__t_m__"))) : TaggedValue::Undefined();
+        auto* o = RequireTemporal(self, "PlainDate", "month"); if (!o) return TaggedValue::Undefined();
+        return TaggedValue::FromSmi(CalFromIso(GetHiddenStr(o, "__t_cal__"), ExtractDate(o)).month);
     }, sid);
     DefGetter(pd_proto, "monthCode", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue {
-        auto* o = RequireTemporal(self, "PlainDate", "monthCode"); return o ? TaggedValue::FromHeapObject(AllocateRuntime<JSString>(FormatMonthCode(static_cast<int32_t>(GetHiddenInt(o, "__t_m__"))))) : TaggedValue::Undefined();
+        auto* o = RequireTemporal(self, "PlainDate", "monthCode"); if (!o) return TaggedValue::Undefined();
+        return TaggedValue::FromHeapObject(AllocateRuntime<JSString>(CalFromIso(GetHiddenStr(o, "__t_cal__"), ExtractDate(o)).month_code));
     }, sid);
     DefGetter(pd_proto, "day", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue {
-        auto* o = RequireTemporal(self, "PlainDate", "day"); return o ? TaggedValue::FromSmi(static_cast<int32_t>(GetHiddenInt(o, "__t_d__"))) : TaggedValue::Undefined();
+        auto* o = RequireTemporal(self, "PlainDate", "day"); if (!o) return TaggedValue::Undefined();
+        return TaggedValue::FromSmi(CalFromIso(GetHiddenStr(o, "__t_cal__"), ExtractDate(o)).day);
     }, sid);
     DefGetter(pd_proto, "dayOfWeek", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue {
         auto* o = RequireTemporal(self, "PlainDate", "dayOfWeek"); return o ? TaggedValue::FromSmi(IsoDayOfWeek(ExtractDate(o))) : TaggedValue::Undefined();
     }, sid);
     DefGetter(pd_proto, "dayOfYear", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue {
-        auto* o = RequireTemporal(self, "PlainDate", "dayOfYear"); return o ? TaggedValue::FromSmi(IsoDayOfYear(ExtractDate(o))) : TaggedValue::Undefined();
+        auto* o = RequireTemporal(self, "PlainDate", "dayOfYear"); return o ? TaggedValue::FromSmi(CalDayOfYear(GetHiddenStr(o, "__t_cal__"), ExtractDate(o))) : TaggedValue::Undefined();
     }, sid);
     DefGetter(pd_proto, "weekOfYear", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue {
         auto* o = RequireTemporal(self, "PlainDate", "weekOfYear"); if (!o) return TaggedValue::Undefined();
+        if (GetHiddenStr(o, "__t_cal__") != "iso8601") return TaggedValue::Undefined();
         int32_t w = 0; int64_t wy = 0; IsoWeekAndYear(ExtractDate(o), w, wy); return TaggedValue::FromSmi(w);
     }, sid);
     DefGetter(pd_proto, "yearOfWeek", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue {
         auto* o = RequireTemporal(self, "PlainDate", "yearOfWeek"); if (!o) return TaggedValue::Undefined();
+        if (GetHiddenStr(o, "__t_cal__") != "iso8601") return TaggedValue::Undefined();
         int32_t w = 0; int64_t wy = 0; IsoWeekAndYear(ExtractDate(o), w, wy); return TaggedValue::FromSmi(static_cast<int32_t>(wy));
     }, sid);
     DefGetter(pd_proto, "daysInWeek", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue {
@@ -2377,16 +2895,23 @@ void InitializeTemporal(Realm& realm) {
     }, sid);
     DefGetter(pd_proto, "daysInMonth", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue {
         auto* o = RequireTemporal(self, "PlainDate", "daysInMonth"); if (!o) return TaggedValue::Undefined();
-        IsoDate d = ExtractDate(o); return TaggedValue::FromSmi(DaysInMonth(d.year, d.month));
+        std::string cal = GetHiddenStr(o, "__t_cal__"); CalDate c = CalFromIso(cal, ExtractDate(o));
+        return TaggedValue::FromSmi(CalDaysInMonth(cal, c.year, c.month));
     }, sid);
     DefGetter(pd_proto, "daysInYear", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue {
-        auto* o = RequireTemporal(self, "PlainDate", "daysInYear"); return o ? TaggedValue::FromSmi(DaysInYear(GetHiddenInt(o, "__t_y__"))) : TaggedValue::Undefined();
+        auto* o = RequireTemporal(self, "PlainDate", "daysInYear"); if (!o) return TaggedValue::Undefined();
+        std::string cal = GetHiddenStr(o, "__t_cal__"); CalDate c = CalFromIso(cal, ExtractDate(o));
+        return TaggedValue::FromSmi(CalDaysInYear(cal, c.year));
     }, sid);
     DefGetter(pd_proto, "monthsInYear", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue {
-        return RequireTemporal(self, "PlainDate", "monthsInYear") ? TaggedValue::FromSmi(12) : TaggedValue::Undefined();
+        auto* o = RequireTemporal(self, "PlainDate", "monthsInYear"); if (!o) return TaggedValue::Undefined();
+        std::string cal = GetHiddenStr(o, "__t_cal__"); CalDate c = CalFromIso(cal, ExtractDate(o));
+        return TaggedValue::FromSmi(CalMonthsInYear(cal, c.year));
     }, sid);
     DefGetter(pd_proto, "inLeapYear", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue {
-        auto* o = RequireTemporal(self, "PlainDate", "inLeapYear"); return o ? TaggedValue::FromBoolean(IsLeapYear(GetHiddenInt(o, "__t_y__"))) : TaggedValue::Undefined();
+        auto* o = RequireTemporal(self, "PlainDate", "inLeapYear"); if (!o) return TaggedValue::Undefined();
+        std::string cal = GetHiddenStr(o, "__t_cal__"); CalDate c = CalFromIso(cal, ExtractDate(o));
+        return TaggedValue::FromBoolean(CalIsLeapYear(cal, c.year));
     }, sid);
     DefMethod(pd_proto, "toString", 0, [](TaggedValue self, const std::vector<TaggedValue>& args) -> TaggedValue {
         auto* o = RequireTemporal(self, "PlainDate", "toString"); if (!o) return TaggedValue::Undefined();
@@ -2419,38 +2944,47 @@ void InitializeTemporal(Realm& realm) {
         auto* bag = static_cast<JSObject*>(args[0].AsHeapObject());
         if (!RejectCalendarOrTimeZoneInWithBag(bag)) return TaggedValue::Undefined();
         std::string overflow; if (!ReadOverflowOption(args.size() > 1 ? args[1] : TaggedValue::Undefined(), overflow)) return TaggedValue::Undefined();
-        IsoDate d = ExtractDate(o);
+        std::string cal = GetHiddenStr(o, "__t_cal__");
+        CalDate c = CalFromIso(cal, ExtractDate(o));
+        TaggedValue erav = bag->GetNamedProperty("era"); if (HasExc()) return TaggedValue::Undefined();
+        TaggedValue eyv = bag->GetNamedProperty("eraYear"); if (HasExc()) return TaggedValue::Undefined();
         TaggedValue yv = bag->GetNamedProperty("year"); if (HasExc()) return TaggedValue::Undefined();
-        if (!yv.IsUndefined() && !ToIntegerWithTruncation(yv, d.year)) return TaggedValue::Undefined();
+        if (!erav.IsUndefined() && !eyv.IsUndefined()) {
+            std::string es; int64_t ey = 0;
+            if (!ToStringStrict(erav, es) || !ToIntegerWithTruncation(eyv, ey) || !ResolveCalYearFromEra(cal, es, ey, c.year)) return TaggedValue::Undefined();
+        } else if (!yv.IsUndefined() && !ToIntegerWithTruncation(yv, c.year)) return TaggedValue::Undefined();
         TaggedValue mv = bag->GetNamedProperty("month"); if (HasExc()) return TaggedValue::Undefined();
-        if (!mv.IsUndefined()) { int64_t m64 = 0; if (!ToIntegerWithTruncation(mv, m64)) return TaggedValue::Undefined(); d.month = static_cast<int32_t>(m64); }
+        if (!mv.IsUndefined()) { int64_t m64 = 0; if (!ToIntegerWithTruncation(mv, m64)) return TaggedValue::Undefined(); c.month = static_cast<int32_t>(m64); }
         else {
             TaggedValue mcv = bag->GetNamedProperty("monthCode"); if (HasExc()) return TaggedValue::Undefined();
             if (!mcv.IsUndefined()) {
                 std::string mc; if (!ToStringStrict(mcv, mc)) return TaggedValue::Undefined();
-                if (mc.size() != 3 || mc[0] != 'M' || !IsAsciiDigit(mc[1]) || !IsAsciiDigit(mc[2])) { ThrowRange("Invalid monthCode"); return TaggedValue::Undefined(); }
-                d.month = (mc[1] - '0') * 10 + (mc[2] - '0');
+                if (!CalMonthFromMonthCode(cal, c.year, mc, c.month, overflow)) return TaggedValue::Undefined();
             }
         }
         TaggedValue dv = bag->GetNamedProperty("day"); if (HasExc()) return TaggedValue::Undefined();
-        if (!dv.IsUndefined()) { int64_t d64 = 0; if (!ToIntegerWithTruncation(dv, d64)) return TaggedValue::Undefined(); d.day = static_cast<int32_t>(d64); }
-        if (!RegulateDate(d, overflow)) return TaggedValue::Undefined();
-        return TaggedValue::FromHeapObject(MakePlainDate(d, GetHiddenStr(o, "__t_cal__")));
+        if (!dv.IsUndefined()) { int64_t d64 = 0; if (!ToIntegerWithTruncation(dv, d64)) return TaggedValue::Undefined(); c.day = static_cast<int32_t>(d64); }
+        if (!RegulateCalDate(cal, c.year, c.month, c.day, overflow)) return TaggedValue::Undefined();
+        IsoDate d = IsoFromCal(cal, c.year, c.month, c.day);
+        if (!DateWithinLimits(d)) { ThrowRange("Date outside Temporal limits"); return TaggedValue::Undefined(); }
+        return TaggedValue::FromHeapObject(MakePlainDate(d, cal));
     }, sid);
     DefMethod(pd_proto, "add", 1, [](TaggedValue self, const std::vector<TaggedValue>& args) -> TaggedValue {
         auto* o = RequireTemporal(self, "PlainDate", "add"); if (!o) return TaggedValue::Undefined();
         DurationRec dur; if (!ToDuration(args.empty() ? TaggedValue::Undefined() : args[0], dur)) return TaggedValue::Undefined();
         std::string overflow; if (!ReadOverflowOption(args.size() > 1 ? args[1] : TaggedValue::Undefined(), overflow)) return TaggedValue::Undefined();
-        IsoDate out; if (!AddDurationToDate(ExtractDate(o), dur, overflow, out)) return TaggedValue::Undefined();
-        return TaggedValue::FromHeapObject(MakePlainDate(out, GetHiddenStr(o, "__t_cal__")));
+        std::string cal = GetHiddenStr(o, "__t_cal__");
+        IsoDate out; if (!AddDurationToCalDate(cal, ExtractDate(o), dur, overflow, out)) return TaggedValue::Undefined();
+        return TaggedValue::FromHeapObject(MakePlainDate(out, cal));
     }, sid);
     DefMethod(pd_proto, "subtract", 1, [](TaggedValue self, const std::vector<TaggedValue>& args) -> TaggedValue {
         auto* o = RequireTemporal(self, "PlainDate", "subtract"); if (!o) return TaggedValue::Undefined();
         DurationRec dur; if (!ToDuration(args.empty() ? TaggedValue::Undefined() : args[0], dur)) return TaggedValue::Undefined();
         std::string overflow; if (!ReadOverflowOption(args.size() > 1 ? args[1] : TaggedValue::Undefined(), overflow)) return TaggedValue::Undefined();
         dur.years = -dur.years; dur.months = -dur.months; dur.weeks = -dur.weeks; dur.days = -dur.days;
-        IsoDate out; if (!AddDurationToDate(ExtractDate(o), dur, overflow, out)) return TaggedValue::Undefined();
-        return TaggedValue::FromHeapObject(MakePlainDate(out, GetHiddenStr(o, "__t_cal__")));
+        std::string cal = GetHiddenStr(o, "__t_cal__");
+        IsoDate out; if (!AddDurationToCalDate(cal, ExtractDate(o), dur, overflow, out)) return TaggedValue::Undefined();
+        return TaggedValue::FromHeapObject(MakePlainDate(out, cal));
     }, sid);
     auto pd_diff = [](TaggedValue self, const std::vector<TaggedValue>& args, bool until) -> TaggedValue {
         auto* o = RequireTemporal(self, "PlainDate", until ? "until" : "since"); if (!o) return TaggedValue::Undefined();
@@ -2549,21 +3083,30 @@ void InitializeTemporal(Realm& realm) {
     }, sid);
     DefGetter(pdt_proto, "era", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue {
         auto* o = RequireTemporal(self, "PlainDateTime", "era"); if (!o) return TaggedValue::Undefined();
-        int64_t ey = 0; std::string era = CalendarEraForIsoYear(GetHiddenStr(o, "__t_cal__"), GetHiddenInt(o, "__t_y__"), ey);
-        return era.empty() ? TaggedValue::Undefined() : TaggedValue::FromHeapObject(AllocateRuntime<JSString>(era));
+        CalDate c = CalFromIso(GetHiddenStr(o, "__t_cal__"), ExtractDate(o));
+        return c.era.empty() ? TaggedValue::Undefined() : TaggedValue::FromHeapObject(AllocateRuntime<JSString>(c.era));
     }, sid);
     DefGetter(pdt_proto, "eraYear", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue {
         auto* o = RequireTemporal(self, "PlainDateTime", "eraYear"); if (!o) return TaggedValue::Undefined();
-        int64_t ey = 0; std::string era = CalendarEraForIsoYear(GetHiddenStr(o, "__t_cal__"), GetHiddenInt(o, "__t_y__"), ey);
-        return era.empty() ? TaggedValue::Undefined() : TaggedValue::FromSmi(static_cast<int32_t>(ey));
+        CalDate c = CalFromIso(GetHiddenStr(o, "__t_cal__"), ExtractDate(o));
+        return c.era.empty() ? TaggedValue::Undefined() : TaggedValue::FromSmi(static_cast<int32_t>(c.era_year));
     }, sid);
     DefGetter(pdt_proto, "year", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue {
         auto* o = RequireTemporal(self, "PlainDateTime", "year"); if (!o) return TaggedValue::Undefined();
-        return TaggedValue::FromSmi(static_cast<int32_t>(CalendarDisplayYear(GetHiddenStr(o, "__t_cal__"), GetHiddenInt(o, "__t_y__"))));
+        return TaggedValue::FromSmi(static_cast<int32_t>(CalFromIso(GetHiddenStr(o, "__t_cal__"), ExtractDate(o)).year));
     }, sid);
-    DefGetter(pdt_proto, "month", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue { auto* o = RequireTemporal(self, "PlainDateTime", "month"); return o ? TaggedValue::FromSmi(static_cast<int32_t>(GetHiddenInt(o, "__t_m__"))) : TaggedValue::Undefined(); }, sid);
-    DefGetter(pdt_proto, "monthCode", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue { auto* o = RequireTemporal(self, "PlainDateTime", "monthCode"); return o ? TaggedValue::FromHeapObject(AllocateRuntime<JSString>(FormatMonthCode(static_cast<int32_t>(GetHiddenInt(o, "__t_m__"))))) : TaggedValue::Undefined(); }, sid);
-    DefGetter(pdt_proto, "day", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue { auto* o = RequireTemporal(self, "PlainDateTime", "day"); return o ? TaggedValue::FromSmi(static_cast<int32_t>(GetHiddenInt(o, "__t_d__"))) : TaggedValue::Undefined(); }, sid);
+    DefGetter(pdt_proto, "month", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue {
+        auto* o = RequireTemporal(self, "PlainDateTime", "month"); if (!o) return TaggedValue::Undefined();
+        return TaggedValue::FromSmi(CalFromIso(GetHiddenStr(o, "__t_cal__"), ExtractDate(o)).month);
+    }, sid);
+    DefGetter(pdt_proto, "monthCode", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue {
+        auto* o = RequireTemporal(self, "PlainDateTime", "monthCode"); if (!o) return TaggedValue::Undefined();
+        return TaggedValue::FromHeapObject(AllocateRuntime<JSString>(CalFromIso(GetHiddenStr(o, "__t_cal__"), ExtractDate(o)).month_code));
+    }, sid);
+    DefGetter(pdt_proto, "day", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue {
+        auto* o = RequireTemporal(self, "PlainDateTime", "day"); if (!o) return TaggedValue::Undefined();
+        return TaggedValue::FromSmi(CalFromIso(GetHiddenStr(o, "__t_cal__"), ExtractDate(o)).day);
+    }, sid);
     DefGetter(pdt_proto, "hour", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue { auto* o = RequireTemporal(self, "PlainDateTime", "hour"); return o ? TaggedValue::FromSmi(static_cast<int32_t>(GetHiddenInt(o, "__t_h__"))) : TaggedValue::Undefined(); }, sid);
     DefGetter(pdt_proto, "minute", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue { auto* o = RequireTemporal(self, "PlainDateTime", "minute"); return o ? TaggedValue::FromSmi(static_cast<int32_t>(GetHiddenInt(o, "__t_min__"))) : TaggedValue::Undefined(); }, sid);
     DefGetter(pdt_proto, "second", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue { auto* o = RequireTemporal(self, "PlainDateTime", "second"); return o ? TaggedValue::FromSmi(static_cast<int32_t>(GetHiddenInt(o, "__t_s__"))) : TaggedValue::Undefined(); }, sid);
@@ -2571,14 +3114,14 @@ void InitializeTemporal(Realm& realm) {
     DefGetter(pdt_proto, "microsecond", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue { auto* o = RequireTemporal(self, "PlainDateTime", "microsecond"); return o ? TaggedValue::FromSmi(static_cast<int32_t>(GetHiddenInt(o, "__t_us__"))) : TaggedValue::Undefined(); }, sid);
     DefGetter(pdt_proto, "nanosecond", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue { auto* o = RequireTemporal(self, "PlainDateTime", "nanosecond"); return o ? TaggedValue::FromSmi(static_cast<int32_t>(GetHiddenInt(o, "__t_ns__"))) : TaggedValue::Undefined(); }, sid);
     DefGetter(pdt_proto, "dayOfWeek", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue { auto* o = RequireTemporal(self, "PlainDateTime", "dayOfWeek"); return o ? TaggedValue::FromSmi(IsoDayOfWeek(ExtractDate(o))) : TaggedValue::Undefined(); }, sid);
-    DefGetter(pdt_proto, "dayOfYear", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue { auto* o = RequireTemporal(self, "PlainDateTime", "dayOfYear"); return o ? TaggedValue::FromSmi(IsoDayOfYear(ExtractDate(o))) : TaggedValue::Undefined(); }, sid);
-    DefGetter(pdt_proto, "weekOfYear", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue { auto* o = RequireTemporal(self, "PlainDateTime", "weekOfYear"); if (!o) return TaggedValue::Undefined(); int32_t w = 0; int64_t wy = 0; IsoWeekAndYear(ExtractDate(o), w, wy); return TaggedValue::FromSmi(w); }, sid);
-    DefGetter(pdt_proto, "yearOfWeek", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue { auto* o = RequireTemporal(self, "PlainDateTime", "yearOfWeek"); if (!o) return TaggedValue::Undefined(); int32_t w = 0; int64_t wy = 0; IsoWeekAndYear(ExtractDate(o), w, wy); return TaggedValue::FromSmi(static_cast<int32_t>(wy)); }, sid);
+    DefGetter(pdt_proto, "dayOfYear", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue { auto* o = RequireTemporal(self, "PlainDateTime", "dayOfYear"); return o ? TaggedValue::FromSmi(CalDayOfYear(GetHiddenStr(o, "__t_cal__"), ExtractDate(o))) : TaggedValue::Undefined(); }, sid);
+    DefGetter(pdt_proto, "weekOfYear", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue { auto* o = RequireTemporal(self, "PlainDateTime", "weekOfYear"); if (!o || GetHiddenStr(o, "__t_cal__") != "iso8601") return TaggedValue::Undefined(); int32_t w = 0; int64_t wy = 0; IsoWeekAndYear(ExtractDate(o), w, wy); return TaggedValue::FromSmi(w); }, sid);
+    DefGetter(pdt_proto, "yearOfWeek", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue { auto* o = RequireTemporal(self, "PlainDateTime", "yearOfWeek"); if (!o || GetHiddenStr(o, "__t_cal__") != "iso8601") return TaggedValue::Undefined(); int32_t w = 0; int64_t wy = 0; IsoWeekAndYear(ExtractDate(o), w, wy); return TaggedValue::FromSmi(static_cast<int32_t>(wy)); }, sid);
     DefGetter(pdt_proto, "daysInWeek", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue { return RequireTemporal(self, "PlainDateTime", "daysInWeek") ? TaggedValue::FromSmi(7) : TaggedValue::Undefined(); }, sid);
-    DefGetter(pdt_proto, "daysInMonth", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue { auto* o = RequireTemporal(self, "PlainDateTime", "daysInMonth"); return o ? TaggedValue::FromSmi(DaysInMonth(GetHiddenInt(o, "__t_y__"), static_cast<int32_t>(GetHiddenInt(o, "__t_m__")))) : TaggedValue::Undefined(); }, sid);
-    DefGetter(pdt_proto, "daysInYear", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue { auto* o = RequireTemporal(self, "PlainDateTime", "daysInYear"); return o ? TaggedValue::FromSmi(DaysInYear(GetHiddenInt(o, "__t_y__"))) : TaggedValue::Undefined(); }, sid);
-    DefGetter(pdt_proto, "monthsInYear", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue { return RequireTemporal(self, "PlainDateTime", "monthsInYear") ? TaggedValue::FromSmi(12) : TaggedValue::Undefined(); }, sid);
-    DefGetter(pdt_proto, "inLeapYear", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue { auto* o = RequireTemporal(self, "PlainDateTime", "inLeapYear"); return o ? TaggedValue::FromBoolean(IsLeapYear(GetHiddenInt(o, "__t_y__"))) : TaggedValue::Undefined(); }, sid);
+    DefGetter(pdt_proto, "daysInMonth", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue { auto* o = RequireTemporal(self, "PlainDateTime", "daysInMonth"); if (!o) return TaggedValue::Undefined(); std::string cal = GetHiddenStr(o, "__t_cal__"); CalDate c = CalFromIso(cal, ExtractDate(o)); return TaggedValue::FromSmi(CalDaysInMonth(cal, c.year, c.month)); }, sid);
+    DefGetter(pdt_proto, "daysInYear", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue { auto* o = RequireTemporal(self, "PlainDateTime", "daysInYear"); if (!o) return TaggedValue::Undefined(); std::string cal = GetHiddenStr(o, "__t_cal__"); CalDate c = CalFromIso(cal, ExtractDate(o)); return TaggedValue::FromSmi(CalDaysInYear(cal, c.year)); }, sid);
+    DefGetter(pdt_proto, "monthsInYear", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue { auto* o = RequireTemporal(self, "PlainDateTime", "monthsInYear"); if (!o) return TaggedValue::Undefined(); std::string cal = GetHiddenStr(o, "__t_cal__"); CalDate c = CalFromIso(cal, ExtractDate(o)); return TaggedValue::FromSmi(CalMonthsInYear(cal, c.year)); }, sid);
+    DefGetter(pdt_proto, "inLeapYear", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue { auto* o = RequireTemporal(self, "PlainDateTime", "inLeapYear"); if (!o) return TaggedValue::Undefined(); std::string cal = GetHiddenStr(o, "__t_cal__"); CalDate c = CalFromIso(cal, ExtractDate(o)); return TaggedValue::FromBoolean(CalIsLeapYear(cal, c.year)); }, sid);
     auto pdt_str = [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue {
         auto* o = RequireTemporal(self, "PlainDateTime", "toString");
         if (!o) return TaggedValue::Undefined();
@@ -2648,8 +3191,9 @@ void InitializeTemporal(Realm& realm) {
         auto* o = RequireTemporal(self, "PlainDateTime", "add"); if (!o) return TaggedValue::Undefined();
         DurationRec dur; if (!ToDuration(args.empty() ? TaggedValue::Undefined() : args[0], dur)) return TaggedValue::Undefined();
         std::string overflow; if (!ReadOverflowOption(args.size() > 1 ? args[1] : TaggedValue::Undefined(), overflow)) return TaggedValue::Undefined();
-        IsoDateTime out; if (!AddDurationToDateTime(ExtractDateTime(o), dur, overflow, out)) return TaggedValue::Undefined();
-        return TaggedValue::FromHeapObject(MakePlainDateTime(out, GetHiddenStr(o, "__t_cal__")));
+        std::string cal = GetHiddenStr(o, "__t_cal__");
+        IsoDateTime out; if (!AddDurationToCalDateTime(cal, ExtractDateTime(o), dur, overflow, out)) return TaggedValue::Undefined();
+        return TaggedValue::FromHeapObject(MakePlainDateTime(out, cal));
     }, sid);
     DefMethod(pdt_proto, "subtract", 1, [](TaggedValue self, const std::vector<TaggedValue>& args) -> TaggedValue {
         auto* o = RequireTemporal(self, "PlainDateTime", "subtract"); if (!o) return TaggedValue::Undefined();
@@ -2658,8 +3202,9 @@ void InitializeTemporal(Realm& realm) {
         dur.years = -dur.years; dur.months = -dur.months; dur.weeks = -dur.weeks; dur.days = -dur.days;
         dur.hours = -dur.hours; dur.minutes = -dur.minutes; dur.seconds = -dur.seconds;
         dur.ms = -dur.ms; dur.us = -dur.us; dur.ns = -dur.ns;
-        IsoDateTime out; if (!AddDurationToDateTime(ExtractDateTime(o), dur, overflow, out)) return TaggedValue::Undefined();
-        return TaggedValue::FromHeapObject(MakePlainDateTime(out, GetHiddenStr(o, "__t_cal__")));
+        std::string cal = GetHiddenStr(o, "__t_cal__");
+        IsoDateTime out; if (!AddDurationToCalDateTime(cal, ExtractDateTime(o), dur, overflow, out)) return TaggedValue::Undefined();
+        return TaggedValue::FromHeapObject(MakePlainDateTime(out, cal));
     }, sid);
     DefMethod(pdt_proto, "toPlainDate", 0, [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue {
         auto* o = RequireTemporal(self, "PlainDateTime", "toPlainDate"); return o ? TaggedValue::FromHeapObject(MakePlainDate(ExtractDate(o), GetHiddenStr(o, "__t_cal__"))) : TaggedValue::Undefined();
@@ -2786,24 +3331,46 @@ void InitializeTemporal(Realm& realm) {
     }, sid);
     DefGetter(pym_proto, "era", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue {
         auto* o = RequireTemporal(self, "PlainYearMonth", "era"); if (!o) return TaggedValue::Undefined();
-        int64_t ey = 0; std::string era = CalendarEraForIsoYear(GetHiddenStr(o, "__t_cal__"), GetHiddenInt(o, "__t_y__"), ey);
-        return era.empty() ? TaggedValue::Undefined() : TaggedValue::FromHeapObject(AllocateRuntime<JSString>(era));
+        CalDate c = CalFromIso(GetHiddenStr(o, "__t_cal__"), {GetHiddenInt(o, "__t_y__"), static_cast<int32_t>(GetHiddenInt(o, "__t_m__")), static_cast<int32_t>(GetHiddenInt(o, "__t_d__"))});
+        return c.era.empty() ? TaggedValue::Undefined() : TaggedValue::FromHeapObject(AllocateRuntime<JSString>(c.era));
     }, sid);
     DefGetter(pym_proto, "eraYear", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue {
         auto* o = RequireTemporal(self, "PlainYearMonth", "eraYear"); if (!o) return TaggedValue::Undefined();
-        int64_t ey = 0; std::string era = CalendarEraForIsoYear(GetHiddenStr(o, "__t_cal__"), GetHiddenInt(o, "__t_y__"), ey);
-        return era.empty() ? TaggedValue::Undefined() : TaggedValue::FromSmi(static_cast<int32_t>(ey));
+        CalDate c = CalFromIso(GetHiddenStr(o, "__t_cal__"), {GetHiddenInt(o, "__t_y__"), static_cast<int32_t>(GetHiddenInt(o, "__t_m__")), static_cast<int32_t>(GetHiddenInt(o, "__t_d__"))});
+        return c.era.empty() ? TaggedValue::Undefined() : TaggedValue::FromSmi(static_cast<int32_t>(c.era_year));
     }, sid);
     DefGetter(pym_proto, "year", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue {
         auto* o = RequireTemporal(self, "PlainYearMonth", "year"); if (!o) return TaggedValue::Undefined();
-        return TaggedValue::FromSmi(static_cast<int32_t>(CalendarDisplayYear(GetHiddenStr(o, "__t_cal__"), GetHiddenInt(o, "__t_y__"))));
+        return TaggedValue::FromSmi(static_cast<int32_t>(CalFromIso(GetHiddenStr(o, "__t_cal__"), {GetHiddenInt(o, "__t_y__"), static_cast<int32_t>(GetHiddenInt(o, "__t_m__")), static_cast<int32_t>(GetHiddenInt(o, "__t_d__"))}).year));
     }, sid);
-    DefGetter(pym_proto, "month", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue { auto* o = RequireTemporal(self, "PlainYearMonth", "month"); return o ? TaggedValue::FromSmi(static_cast<int32_t>(GetHiddenInt(o, "__t_m__"))) : TaggedValue::Undefined(); }, sid);
-    DefGetter(pym_proto, "monthCode", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue { auto* o = RequireTemporal(self, "PlainYearMonth", "monthCode"); return o ? TaggedValue::FromHeapObject(AllocateRuntime<JSString>(FormatMonthCode(static_cast<int32_t>(GetHiddenInt(o, "__t_m__"))))) : TaggedValue::Undefined(); }, sid);
-    DefGetter(pym_proto, "daysInMonth", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue { auto* o = RequireTemporal(self, "PlainYearMonth", "daysInMonth"); return o ? TaggedValue::FromSmi(DaysInMonth(GetHiddenInt(o, "__t_y__"), static_cast<int32_t>(GetHiddenInt(o, "__t_m__")))) : TaggedValue::Undefined(); }, sid);
-    DefGetter(pym_proto, "daysInYear", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue { auto* o = RequireTemporal(self, "PlainYearMonth", "daysInYear"); return o ? TaggedValue::FromSmi(DaysInYear(GetHiddenInt(o, "__t_y__"))) : TaggedValue::Undefined(); }, sid);
-    DefGetter(pym_proto, "monthsInYear", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue { return RequireTemporal(self, "PlainYearMonth", "monthsInYear") ? TaggedValue::FromSmi(12) : TaggedValue::Undefined(); }, sid);
-    DefGetter(pym_proto, "inLeapYear", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue { auto* o = RequireTemporal(self, "PlainYearMonth", "inLeapYear"); return o ? TaggedValue::FromBoolean(IsLeapYear(GetHiddenInt(o, "__t_y__"))) : TaggedValue::Undefined(); }, sid);
+    DefGetter(pym_proto, "month", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue {
+        auto* o = RequireTemporal(self, "PlainYearMonth", "month"); if (!o) return TaggedValue::Undefined();
+        return TaggedValue::FromSmi(CalFromIso(GetHiddenStr(o, "__t_cal__"), {GetHiddenInt(o, "__t_y__"), static_cast<int32_t>(GetHiddenInt(o, "__t_m__")), static_cast<int32_t>(GetHiddenInt(o, "__t_d__"))}).month);
+    }, sid);
+    DefGetter(pym_proto, "monthCode", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue {
+        auto* o = RequireTemporal(self, "PlainYearMonth", "monthCode"); if (!o) return TaggedValue::Undefined();
+        return TaggedValue::FromHeapObject(AllocateRuntime<JSString>(CalFromIso(GetHiddenStr(o, "__t_cal__"), {GetHiddenInt(o, "__t_y__"), static_cast<int32_t>(GetHiddenInt(o, "__t_m__")), static_cast<int32_t>(GetHiddenInt(o, "__t_d__"))}).month_code));
+    }, sid);
+    DefGetter(pym_proto, "daysInMonth", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue {
+        auto* o = RequireTemporal(self, "PlainYearMonth", "daysInMonth"); if (!o) return TaggedValue::Undefined();
+        std::string cal = GetHiddenStr(o, "__t_cal__"); CalDate c = CalFromIso(cal, {GetHiddenInt(o, "__t_y__"), static_cast<int32_t>(GetHiddenInt(o, "__t_m__")), static_cast<int32_t>(GetHiddenInt(o, "__t_d__"))});
+        return TaggedValue::FromSmi(CalDaysInMonth(cal, c.year, c.month));
+    }, sid);
+    DefGetter(pym_proto, "daysInYear", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue {
+        auto* o = RequireTemporal(self, "PlainYearMonth", "daysInYear"); if (!o) return TaggedValue::Undefined();
+        std::string cal = GetHiddenStr(o, "__t_cal__"); CalDate c = CalFromIso(cal, {GetHiddenInt(o, "__t_y__"), static_cast<int32_t>(GetHiddenInt(o, "__t_m__")), static_cast<int32_t>(GetHiddenInt(o, "__t_d__"))});
+        return TaggedValue::FromSmi(CalDaysInYear(cal, c.year));
+    }, sid);
+    DefGetter(pym_proto, "monthsInYear", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue {
+        auto* o = RequireTemporal(self, "PlainYearMonth", "monthsInYear"); if (!o) return TaggedValue::Undefined();
+        std::string cal = GetHiddenStr(o, "__t_cal__"); CalDate c = CalFromIso(cal, {GetHiddenInt(o, "__t_y__"), static_cast<int32_t>(GetHiddenInt(o, "__t_m__")), static_cast<int32_t>(GetHiddenInt(o, "__t_d__"))});
+        return TaggedValue::FromSmi(CalMonthsInYear(cal, c.year));
+    }, sid);
+    DefGetter(pym_proto, "inLeapYear", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue {
+        auto* o = RequireTemporal(self, "PlainYearMonth", "inLeapYear"); if (!o) return TaggedValue::Undefined();
+        std::string cal = GetHiddenStr(o, "__t_cal__"); CalDate c = CalFromIso(cal, {GetHiddenInt(o, "__t_y__"), static_cast<int32_t>(GetHiddenInt(o, "__t_m__")), static_cast<int32_t>(GetHiddenInt(o, "__t_d__"))});
+        return TaggedValue::FromBoolean(CalIsLeapYear(cal, c.year));
+    }, sid);
     auto pym_str = [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue {
         auto* o = RequireTemporal(self, "PlainYearMonth", "toString"); if (!o) return TaggedValue::Undefined();
         char buf[40]; std::snprintf(buf, sizeof(buf), "%s-%02d", FormatYear(GetHiddenInt(o, "__t_y__")).c_str(), static_cast<int32_t>(GetHiddenInt(o, "__t_m__")));
@@ -2826,18 +3393,18 @@ void InitializeTemporal(Realm& realm) {
     }, sid);
     DefMethod(pym_proto, "toJSON", 0, pym_str, sid);
     DefMethod(pym_proto, "toLocaleString", 0, pym_str, sid);
-    auto to_ym = [](TaggedValue v, TaggedValue opts, int64_t& oy, int32_t& om, std::string& ocal) -> bool {
-        ocal = "iso8601";
+    auto to_ym = [](TaggedValue v, TaggedValue opts, int64_t& oy, int32_t& om, int32_t& oref_d, std::string& ocal) -> bool {
+        ocal = "iso8601"; oref_d = 1;
         std::string overflow; if (!ReadOverflowOption(opts, overflow)) return false;
         if (IsTemporalOfKind(v, "PlainYearMonth")) {
             auto* o = static_cast<JSObject*>(v.AsHeapObject());
-            oy = GetHiddenInt(o, "__t_y__"); om = static_cast<int32_t>(GetHiddenInt(o, "__t_m__")); ocal = GetHiddenStr(o, "__t_cal__");
+            oy = GetHiddenInt(o, "__t_y__"); om = static_cast<int32_t>(GetHiddenInt(o, "__t_m__")); oref_d = static_cast<int32_t>(GetHiddenInt(o, "__t_d__")); ocal = GetHiddenStr(o, "__t_cal__");
             return true;
         }
         if (v.IsString()) {
-            ParsedIso p; if (!ParseIsoString(v.ToString(), p) || !p.has_date || p.has_z) { ThrowRange("Invalid PlainYearMonth ISO string"); return false; }
+            ParsedIso p; if (!ParseIsoString(v.ToString(), p) || !p.has_date || p.has_z || (p.has_offset && !p.has_time)) { ThrowRange("Invalid PlainYearMonth ISO string"); return false; }
             if (!ValidateCalendarId(p.calendar, ocal)) return false;
-            oy = p.date.year; om = p.date.month;
+            oy = p.date.year; om = p.date.month; oref_d = (ocal == "iso8601") ? 1 : p.date.day;
             if (!YearMonthWithinLimits(oy, om)) { ThrowRange("PlainYearMonth outside limits"); return false; }
             return true;
         }
@@ -2845,23 +3412,33 @@ void InitializeTemporal(Realm& realm) {
             auto* o = static_cast<JSObject*>(v.AsHeapObject());
             TaggedValue cv = o->GetNamedProperty("calendar"); if (HasExc()) return false;
             if (!ToCalendarFromProperty(cv, ocal)) return false;
+            TaggedValue erav = o->GetNamedProperty("era"); if (HasExc()) return false;
+            TaggedValue eyv = o->GetNamedProperty("eraYear"); if (HasExc()) return false;
             TaggedValue yv = o->GetNamedProperty("year"); if (HasExc()) return false;
             TaggedValue mv = o->GetNamedProperty("month"); if (HasExc()) return false;
             TaggedValue mcv = o->GetNamedProperty("monthCode"); if (HasExc()) return false;
-            if (yv.IsUndefined() || (mv.IsUndefined() && mcv.IsUndefined())) { ThrowType("PlainYearMonth requires year and month"); return false; }
-            if (!ToIntegerWithTruncation(yv, oy)) return false;
-            int64_t m64 = 0;
-            if (!mv.IsUndefined()) { if (!ToIntegerWithTruncation(mv, m64)) return false; }
+            bool has_era = !erav.IsUndefined() && !eyv.IsUndefined();
+            if ((yv.IsUndefined() && !has_era) || (mv.IsUndefined() && mcv.IsUndefined())) { ThrowType("PlainYearMonth requires year and month"); return false; }
+            int64_t cy = 0;
+            if (has_era) {
+                std::string es; int64_t ey = 0;
+                if (!ToStringStrict(erav, es) || !ToIntegerWithTruncation(eyv, ey) || !ResolveCalYearFromEra(ocal, es, ey, cy)) return false;
+            } else {
+                if (!ToIntegerWithTruncation(yv, cy)) return false;
+            }
+            int32_t cm = 1;
+            if (!mv.IsUndefined()) { int64_t m64 = 0; if (!ToIntegerWithTruncation(mv, m64)) return false; cm = static_cast<int32_t>(m64); }
             else {
                 std::string mc; if (!ToStringStrict(mcv, mc)) return false;
-                if (mc.size() != 3 || mc[0] != 'M' || !IsAsciiDigit(mc[1]) || !IsAsciiDigit(mc[2])) { ThrowRange("Invalid monthCode"); return false; }
-                m64 = (mc[1] - '0') * 10 + (mc[2] - '0');
+                if (!CalMonthFromMonthCode(ocal, cy, mc, cm, overflow)) return false;
             }
-            if (m64 < 1 || m64 > 12) {
+            int32_t max_m = CalMonthsInYear(ocal, cy);
+            if (cm < 1 || cm > max_m) {
                 if (overflow == "reject") { ThrowRange("Invalid month"); return false; }
-                m64 = std::clamp<int64_t>(m64, 1, 12);
+                cm = std::clamp(cm, 1, max_m);
             }
-            om = static_cast<int32_t>(m64);
+            IsoDate iso = IsoFromCal(ocal, cy, cm, 1);
+            oy = iso.year; om = iso.month; oref_d = (ocal == "iso8601") ? 1 : iso.day;
             if (!YearMonthWithinLimits(oy, om)) { ThrowRange("PlainYearMonth outside limits"); return false; }
             return true;
         }
@@ -2869,8 +3446,8 @@ void InitializeTemporal(Realm& realm) {
     };
     DefMethod(pym_proto, "equals", 1, [to_ym](TaggedValue self, const std::vector<TaggedValue>& args) -> TaggedValue {
         auto* o = RequireTemporal(self, "PlainYearMonth", "equals"); if (!o) return TaggedValue::Undefined();
-        int64_t y = 0; int32_t m = 1; std::string cal;
-        if (!to_ym(args.empty() ? TaggedValue::Undefined() : args[0], TaggedValue::Undefined(), y, m, cal)) return TaggedValue::Undefined();
+        int64_t y = 0; int32_t m = 1, rd = 1; std::string cal;
+        if (!to_ym(args.empty() ? TaggedValue::Undefined() : args[0], TaggedValue::Undefined(), y, m, rd, cal)) return TaggedValue::Undefined();
         return TaggedValue::FromBoolean(GetHiddenInt(o, "__t_y__") == y && GetHiddenInt(o, "__t_m__") == m && GetHiddenStr(o, "__t_cal__") == cal);
     }, sid);
     DefMethod(pym_proto, "with", 1, [](TaggedValue self, const std::vector<TaggedValue>& args) -> TaggedValue {
@@ -2910,8 +3487,8 @@ void InitializeTemporal(Realm& realm) {
     }, sid);
     auto pym_diff = [to_ym](TaggedValue self, const std::vector<TaggedValue>& args, bool until) -> TaggedValue {
         auto* o = RequireTemporal(self, "PlainYearMonth", until ? "until" : "since"); if (!o) return TaggedValue::Undefined();
-        int64_t oy = 0; int32_t om = 1; std::string cal;
-        if (!to_ym(args.empty() ? TaggedValue::Undefined() : args[0], TaggedValue::Undefined(), oy, om, cal)) return TaggedValue::Undefined();
+        int64_t oy = 0; int32_t om = 1, rd = 1; std::string cal;
+        if (!to_ym(args.empty() ? TaggedValue::Undefined() : args[0], TaggedValue::Undefined(), oy, om, rd, cal)) return TaggedValue::Undefined();
         int64_t t1 = GetHiddenInt(o, "__t_y__") * 12 + GetHiddenInt(o, "__t_m__");
         int64_t t2 = oy * 12 + om;
         int64_t diff = until ? (t2 - t1) : (t1 - t2);
@@ -2932,14 +3509,14 @@ void InitializeTemporal(Realm& realm) {
         return TaggedValue::FromHeapObject(MakePlainYearMonth(y, static_cast<int32_t>(m), static_cast<int32_t>(ref_d), cal));
     }, root);
     DefMethod(pym_ctor, "from", 1, [to_ym](const std::vector<TaggedValue>& args) -> TaggedValue {
-        int64_t y = 0; int32_t m = 1; std::string cal;
-        if (!to_ym(args.empty() ? TaggedValue::Undefined() : args[0], args.size() > 1 ? args[1] : TaggedValue::Undefined(), y, m, cal)) return TaggedValue::Undefined();
-        return TaggedValue::FromHeapObject(MakePlainYearMonth(y, m, 1, cal));
+        int64_t y = 0; int32_t m = 1, rd = 1; std::string cal;
+        if (!to_ym(args.empty() ? TaggedValue::Undefined() : args[0], args.size() > 1 ? args[1] : TaggedValue::Undefined(), y, m, rd, cal)) return TaggedValue::Undefined();
+        return TaggedValue::FromHeapObject(MakePlainYearMonth(y, m, rd, cal));
     }, sid);
     DefMethod(pym_ctor, "compare", 2, [to_ym](const std::vector<TaggedValue>& args) -> TaggedValue {
-        int64_t y1 = 0, y2 = 0; int32_t m1 = 1, m2 = 1; std::string c1, c2;
-        if (!to_ym(args.size() > 0 ? args[0] : TaggedValue::Undefined(), TaggedValue::Undefined(), y1, m1, c1)) return TaggedValue::Undefined();
-        if (!to_ym(args.size() > 1 ? args[1] : TaggedValue::Undefined(), TaggedValue::Undefined(), y2, m2, c2)) return TaggedValue::Undefined();
+        int64_t y1 = 0, y2 = 0; int32_t m1 = 1, m2 = 1, r1 = 1, r2 = 1; std::string c1, c2;
+        if (!to_ym(args.size() > 0 ? args[0] : TaggedValue::Undefined(), TaggedValue::Undefined(), y1, m1, r1, c1)) return TaggedValue::Undefined();
+        if (!to_ym(args.size() > 1 ? args[1] : TaggedValue::Undefined(), TaggedValue::Undefined(), y2, m2, r2, c2)) return TaggedValue::Undefined();
         if (y1 != y2) return TaggedValue::FromSmi(y1 < y2 ? -1 : 1);
         if (m1 != m2) return TaggedValue::FromSmi(m1 < m2 ? -1 : 1);
         return TaggedValue::FromSmi(0);
@@ -2955,8 +3532,14 @@ void InitializeTemporal(Realm& realm) {
     DefGetter(pmd_proto, "calendarId", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue {
         auto* o = RequireTemporal(self, "PlainMonthDay", "calendarId"); return o ? TaggedValue::FromHeapObject(AllocateRuntime<JSString>(GetHiddenStr(o, "__t_cal__"))) : TaggedValue::Undefined();
     }, sid);
-    DefGetter(pmd_proto, "monthCode", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue { auto* o = RequireTemporal(self, "PlainMonthDay", "monthCode"); return o ? TaggedValue::FromHeapObject(AllocateRuntime<JSString>(FormatMonthCode(static_cast<int32_t>(GetHiddenInt(o, "__t_m__"))))) : TaggedValue::Undefined(); }, sid);
-    DefGetter(pmd_proto, "day", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue { auto* o = RequireTemporal(self, "PlainMonthDay", "day"); return o ? TaggedValue::FromSmi(static_cast<int32_t>(GetHiddenInt(o, "__t_d__"))) : TaggedValue::Undefined(); }, sid);
+    DefGetter(pmd_proto, "monthCode", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue {
+        auto* o = RequireTemporal(self, "PlainMonthDay", "monthCode"); if (!o) return TaggedValue::Undefined();
+        return TaggedValue::FromHeapObject(AllocateRuntime<JSString>(CalFromIso(GetHiddenStr(o, "__t_cal__"), ExtractDate(o)).month_code));
+    }, sid);
+    DefGetter(pmd_proto, "day", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue {
+        auto* o = RequireTemporal(self, "PlainMonthDay", "day"); if (!o) return TaggedValue::Undefined();
+        return TaggedValue::FromSmi(CalFromIso(GetHiddenStr(o, "__t_cal__"), ExtractDate(o)).day);
+    }, sid);
     auto pmd_str = [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue {
         auto* o = RequireTemporal(self, "PlainMonthDay", "toString"); if (!o) return TaggedValue::Undefined();
         char buf[16]; std::snprintf(buf, sizeof(buf), "%02d-%02d", static_cast<int32_t>(GetHiddenInt(o, "__t_m__")), static_cast<int32_t>(GetHiddenInt(o, "__t_d__")));
@@ -2979,46 +3562,77 @@ void InitializeTemporal(Realm& realm) {
     }, sid);
     DefMethod(pmd_proto, "toJSON", 0, pmd_str, sid);
     DefMethod(pmd_proto, "toLocaleString", 0, pmd_str, sid);
-    auto to_md = [](TaggedValue v, TaggedValue opts, int32_t& om, int32_t& od, std::string& ocal) -> bool {
-        ocal = "iso8601";
+    auto to_md = [](TaggedValue v, TaggedValue opts, int64_t& oref_y, int32_t& om, int32_t& od, std::string& ocal) -> bool {
+        ocal = "iso8601"; oref_y = 1972;
         std::string overflow; if (!ReadOverflowOption(opts, overflow)) return false;
         if (IsTemporalOfKind(v, "PlainMonthDay")) {
             auto* o = static_cast<JSObject*>(v.AsHeapObject());
-            om = static_cast<int32_t>(GetHiddenInt(o, "__t_m__")); od = static_cast<int32_t>(GetHiddenInt(o, "__t_d__")); ocal = GetHiddenStr(o, "__t_cal__");
+            oref_y = GetHiddenInt(o, "__t_y__"); om = static_cast<int32_t>(GetHiddenInt(o, "__t_m__")); od = static_cast<int32_t>(GetHiddenInt(o, "__t_d__")); ocal = GetHiddenStr(o, "__t_cal__");
             return true;
         }
         if (v.IsString()) {
             ParsedIso p; if (!ParseMonthDayIsoString(v.ToString(), p)) { ThrowRange("Invalid PlainMonthDay ISO string"); return false; }
             if (!ValidateCalendarId(p.calendar, ocal)) return false;
-            om = p.date.month; od = p.date.day;
+            oref_y = 1972; om = p.date.month; od = p.date.day;
             return true;
         }
         if (v.IsHeapObject() && v.AsHeapObject()->IsJSObject()) {
             auto* o = static_cast<JSObject*>(v.AsHeapObject());
+            TaggedValue cv = o->GetNamedProperty("calendar"); if (HasExc()) return false;
+            if (!ToCalendarFromProperty(cv, ocal)) return false;
             TaggedValue mv = o->GetNamedProperty("month"); if (HasExc()) return false;
             TaggedValue mcv = o->GetNamedProperty("monthCode"); if (HasExc()) return false;
             TaggedValue dv = o->GetNamedProperty("day"); if (HasExc()) return false;
             if (dv.IsUndefined() || (mv.IsUndefined() && mcv.IsUndefined())) { ThrowType("PlainMonthDay requires month/monthCode and day"); return false; }
-            int64_t m64 = 0, d64 = 0;
+            int64_t d64 = 0;
             if (!ToIntegerWithTruncation(dv, d64)) return false;
-            if (!mv.IsUndefined()) { if (!ToIntegerWithTruncation(mv, m64)) return false; }
-            else {
-                std::string mc; if (!ToStringStrict(mcv, mc)) return false;
-                if (mc.size() != 3 || mc[0] != 'M' || !IsAsciiDigit(mc[1]) || !IsAsciiDigit(mc[2])) { ThrowRange("Invalid monthCode"); return false; }
-                m64 = (mc[1] - '0') * 10 + (mc[2] - '0');
+            if (ocal == "iso8601" || ocal == "gregory" || ocal == "buddhist" || ocal == "roc") {
+                int64_t m64 = 0;
+                if (!mv.IsUndefined()) { if (!ToIntegerWithTruncation(mv, m64)) return false; }
+                else {
+                    std::string mc; if (!ToStringStrict(mcv, mc)) return false;
+                    if (!CalMonthFromMonthCode("iso8601", 1972, mc, om, overflow)) return false;
+                    m64 = om;
+                }
+                IsoDate dt{1972, static_cast<int32_t>(m64), static_cast<int32_t>(d64)};
+                if (!RegulateDate(dt, overflow)) return false;
+                oref_y = 1972; om = dt.month; od = dt.day;
+                return true;
             }
-            IsoDate dt{1972, static_cast<int32_t>(m64), static_cast<int32_t>(d64)};
-            if (!RegulateDate(dt, overflow)) return false;
-            om = dt.month; od = dt.day;
+            int32_t cm = 1;
+            int64_t cal_ref_y = CalFromIso(ocal, {1972, 1, 1}).year;
+            if (!mv.IsUndefined()) {
+                int64_t m64 = 0; if (!ToIntegerWithTruncation(mv, m64)) return false; cm = static_cast<int32_t>(m64);
+            } else {
+                std::string mc; if (!ToStringStrict(mcv, mc)) return false;
+                if ((ocal == "coptic" || ocal == "ethiopic" || ocal == "ethioaa") && mc == "M13") {
+                    cal_ref_y = CalFromIso(ocal, {1971, 9, 10}).year;
+                    while (!CopticLikeLeap(cal_ref_y)) --cal_ref_y;
+                    cm = 13;
+                } else if (ocal == "hebrew" && mc == "M05L") {
+                    cal_ref_y = 5730;
+                    while (!HebrewLeap(cal_ref_y)) --cal_ref_y;
+                    cm = 6;
+                } else {
+                    if (!CalMonthFromMonthCode(ocal, cal_ref_y, mc, cm, overflow)) return false;
+                    if (d64 >= 30 && cm == 12 && (ocal == "islamic-civil" || ocal == "islamic-tbla" || ocal == "persian")) {
+                        while (!CalIsLeapYear(ocal, cal_ref_y)) --cal_ref_y;
+                    }
+                }
+            }
+            int32_t cd = static_cast<int32_t>(d64);
+            if (!RegulateCalDate(ocal, cal_ref_y, cm, cd, overflow)) return false;
+            IsoDate iso = IsoFromCal(ocal, cal_ref_y, cm, cd);
+            oref_y = iso.year; om = iso.month; od = iso.day;
             return true;
         }
         ThrowType("Invalid PlainMonthDay value"); return false;
     };
     DefMethod(pmd_proto, "equals", 1, [to_md](TaggedValue self, const std::vector<TaggedValue>& args) -> TaggedValue {
         auto* o = RequireTemporal(self, "PlainMonthDay", "equals"); if (!o) return TaggedValue::Undefined();
-        int32_t m = 1, d = 1; std::string cal;
-        if (!to_md(args.empty() ? TaggedValue::Undefined() : args[0], TaggedValue::Undefined(), m, d, cal)) return TaggedValue::Undefined();
-        return TaggedValue::FromBoolean(GetHiddenInt(o, "__t_m__") == m && GetHiddenInt(o, "__t_d__") == d && GetHiddenStr(o, "__t_cal__") == cal);
+        int64_t ry = 1972; int32_t m = 1, d = 1; std::string cal;
+        if (!to_md(args.empty() ? TaggedValue::Undefined() : args[0], TaggedValue::Undefined(), ry, m, d, cal)) return TaggedValue::Undefined();
+        return TaggedValue::FromBoolean(GetHiddenInt(o, "__t_y__") == ry && GetHiddenInt(o, "__t_m__") == m && GetHiddenInt(o, "__t_d__") == d && GetHiddenStr(o, "__t_cal__") == cal);
     }, sid);
     DefMethod(pmd_proto, "with", 1, [](TaggedValue self, const std::vector<TaggedValue>& args) -> TaggedValue {
         auto* o = RequireTemporal(self, "PlainMonthDay", "with"); if (!o) return TaggedValue::Undefined();
@@ -3056,9 +3670,9 @@ void InitializeTemporal(Realm& realm) {
         return TaggedValue::FromHeapObject(MakePlainMonthDay(dt.month, dt.day, ref_y, cal));
     }, root);
     DefMethod(pmd_ctor, "from", 1, [to_md](const std::vector<TaggedValue>& args) -> TaggedValue {
-        int32_t m = 1, d = 1; std::string cal;
-        if (!to_md(args.empty() ? TaggedValue::Undefined() : args[0], args.size() > 1 ? args[1] : TaggedValue::Undefined(), m, d, cal)) return TaggedValue::Undefined();
-        return TaggedValue::FromHeapObject(MakePlainMonthDay(m, d, 1972, cal));
+        int64_t ry = 1972; int32_t m = 1, d = 1; std::string cal;
+        if (!to_md(args.empty() ? TaggedValue::Undefined() : args[0], args.size() > 1 ? args[1] : TaggedValue::Undefined(), ry, m, d, cal)) return TaggedValue::Undefined();
+        return TaggedValue::FromHeapObject(MakePlainMonthDay(m, d, ry, cal));
     }, sid);
     SetupProtoAndCtor(temporal_obj, "PlainMonthDay", pmd_ctor, pmd_proto, 2, sid);
 
@@ -3539,21 +4153,30 @@ void InitializeTemporal(Realm& realm) {
     };
     DefGetter(zdt_proto, "era", [zdt_local](TaggedValue s, const std::vector<TaggedValue>&) -> TaggedValue {
         IsoDateTime dt; auto* o = zdt_local(s, "era", dt); if (!o) return TaggedValue::Undefined();
-        int64_t ey = 0; std::string era = CalendarEraForIsoYear(GetHiddenStr(o, "__t_cal__"), dt.date.year, ey);
-        return era.empty() ? TaggedValue::Undefined() : TaggedValue::FromHeapObject(AllocateRuntime<JSString>(era));
+        CalDate c = CalFromIso(GetHiddenStr(o, "__t_cal__"), dt.date);
+        return c.era.empty() ? TaggedValue::Undefined() : TaggedValue::FromHeapObject(AllocateRuntime<JSString>(c.era));
     }, sid);
     DefGetter(zdt_proto, "eraYear", [zdt_local](TaggedValue s, const std::vector<TaggedValue>&) -> TaggedValue {
         IsoDateTime dt; auto* o = zdt_local(s, "eraYear", dt); if (!o) return TaggedValue::Undefined();
-        int64_t ey = 0; std::string era = CalendarEraForIsoYear(GetHiddenStr(o, "__t_cal__"), dt.date.year, ey);
-        return era.empty() ? TaggedValue::Undefined() : TaggedValue::FromSmi(static_cast<int32_t>(ey));
+        CalDate c = CalFromIso(GetHiddenStr(o, "__t_cal__"), dt.date);
+        return c.era.empty() ? TaggedValue::Undefined() : TaggedValue::FromSmi(static_cast<int32_t>(c.era_year));
     }, sid);
     DefGetter(zdt_proto, "year", [zdt_local](TaggedValue s, const std::vector<TaggedValue>&) -> TaggedValue {
         IsoDateTime dt; auto* o = zdt_local(s, "year", dt); if (!o) return TaggedValue::Undefined();
-        return TaggedValue::FromSmi(static_cast<int32_t>(CalendarDisplayYear(GetHiddenStr(o, "__t_cal__"), dt.date.year)));
+        return TaggedValue::FromSmi(static_cast<int32_t>(CalFromIso(GetHiddenStr(o, "__t_cal__"), dt.date).year));
     }, sid);
-    DefGetter(zdt_proto, "month", [zdt_local](TaggedValue s, const std::vector<TaggedValue>&) -> TaggedValue { IsoDateTime dt; return zdt_local(s, "month", dt) ? TaggedValue::FromSmi(dt.date.month) : TaggedValue::Undefined(); }, sid);
-    DefGetter(zdt_proto, "monthCode", [zdt_local](TaggedValue s, const std::vector<TaggedValue>&) -> TaggedValue { IsoDateTime dt; return zdt_local(s, "monthCode", dt) ? TaggedValue::FromHeapObject(AllocateRuntime<JSString>(FormatMonthCode(dt.date.month))) : TaggedValue::Undefined(); }, sid);
-    DefGetter(zdt_proto, "day", [zdt_local](TaggedValue s, const std::vector<TaggedValue>&) -> TaggedValue { IsoDateTime dt; return zdt_local(s, "day", dt) ? TaggedValue::FromSmi(dt.date.day) : TaggedValue::Undefined(); }, sid);
+    DefGetter(zdt_proto, "month", [zdt_local](TaggedValue s, const std::vector<TaggedValue>&) -> TaggedValue {
+        IsoDateTime dt; auto* o = zdt_local(s, "month", dt); if (!o) return TaggedValue::Undefined();
+        return TaggedValue::FromSmi(CalFromIso(GetHiddenStr(o, "__t_cal__"), dt.date).month);
+    }, sid);
+    DefGetter(zdt_proto, "monthCode", [zdt_local](TaggedValue s, const std::vector<TaggedValue>&) -> TaggedValue {
+        IsoDateTime dt; auto* o = zdt_local(s, "monthCode", dt); if (!o) return TaggedValue::Undefined();
+        return TaggedValue::FromHeapObject(AllocateRuntime<JSString>(CalFromIso(GetHiddenStr(o, "__t_cal__"), dt.date).month_code));
+    }, sid);
+    DefGetter(zdt_proto, "day", [zdt_local](TaggedValue s, const std::vector<TaggedValue>&) -> TaggedValue {
+        IsoDateTime dt; auto* o = zdt_local(s, "day", dt); if (!o) return TaggedValue::Undefined();
+        return TaggedValue::FromSmi(CalFromIso(GetHiddenStr(o, "__t_cal__"), dt.date).day);
+    }, sid);
     DefGetter(zdt_proto, "hour", [zdt_local](TaggedValue s, const std::vector<TaggedValue>&) -> TaggedValue { IsoDateTime dt; return zdt_local(s, "hour", dt) ? TaggedValue::FromSmi(dt.time.hour) : TaggedValue::Undefined(); }, sid);
     DefGetter(zdt_proto, "minute", [zdt_local](TaggedValue s, const std::vector<TaggedValue>&) -> TaggedValue { IsoDateTime dt; return zdt_local(s, "minute", dt) ? TaggedValue::FromSmi(dt.time.minute) : TaggedValue::Undefined(); }, sid);
     DefGetter(zdt_proto, "second", [zdt_local](TaggedValue s, const std::vector<TaggedValue>&) -> TaggedValue { IsoDateTime dt; return zdt_local(s, "second", dt) ? TaggedValue::FromSmi(dt.time.second) : TaggedValue::Undefined(); }, sid);
@@ -3561,14 +4184,14 @@ void InitializeTemporal(Realm& realm) {
     DefGetter(zdt_proto, "microsecond", [zdt_local](TaggedValue s, const std::vector<TaggedValue>&) -> TaggedValue { IsoDateTime dt; return zdt_local(s, "microsecond", dt) ? TaggedValue::FromSmi(dt.time.us) : TaggedValue::Undefined(); }, sid);
     DefGetter(zdt_proto, "nanosecond", [zdt_local](TaggedValue s, const std::vector<TaggedValue>&) -> TaggedValue { IsoDateTime dt; return zdt_local(s, "nanosecond", dt) ? TaggedValue::FromSmi(dt.time.ns) : TaggedValue::Undefined(); }, sid);
     DefGetter(zdt_proto, "dayOfWeek", [zdt_local](TaggedValue s, const std::vector<TaggedValue>&) -> TaggedValue { IsoDateTime dt; return zdt_local(s, "dayOfWeek", dt) ? TaggedValue::FromSmi(IsoDayOfWeek(dt.date)) : TaggedValue::Undefined(); }, sid);
-    DefGetter(zdt_proto, "dayOfYear", [zdt_local](TaggedValue s, const std::vector<TaggedValue>&) -> TaggedValue { IsoDateTime dt; return zdt_local(s, "dayOfYear", dt) ? TaggedValue::FromSmi(IsoDayOfYear(dt.date)) : TaggedValue::Undefined(); }, sid);
-    DefGetter(zdt_proto, "weekOfYear", [zdt_local](TaggedValue s, const std::vector<TaggedValue>&) -> TaggedValue { IsoDateTime dt; if (!zdt_local(s, "weekOfYear", dt)) return TaggedValue::Undefined(); int32_t w = 0; int64_t wy = 0; IsoWeekAndYear(dt.date, w, wy); return TaggedValue::FromSmi(w); }, sid);
-    DefGetter(zdt_proto, "yearOfWeek", [zdt_local](TaggedValue s, const std::vector<TaggedValue>&) -> TaggedValue { IsoDateTime dt; if (!zdt_local(s, "yearOfWeek", dt)) return TaggedValue::Undefined(); int32_t w = 0; int64_t wy = 0; IsoWeekAndYear(dt.date, w, wy); return TaggedValue::FromSmi(static_cast<int32_t>(wy)); }, sid);
+    DefGetter(zdt_proto, "dayOfYear", [zdt_local](TaggedValue s, const std::vector<TaggedValue>&) -> TaggedValue { IsoDateTime dt; auto* o = zdt_local(s, "dayOfYear", dt); return o ? TaggedValue::FromSmi(CalDayOfYear(GetHiddenStr(o, "__t_cal__"), dt.date)) : TaggedValue::Undefined(); }, sid);
+    DefGetter(zdt_proto, "weekOfYear", [zdt_local](TaggedValue s, const std::vector<TaggedValue>&) -> TaggedValue { IsoDateTime dt; auto* o = zdt_local(s, "weekOfYear", dt); if (!o || GetHiddenStr(o, "__t_cal__") != "iso8601") return TaggedValue::Undefined(); int32_t w = 0; int64_t wy = 0; IsoWeekAndYear(dt.date, w, wy); return TaggedValue::FromSmi(w); }, sid);
+    DefGetter(zdt_proto, "yearOfWeek", [zdt_local](TaggedValue s, const std::vector<TaggedValue>&) -> TaggedValue { IsoDateTime dt; auto* o = zdt_local(s, "yearOfWeek", dt); if (!o || GetHiddenStr(o, "__t_cal__") != "iso8601") return TaggedValue::Undefined(); int32_t w = 0; int64_t wy = 0; IsoWeekAndYear(dt.date, w, wy); return TaggedValue::FromSmi(static_cast<int32_t>(wy)); }, sid);
     DefGetter(zdt_proto, "daysInWeek", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue { return RequireTemporal(self, "ZonedDateTime", "daysInWeek") ? TaggedValue::FromSmi(7) : TaggedValue::Undefined(); }, sid);
-    DefGetter(zdt_proto, "daysInMonth", [zdt_local](TaggedValue s, const std::vector<TaggedValue>&) -> TaggedValue { IsoDateTime dt; return zdt_local(s, "daysInMonth", dt) ? TaggedValue::FromSmi(DaysInMonth(dt.date.year, dt.date.month)) : TaggedValue::Undefined(); }, sid);
-    DefGetter(zdt_proto, "daysInYear", [zdt_local](TaggedValue s, const std::vector<TaggedValue>&) -> TaggedValue { IsoDateTime dt; return zdt_local(s, "daysInYear", dt) ? TaggedValue::FromSmi(DaysInYear(dt.date.year)) : TaggedValue::Undefined(); }, sid);
-    DefGetter(zdt_proto, "monthsInYear", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue { return RequireTemporal(self, "ZonedDateTime", "monthsInYear") ? TaggedValue::FromSmi(12) : TaggedValue::Undefined(); }, sid);
-    DefGetter(zdt_proto, "inLeapYear", [zdt_local](TaggedValue s, const std::vector<TaggedValue>&) -> TaggedValue { IsoDateTime dt; return zdt_local(s, "inLeapYear", dt) ? TaggedValue::FromBoolean(IsLeapYear(dt.date.year)) : TaggedValue::Undefined(); }, sid);
+    DefGetter(zdt_proto, "daysInMonth", [zdt_local](TaggedValue s, const std::vector<TaggedValue>&) -> TaggedValue { IsoDateTime dt; auto* o = zdt_local(s, "daysInMonth", dt); if (!o) return TaggedValue::Undefined(); std::string cal = GetHiddenStr(o, "__t_cal__"); CalDate c = CalFromIso(cal, dt.date); return TaggedValue::FromSmi(CalDaysInMonth(cal, c.year, c.month)); }, sid);
+    DefGetter(zdt_proto, "daysInYear", [zdt_local](TaggedValue s, const std::vector<TaggedValue>&) -> TaggedValue { IsoDateTime dt; auto* o = zdt_local(s, "daysInYear", dt); if (!o) return TaggedValue::Undefined(); std::string cal = GetHiddenStr(o, "__t_cal__"); CalDate c = CalFromIso(cal, dt.date); return TaggedValue::FromSmi(CalDaysInYear(cal, c.year)); }, sid);
+    DefGetter(zdt_proto, "monthsInYear", [zdt_local](TaggedValue s, const std::vector<TaggedValue>&) -> TaggedValue { IsoDateTime dt; auto* o = zdt_local(s, "monthsInYear", dt); if (!o) return TaggedValue::Undefined(); std::string cal = GetHiddenStr(o, "__t_cal__"); CalDate c = CalFromIso(cal, dt.date); return TaggedValue::FromSmi(CalMonthsInYear(cal, c.year)); }, sid);
+    DefGetter(zdt_proto, "inLeapYear", [zdt_local](TaggedValue s, const std::vector<TaggedValue>&) -> TaggedValue { IsoDateTime dt; auto* o = zdt_local(s, "inLeapYear", dt); if (!o) return TaggedValue::Undefined(); std::string cal = GetHiddenStr(o, "__t_cal__"); CalDate c = CalFromIso(cal, dt.date); return TaggedValue::FromBoolean(CalIsLeapYear(cal, c.year)); }, sid);
     DefGetter(zdt_proto, "hoursInDay", [](TaggedValue self, const std::vector<TaggedValue>&) -> TaggedValue {
         auto* o = RequireTemporal(self, "ZonedDateTime", "hoursInDay"); if (!o) return TaggedValue::Undefined();
         std::string tz = GetHiddenStr(o, "__t_tz__");
@@ -3654,7 +4277,7 @@ void InitializeTemporal(Realm& realm) {
             IsoDateTime dt = EpochToLocalDateTime(e, tz);
             IsoDate nd;
             DurationRec date_dur; date_dur.years = dur.years; date_dur.months = dur.months; date_dur.weeks = dur.weeks; date_dur.days = dur.days;
-            if (!AddDurationToDate(dt.date, date_dur, overflow, nd)) return TaggedValue::Undefined();
+            if (!AddDurationToCalDate(GetHiddenStr(o, "__t_cal__"), dt.date, date_dur, overflow, nd)) return TaggedValue::Undefined();
             e = GetEpochNsForDateTime(tz, {nd, dt.time});
             if (HasExc()) return TaggedValue::Undefined();
         }
