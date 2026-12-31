@@ -26,7 +26,9 @@ bool IsInt32Value(Node* node, std::unordered_set<Node*>& visiting) {
             result = true;
             break;
         case NodeOp::Int32Add:
+        case NodeOp::Int32AddWrap:
         case NodeOp::Int32Sub:
+        case NodeOp::Int32SubWrap:
         case NodeOp::Int32Mul:
         case NodeOp::Int32Div:
         case NodeOp::Int32Mod:
@@ -110,6 +112,10 @@ bool OptimizingJIT::CanCompile(const BytecodeArray& bytecode) {
 
             case Opcode::Negate:
             case Opcode::BitwiseNot:
+            case Opcode::ToNumeric:
+            case Opcode::ToNumber:
+            case Opcode::Inc:
+            case Opcode::Dec:
                 break;
 
             case Opcode::Add:
@@ -264,9 +270,101 @@ std::unique_ptr<ExecutableMemory> OptimizingJIT::Compile(const BytecodeArray& by
         return -(56 + static_cast<int32_t>((id + 1) * 8));
     };
 
+    // Persistent GPR register allocator (R11 reserved for TestSmiAndBranchIfNot scratch;
+    // RBX = args*, R12 = arg_count, RAX/RCX/RDX = op scratch).
+    // Tier 2 makes zero C++ calls so all 8 registers remain live across the entire function.
+    static constexpr X86Reg kRegPool[] = {
+        X86Reg::R13, X86Reg::R14, X86Reg::R15,
+        X86Reg::RSI, X86Reg::RDI,
+        X86Reg::R8,  X86Reg::R9,  X86Reg::R10
+    };
+    std::unordered_map<const Node*, X86Reg> node_reg;
+    size_t next_reg = 0;
+    auto AssignReg = [&](const Node* n) {
+        if (!n || n->IsDead() || n->Op() == NodeOp::ConstantInt32 || node_reg.contains(n)) return;
+        if (next_reg < sizeof(kRegPool) / sizeof(kRegPool[0])) {
+            node_reg[n] = kRegPool[next_reg++];
+        }
+    };
+    auto HasReg = [&](const Node* n) -> bool {
+        return node_reg.contains(n);
+    };
+    auto GetReg = [&](const Node* n) -> X86Reg {
+        return node_reg.at(n);
+    };
+    auto LoadInto = [&](X86Reg dst, const Node* n) {
+        if (n->Op() == NodeOp::ConstantInt32) {
+            masm.MovRegImm32(dst, static_cast<uint32_t>(n->IntValue()));
+        } else if (HasReg(n)) {
+            X86Reg r = GetReg(n);
+            if (r != dst) masm.MovRegReg32(dst, r);
+        } else {
+            masm.MovMemToReg(dst, X86Reg::RBP, GetNodeOffset(n->Id()));
+        }
+    };
+    auto StoreResult = [&](const Node* n, X86Reg src) {
+        if (HasReg(n)) {
+            X86Reg r = GetReg(n);
+            if (r != src) masm.MovRegReg32(r, src);
+        } else {
+            masm.MovRegToMem(X86Reg::RBP, GetNodeOffset(n->Id()), src);
+        }
+    };
+    auto LoadRhsOrReg = [&](const Node* rhs, X86Reg avoid) -> X86Reg {
+        if (HasReg(rhs)) {
+            X86Reg r = GetReg(rhs);
+            if (r != avoid) return r;
+        }
+        X86Reg tmp = (avoid == X86Reg::RCX) ? X86Reg::RDX : X86Reg::RCX;
+        LoadInto(tmp, rhs);
+        return tmp;
+    };
+
+    // Pre-assign registers to Parameters and live loop Phis first for maximum loop throughput.
+    for (const auto& n : graph->Nodes()) {
+        if (n->Op() == NodeOp::Parameter && !n->IsDead()) AssignReg(n.get());
+    }
+    for (const auto& n : graph->Nodes()) {
+        if (n->Op() == NodeOp::Phi && !n->IsDead()) AssignReg(n.get());
+    }
+    for (const auto& n : graph->Nodes()) {
+        Node* np = n.get();
+        if (np->IsDead() || !np->IsValue()) continue;
+        if (np->Op() == NodeOp::Int32Add || np->Op() == NodeOp::Int32AddWrap ||
+            np->Op() == NodeOp::Int32Sub || np->Op() == NodeOp::Int32SubWrap ||
+            np->Op() == NodeOp::Int32And || np->Op() == NodeOp::Int32Or ||
+            np->Op() == NodeOp::Int32Xor || np->Op() == NodeOp::Int32Mul ||
+            np->Op() == NodeOp::Int32ShiftLeft || np->Op() == NodeOp::Int32ShiftRight) {
+            AssignReg(np);
+        }
+    }
+
     JITLabel deopt_bailout_label;
     JITLabel loop_header_label;
     JITLabel loop_exit_label;
+
+    auto InvertCond = [](Condition c) -> Condition {
+        switch (c) {
+            case Condition::Less:           return Condition::GreaterOrEqual;
+            case Condition::LessOrEqual:    return Condition::Greater;
+            case Condition::Greater:        return Condition::LessOrEqual;
+            case Condition::GreaterOrEqual: return Condition::Less;
+            case Condition::Equal:          return Condition::NotEqual;
+            case Condition::NotEqual:       return Condition::Equal;
+            default:                        return c;
+        }
+    };
+    auto CmpOpToCond = [](NodeOp op, Condition& out) -> bool {
+        switch (op) {
+            case NodeOp::Int32CmpLess:         out = Condition::Less; return true;
+            case NodeOp::Int32CmpLessEqual:    out = Condition::LessOrEqual; return true;
+            case NodeOp::Int32CmpGreater:      out = Condition::Greater; return true;
+            case NodeOp::Int32CmpGreaterEqual: out = Condition::GreaterOrEqual; return true;
+            case NodeOp::Int32CmpEqual:        out = Condition::Equal; return true;
+            case NodeOp::Int32CmpNotEqual:     out = Condition::NotEqual; return true;
+            default: return false;
+        }
+    };
 
     // Helper to emit native machine code for an individual Sea-of-Nodes SSA node
     auto EmitNode = [&](Node* node) {
@@ -296,13 +394,12 @@ std::unique_ptr<ExecutableMemory> OptimizingJIT::Compile(const BytecodeArray& by
                 masm.TestSmiAndBranchIfNot(X86Reg::RAX, deopt_bailout_label);
                 // Extract unboxed 32-bit payload
                 masm.MovRegReg32(X86Reg::RAX, X86Reg::RAX);
-                masm.MovRegToMem(X86Reg::RBP, GetNodeOffset(node->Id()), X86Reg::RAX);
+                StoreResult(node, X86Reg::RAX);
                 break;
             }
 
             case NodeOp::ConstantInt32: {
-                masm.MovRegImm32(X86Reg::RAX, static_cast<uint32_t>(node->IntValue()));
-                masm.MovRegToMem(X86Reg::RBP, GetNodeOffset(node->Id()), X86Reg::RAX);
+                // Emitted inline as immediates by consumers; materialize only if spilled.
                 break;
             }
 
@@ -343,45 +440,65 @@ std::unique_ptr<ExecutableMemory> OptimizingJIT::Compile(const BytecodeArray& by
                 break;
             }
 
-            case NodeOp::Int32Add: {
-                masm.MovMemToReg(X86Reg::RAX, X86Reg::RBP, GetNodeOffset(node->Input(0)->Id()));
-                masm.MovMemToReg(X86Reg::RCX, X86Reg::RBP, GetNodeOffset(node->Input(1)->Id()));
-                masm.AddRegReg32(X86Reg::RAX, X86Reg::RCX);
-                masm.Jcc(Condition::Overflow, deopt_bailout_label);
-                masm.MovRegToMem(X86Reg::RBP, GetNodeOffset(node->Id()), X86Reg::RAX);
+            case NodeOp::Int32Add:
+            case NodeOp::Int32AddWrap: {
+                const bool wrap = (node->Op() == NodeOp::Int32AddWrap);
+                Node* lhs = node->Input(0);
+                Node* rhs = node->Input(1);
+                X86Reg dst = HasReg(node) ? GetReg(node) : X86Reg::RAX;
+                LoadInto(dst, lhs);
+                if (rhs->Op() == NodeOp::ConstantInt32) {
+                    masm.AddRegImm32(dst, static_cast<int32_t>(rhs->IntValue()));
+                } else {
+                    X86Reg r_rhs = LoadRhsOrReg(rhs, dst);
+                    masm.AddRegReg32(dst, r_rhs);
+                }
+                if (!wrap) masm.Jcc(Condition::Overflow, deopt_bailout_label);
+                if (!HasReg(node)) masm.MovRegToMem(X86Reg::RBP, GetNodeOffset(node->Id()), dst);
                 break;
             }
 
-            case NodeOp::Int32Sub: {
-                masm.MovMemToReg(X86Reg::RAX, X86Reg::RBP, GetNodeOffset(node->Input(0)->Id()));
-                masm.MovMemToReg(X86Reg::RCX, X86Reg::RBP, GetNodeOffset(node->Input(1)->Id()));
-                masm.SubRegReg32(X86Reg::RAX, X86Reg::RCX);
-                masm.Jcc(Condition::Overflow, deopt_bailout_label);
-                masm.MovRegToMem(X86Reg::RBP, GetNodeOffset(node->Id()), X86Reg::RAX);
+            case NodeOp::Int32Sub:
+            case NodeOp::Int32SubWrap: {
+                const bool wrap = (node->Op() == NodeOp::Int32SubWrap);
+                Node* lhs = node->Input(0);
+                Node* rhs = node->Input(1);
+                X86Reg dst = HasReg(node) ? GetReg(node) : X86Reg::RAX;
+                LoadInto(dst, lhs);
+                if (rhs->Op() == NodeOp::ConstantInt32) {
+                    masm.SubRegImm32(dst, static_cast<int32_t>(rhs->IntValue()));
+                } else {
+                    X86Reg r_rhs = LoadRhsOrReg(rhs, dst);
+                    masm.SubRegReg32(dst, r_rhs);
+                }
+                if (!wrap) masm.Jcc(Condition::Overflow, deopt_bailout_label);
+                if (!HasReg(node)) masm.MovRegToMem(X86Reg::RBP, GetNodeOffset(node->Id()), dst);
                 break;
             }
 
             case NodeOp::Int32Mul: {
-                masm.MovMemToReg(X86Reg::RAX, X86Reg::RBP, GetNodeOffset(node->Input(0)->Id()));
-                masm.MovMemToReg(X86Reg::RCX, X86Reg::RBP, GetNodeOffset(node->Input(1)->Id()));
-                masm.ImulRegReg32(X86Reg::RAX, X86Reg::RCX);
+                Node* lhs = node->Input(0);
+                Node* rhs = node->Input(1);
+                LoadInto(X86Reg::RAX, lhs);
+                X86Reg r_rhs = LoadRhsOrReg(rhs, X86Reg::RAX);
+                masm.ImulRegReg32(X86Reg::RAX, r_rhs);
                 masm.Jcc(Condition::Overflow, deopt_bailout_label);
                 // In ECMAScript, 0 * negative produces -0.0, which cannot be represented as Smi
                 masm.CmpRegImm32(X86Reg::RAX, 0);
                 JITLabel not_zero_mul;
                 masm.Jcc(Condition::NotEqual, not_zero_mul);
-                masm.MovMemToReg(X86Reg::RDX, X86Reg::RBP, GetNodeOffset(node->Input(0)->Id()));
-                masm.OrRegReg32(X86Reg::RDX, X86Reg::RCX);
+                LoadInto(X86Reg::RDX, lhs);
+                masm.OrRegReg32(X86Reg::RDX, r_rhs);
                 masm.CmpRegImm32(X86Reg::RDX, 0);
                 masm.Jcc(Condition::Less, deopt_bailout_label);
                 masm.Bind(not_zero_mul);
-                masm.MovRegToMem(X86Reg::RBP, GetNodeOffset(node->Id()), X86Reg::RAX);
+                StoreResult(node, X86Reg::RAX);
                 break;
             }
 
             case NodeOp::Int32Div: {
-                masm.MovMemToReg(X86Reg::RAX, X86Reg::RBP, GetNodeOffset(node->Input(0)->Id()));
-                masm.MovMemToReg(X86Reg::RCX, X86Reg::RBP, GetNodeOffset(node->Input(1)->Id()));
+                LoadInto(X86Reg::RAX, node->Input(0));
+                LoadInto(X86Reg::RCX, node->Input(1));
                 masm.CmpRegImm32(X86Reg::RCX, 0);
                 masm.Jcc(Condition::Equal, deopt_bailout_label);
                 masm.CmpRegImm32(X86Reg::RCX, -1);
@@ -394,13 +511,13 @@ std::unique_ptr<ExecutableMemory> OptimizingJIT::Compile(const BytecodeArray& by
                 masm.IdivReg32(X86Reg::RCX);
                 masm.CmpRegImm32(X86Reg::RDX, 0);
                 masm.Jcc(Condition::NotEqual, deopt_bailout_label);
-                masm.MovRegToMem(X86Reg::RBP, GetNodeOffset(node->Id()), X86Reg::RAX);
+                StoreResult(node, X86Reg::RAX);
                 break;
             }
 
             case NodeOp::Int32Mod: {
-                masm.MovMemToReg(X86Reg::RAX, X86Reg::RBP, GetNodeOffset(node->Input(0)->Id()));
-                masm.MovMemToReg(X86Reg::RCX, X86Reg::RBP, GetNodeOffset(node->Input(1)->Id()));
+                LoadInto(X86Reg::RAX, node->Input(0));
+                LoadInto(X86Reg::RCX, node->Input(1));
                 masm.CmpRegImm32(X86Reg::RCX, 0);
                 masm.Jcc(Condition::Equal, deopt_bailout_label);
                 // x86 idiv faults for INT32_MIN % -1. Deopt to the
@@ -413,170 +530,142 @@ std::unique_ptr<ExecutableMemory> OptimizingJIT::Compile(const BytecodeArray& by
                 masm.Bind(safe_mod);
                 masm.Cdq();
                 masm.IdivReg32(X86Reg::RCX);
-                masm.MovRegToMem(X86Reg::RBP, GetNodeOffset(node->Id()), X86Reg::RDX);
+                StoreResult(node, X86Reg::RDX);
                 break;
             }
 
             case NodeOp::Int32And: {
-                masm.MovMemToReg(X86Reg::RAX, X86Reg::RBP, GetNodeOffset(node->Input(0)->Id()));
-                masm.MovMemToReg(X86Reg::RCX, X86Reg::RBP, GetNodeOffset(node->Input(1)->Id()));
-                masm.AndRegReg32(X86Reg::RAX, X86Reg::RCX);
-                masm.MovRegToMem(X86Reg::RBP, GetNodeOffset(node->Id()), X86Reg::RAX);
+                Node* lhs = node->Input(0);
+                Node* rhs = node->Input(1);
+                X86Reg dst = HasReg(node) ? GetReg(node) : X86Reg::RAX;
+                LoadInto(dst, lhs);
+                if (rhs->Op() == NodeOp::ConstantInt32) {
+                    masm.AndRegImm32(dst, static_cast<uint32_t>(rhs->IntValue()));
+                } else {
+                    X86Reg r_rhs = LoadRhsOrReg(rhs, dst);
+                    masm.AndRegReg32(dst, r_rhs);
+                }
+                if (!HasReg(node)) masm.MovRegToMem(X86Reg::RBP, GetNodeOffset(node->Id()), dst);
                 break;
             }
 
             case NodeOp::Int32Or: {
-                masm.MovMemToReg(X86Reg::RAX, X86Reg::RBP, GetNodeOffset(node->Input(0)->Id()));
-                masm.MovMemToReg(X86Reg::RCX, X86Reg::RBP, GetNodeOffset(node->Input(1)->Id()));
-                masm.OrRegReg32(X86Reg::RAX, X86Reg::RCX);
-                masm.MovRegToMem(X86Reg::RBP, GetNodeOffset(node->Id()), X86Reg::RAX);
+                Node* lhs = node->Input(0);
+                Node* rhs = node->Input(1);
+                X86Reg dst = HasReg(node) ? GetReg(node) : X86Reg::RAX;
+                LoadInto(dst, lhs);
+                if (rhs->Op() == NodeOp::ConstantInt32) {
+                    masm.OrRegImm32(dst, static_cast<uint32_t>(rhs->IntValue()));
+                } else {
+                    X86Reg r_rhs = LoadRhsOrReg(rhs, dst);
+                    masm.OrRegReg32(dst, r_rhs);
+                }
+                if (!HasReg(node)) masm.MovRegToMem(X86Reg::RBP, GetNodeOffset(node->Id()), dst);
                 break;
             }
 
             case NodeOp::Int32Xor: {
-                masm.MovMemToReg(X86Reg::RAX, X86Reg::RBP, GetNodeOffset(node->Input(0)->Id()));
-                masm.MovMemToReg(X86Reg::RCX, X86Reg::RBP, GetNodeOffset(node->Input(1)->Id()));
-                masm.XorRegReg32(X86Reg::RAX, X86Reg::RCX);
-                masm.MovRegToMem(X86Reg::RBP, GetNodeOffset(node->Id()), X86Reg::RAX);
+                Node* lhs = node->Input(0);
+                Node* rhs = node->Input(1);
+                X86Reg dst = HasReg(node) ? GetReg(node) : X86Reg::RAX;
+                LoadInto(dst, lhs);
+                if (rhs->Op() == NodeOp::ConstantInt32) {
+                    masm.XorRegImm32(dst, static_cast<uint32_t>(rhs->IntValue()));
+                } else {
+                    X86Reg r_rhs = LoadRhsOrReg(rhs, dst);
+                    masm.XorRegReg32(dst, r_rhs);
+                }
+                if (!HasReg(node)) masm.MovRegToMem(X86Reg::RBP, GetNodeOffset(node->Id()), dst);
                 break;
             }
 
             case NodeOp::Int32ShiftLeft: {
-                masm.MovMemToReg(X86Reg::RAX, X86Reg::RBP, GetNodeOffset(node->Input(0)->Id()));
-                masm.MovMemToReg(X86Reg::RCX, X86Reg::RBP, GetNodeOffset(node->Input(1)->Id()));
-                masm.ShlRegCl(X86Reg::RAX);
-                masm.MovRegToMem(X86Reg::RBP, GetNodeOffset(node->Id()), X86Reg::RAX);
+                X86Reg dst = HasReg(node) ? GetReg(node) : X86Reg::RAX;
+                LoadInto(dst, node->Input(0));
+                if (node->Input(1)->Op() == NodeOp::ConstantInt32) {
+                    masm.ShlRegImm8(dst, static_cast<uint8_t>(node->Input(1)->IntValue() & 0x1F));
+                } else {
+                    LoadInto(X86Reg::RCX, node->Input(1));
+                    masm.ShlRegCl(dst);
+                }
+                if (!HasReg(node)) masm.MovRegToMem(X86Reg::RBP, GetNodeOffset(node->Id()), dst);
                 break;
             }
 
             case NodeOp::Int32ShiftRight: {
-                masm.MovMemToReg(X86Reg::RAX, X86Reg::RBP, GetNodeOffset(node->Input(0)->Id()));
-                masm.MovMemToReg(X86Reg::RCX, X86Reg::RBP, GetNodeOffset(node->Input(1)->Id()));
-                masm.SarRegCl(X86Reg::RAX);
-                masm.MovRegToMem(X86Reg::RBP, GetNodeOffset(node->Id()), X86Reg::RAX);
+                X86Reg dst = HasReg(node) ? GetReg(node) : X86Reg::RAX;
+                LoadInto(dst, node->Input(0));
+                if (node->Input(1)->Op() == NodeOp::ConstantInt32) {
+                    masm.SarRegImm8(dst, static_cast<uint8_t>(node->Input(1)->IntValue() & 0x1F));
+                } else {
+                    LoadInto(X86Reg::RCX, node->Input(1));
+                    masm.SarRegCl(dst);
+                }
+                if (!HasReg(node)) masm.MovRegToMem(X86Reg::RBP, GetNodeOffset(node->Id()), dst);
                 break;
             }
 
             case NodeOp::Int32ShiftRightLogical: {
-                masm.MovMemToReg(X86Reg::RAX, X86Reg::RBP, GetNodeOffset(node->Input(0)->Id()));
-                masm.MovMemToReg(X86Reg::RCX, X86Reg::RBP, GetNodeOffset(node->Input(1)->Id()));
+                LoadInto(X86Reg::RAX, node->Input(0));
+                LoadInto(X86Reg::RCX, node->Input(1));
                 masm.ShrRegCl(X86Reg::RAX);
                 masm.CmpRegImm32(X86Reg::RAX, 0);
                 masm.Jcc(Condition::Less, deopt_bailout_label);
-                masm.MovRegToMem(X86Reg::RBP, GetNodeOffset(node->Id()), X86Reg::RAX);
+                StoreResult(node, X86Reg::RAX);
                 break;
             }
 
             case NodeOp::Int32Not: {
-                masm.MovMemToReg(X86Reg::RAX, X86Reg::RBP, GetNodeOffset(node->Input(0)->Id()));
-                masm.NotReg32(X86Reg::RAX);
-                masm.MovRegToMem(X86Reg::RBP, GetNodeOffset(node->Id()), X86Reg::RAX);
+                X86Reg dst = HasReg(node) ? GetReg(node) : X86Reg::RAX;
+                LoadInto(dst, node->Input(0));
+                masm.NotReg32(dst);
+                if (!HasReg(node)) masm.MovRegToMem(X86Reg::RBP, GetNodeOffset(node->Id()), dst);
                 break;
             }
 
             case NodeOp::Int32Neg: {
-                masm.MovMemToReg(X86Reg::RAX, X86Reg::RBP, GetNodeOffset(node->Input(0)->Id()));
-                masm.CmpRegImm32(X86Reg::RAX, 0);
+                X86Reg dst = HasReg(node) ? GetReg(node) : X86Reg::RAX;
+                LoadInto(dst, node->Input(0));
+                masm.CmpRegImm32(dst, 0);
                 masm.Jcc(Condition::Equal, deopt_bailout_label);
-                masm.NegReg32(X86Reg::RAX);
+                masm.NegReg32(dst);
                 masm.Jcc(Condition::Overflow, deopt_bailout_label);
-                masm.MovRegToMem(X86Reg::RBP, GetNodeOffset(node->Id()), X86Reg::RAX);
+                if (!HasReg(node)) masm.MovRegToMem(X86Reg::RBP, GetNodeOffset(node->Id()), dst);
                 break;
             }
 
-            case NodeOp::Int32CmpLess: {
-                masm.MovMemToReg(X86Reg::RAX, X86Reg::RBP, GetNodeOffset(node->Input(0)->Id()));
-                masm.MovMemToReg(X86Reg::RCX, X86Reg::RBP, GetNodeOffset(node->Input(1)->Id()));
-                masm.CmpRegReg32(X86Reg::RAX, X86Reg::RCX);
-                JITLabel is_true, done;
-                masm.Jcc(Condition::Less, is_true);
-                masm.MovRegImm32(X86Reg::RAX, 0);
-                masm.Jmp(done);
-                masm.Bind(is_true);
-                masm.MovRegImm32(X86Reg::RAX, 1);
-                masm.Bind(done);
-                masm.MovRegToMem(X86Reg::RBP, GetNodeOffset(node->Id()), X86Reg::RAX);
-                break;
-            }
-
-            case NodeOp::Int32CmpLessEqual: {
-                masm.MovMemToReg(X86Reg::RAX, X86Reg::RBP, GetNodeOffset(node->Input(0)->Id()));
-                masm.MovMemToReg(X86Reg::RCX, X86Reg::RBP, GetNodeOffset(node->Input(1)->Id()));
-                masm.CmpRegReg32(X86Reg::RAX, X86Reg::RCX);
-                JITLabel is_true, done;
-                masm.Jcc(Condition::LessOrEqual, is_true);
-                masm.MovRegImm32(X86Reg::RAX, 0);
-                masm.Jmp(done);
-                masm.Bind(is_true);
-                masm.MovRegImm32(X86Reg::RAX, 1);
-                masm.Bind(done);
-                masm.MovRegToMem(X86Reg::RBP, GetNodeOffset(node->Id()), X86Reg::RAX);
-                break;
-            }
-
-            case NodeOp::Int32CmpGreater: {
-                masm.MovMemToReg(X86Reg::RAX, X86Reg::RBP, GetNodeOffset(node->Input(0)->Id()));
-                masm.MovMemToReg(X86Reg::RCX, X86Reg::RBP, GetNodeOffset(node->Input(1)->Id()));
-                masm.CmpRegReg32(X86Reg::RAX, X86Reg::RCX);
-                JITLabel is_true, done;
-                masm.Jcc(Condition::Greater, is_true);
-                masm.MovRegImm32(X86Reg::RAX, 0);
-                masm.Jmp(done);
-                masm.Bind(is_true);
-                masm.MovRegImm32(X86Reg::RAX, 1);
-                masm.Bind(done);
-                masm.MovRegToMem(X86Reg::RBP, GetNodeOffset(node->Id()), X86Reg::RAX);
-                break;
-            }
-
-            case NodeOp::Int32CmpGreaterEqual: {
-                masm.MovMemToReg(X86Reg::RAX, X86Reg::RBP, GetNodeOffset(node->Input(0)->Id()));
-                masm.MovMemToReg(X86Reg::RCX, X86Reg::RBP, GetNodeOffset(node->Input(1)->Id()));
-                masm.CmpRegReg32(X86Reg::RAX, X86Reg::RCX);
-                JITLabel is_true, done;
-                masm.Jcc(Condition::GreaterOrEqual, is_true);
-                masm.MovRegImm32(X86Reg::RAX, 0);
-                masm.Jmp(done);
-                masm.Bind(is_true);
-                masm.MovRegImm32(X86Reg::RAX, 1);
-                masm.Bind(done);
-                masm.MovRegToMem(X86Reg::RBP, GetNodeOffset(node->Id()), X86Reg::RAX);
-                break;
-            }
-
-            case NodeOp::Int32CmpEqual: {
-                masm.MovMemToReg(X86Reg::RAX, X86Reg::RBP, GetNodeOffset(node->Input(0)->Id()));
-                masm.MovMemToReg(X86Reg::RCX, X86Reg::RBP, GetNodeOffset(node->Input(1)->Id()));
-                masm.CmpRegReg32(X86Reg::RAX, X86Reg::RCX);
-                JITLabel is_true, done;
-                masm.Jcc(Condition::Equal, is_true);
-                masm.MovRegImm32(X86Reg::RAX, 0);
-                masm.Jmp(done);
-                masm.Bind(is_true);
-                masm.MovRegImm32(X86Reg::RAX, 1);
-                masm.Bind(done);
-                masm.MovRegToMem(X86Reg::RBP, GetNodeOffset(node->Id()), X86Reg::RAX);
-                break;
-            }
-
+            case NodeOp::Int32CmpLess:
+            case NodeOp::Int32CmpLessEqual:
+            case NodeOp::Int32CmpGreater:
+            case NodeOp::Int32CmpGreaterEqual:
+            case NodeOp::Int32CmpEqual:
             case NodeOp::Int32CmpNotEqual: {
-                masm.MovMemToReg(X86Reg::RAX, X86Reg::RBP, GetNodeOffset(node->Input(0)->Id()));
-                masm.MovMemToReg(X86Reg::RCX, X86Reg::RBP, GetNodeOffset(node->Input(1)->Id()));
-                masm.CmpRegReg32(X86Reg::RAX, X86Reg::RCX);
+                Condition cond{};
+                CmpOpToCond(node->Op(), cond);
+                Node* lhs = node->Input(0);
+                Node* rhs = node->Input(1);
+                X86Reg r_lhs = HasReg(lhs) ? GetReg(lhs) : X86Reg::RAX;
+                if (!HasReg(lhs)) LoadInto(X86Reg::RAX, lhs);
+                if (rhs->Op() == NodeOp::ConstantInt32) {
+                    masm.CmpRegImm32(r_lhs, static_cast<int32_t>(rhs->IntValue()));
+                } else {
+                    X86Reg r_rhs = LoadRhsOrReg(rhs, r_lhs);
+                    masm.CmpRegReg32(r_lhs, r_rhs);
+                }
                 JITLabel is_true, done;
-                masm.Jcc(Condition::NotEqual, is_true);
+                masm.Jcc(cond, is_true);
                 masm.MovRegImm32(X86Reg::RAX, 0);
                 masm.Jmp(done);
                 masm.Bind(is_true);
                 masm.MovRegImm32(X86Reg::RAX, 1);
                 masm.Bind(done);
-                masm.MovRegToMem(X86Reg::RBP, GetNodeOffset(node->Id()), X86Reg::RAX);
+                StoreResult(node, X86Reg::RAX);
                 break;
             }
 
             case NodeOp::Return: {
                 Node* ret_val = node->Input(node->Inputs().size() - 1);
-                masm.MovMemToReg(X86Reg::RAX, X86Reg::RBP, GetNodeOffset(ret_val->Id()));
+                LoadInto(X86Reg::RAX, ret_val);
                 masm.MovRegReg32(X86Reg::RAX, X86Reg::RAX);
                 masm.MovRegImm64(X86Reg::RCX, TaggedValue::kTagSmi);
                 masm.OrRegReg(X86Reg::RAX, X86Reg::RCX);
@@ -647,28 +736,52 @@ std::unique_ptr<ExecutableMemory> OptimizingJIT::Compile(const BytecodeArray& by
         // Initialize Phis with their loop entry value
         for (Node* phi : phis) {
             if (phi->Inputs().size() > 1) {
-                masm.MovMemToReg(X86Reg::RAX, X86Reg::RBP, GetNodeOffset(phi->Input(1)->Id()));
-                masm.MovRegToMem(X86Reg::RBP, GetNodeOffset(phi->Id()), X86Reg::RAX);
+                if (HasReg(phi)) {
+                    LoadInto(GetReg(phi), phi->Input(1));
+                } else {
+                    LoadInto(X86Reg::RAX, phi->Input(1));
+                    masm.MovRegToMem(X86Reg::RBP, GetNodeOffset(phi->Id()), X86Reg::RAX);
+                }
             }
         }
 
         // Loop header
         masm.Bind(loop_header_label);
 
-        // Condition nodes
+        // Condition nodes (fuse Int32Cmp* directly into cmp + jcc)
         if (if_node != nullptr && if_node->Inputs().size() > 1) {
             Node* cond_val = if_node->Input(1);
-            if (!pre_loop_set.contains(cond_val)) {
+            Condition cmp_cond{};
+            if (!pre_loop_set.contains(cond_val) && CmpOpToCond(cond_val->Op(), cmp_cond) && cond_val->Inputs().size() >= 2) {
                 for (Node* in : cond_val->Inputs()) {
                     if (!pre_loop_set.contains(in) && in->Op() != NodeOp::Phi) {
                         EmitNode(in);
                     }
                 }
-                EmitNode(cond_val);
+                Node* lhs = cond_val->Input(0);
+                Node* rhs = cond_val->Input(1);
+                X86Reg r_lhs = HasReg(lhs) ? GetReg(lhs) : X86Reg::RAX;
+                if (!HasReg(lhs)) LoadInto(X86Reg::RAX, lhs);
+                if (rhs->Op() == NodeOp::ConstantInt32) {
+                    masm.CmpRegImm32(r_lhs, static_cast<int32_t>(rhs->IntValue()));
+                } else {
+                    X86Reg r_rhs = LoadRhsOrReg(rhs, r_lhs);
+                    masm.CmpRegReg32(r_lhs, r_rhs);
+                }
+                masm.Jcc(InvertCond(cmp_cond), loop_exit_label);
+            } else {
+                if (!pre_loop_set.contains(cond_val)) {
+                    for (Node* in : cond_val->Inputs()) {
+                        if (!pre_loop_set.contains(in) && in->Op() != NodeOp::Phi) {
+                            EmitNode(in);
+                        }
+                    }
+                    EmitNode(cond_val);
+                }
+                LoadInto(X86Reg::RAX, cond_val);
+                masm.TestRegReg(X86Reg::RAX, X86Reg::RAX);
+                masm.Jcc(Condition::Equal, loop_exit_label);
             }
-            masm.MovMemToReg(X86Reg::RAX, X86Reg::RBP, GetNodeOffset(cond_val->Id()));
-            masm.TestRegReg(X86Reg::RAX, X86Reg::RAX);
-            masm.Jcc(Condition::Equal, loop_exit_label);
         }
 
         // Loop body nodes: compute backedge values
@@ -693,11 +806,37 @@ std::unique_ptr<ExecutableMemory> OptimizingJIT::Compile(const BytecodeArray& by
             EmitNode(n);
         }
 
-        // Update Phis for next iteration
+        // Update Phis for next iteration (stage via stack only if a backedge aliases a target Phi).
+        std::unordered_set<const Node*> phi_set(phis.begin(), phis.end());
+        bool has_phi_alias = false;
         for (Node* phi : phis) {
-            if (phi->Inputs().size() > 2) {
-                masm.MovMemToReg(X86Reg::RAX, X86Reg::RBP, GetNodeOffset(phi->Input(2)->Id()));
-                masm.MovRegToMem(X86Reg::RBP, GetNodeOffset(phi->Id()), X86Reg::RAX);
+            if (phi->Inputs().size() > 2 && phi_set.contains(phi->Input(2)) && phi->Input(2) != phi) {
+                has_phi_alias = true;
+                break;
+            }
+        }
+        if (has_phi_alias) {
+            for (Node* phi : phis) {
+                if (phi->Inputs().size() > 2 && phi->Input(2) != phi) {
+                    LoadInto(X86Reg::RAX, phi->Input(2));
+                    masm.MovRegToMem(X86Reg::RBP, GetNodeOffset(phi->Id()), X86Reg::RAX);
+                }
+            }
+            for (Node* phi : phis) {
+                if (phi->Inputs().size() > 2 && phi->Input(2) != phi && HasReg(phi)) {
+                    masm.MovMemToReg(GetReg(phi), X86Reg::RBP, GetNodeOffset(phi->Id()));
+                }
+            }
+        } else {
+            for (Node* phi : phis) {
+                if (phi->Inputs().size() > 2 && phi->Input(2) != phi) {
+                    if (HasReg(phi)) {
+                        LoadInto(GetReg(phi), phi->Input(2));
+                    } else {
+                        LoadInto(X86Reg::RAX, phi->Input(2));
+                        masm.MovRegToMem(X86Reg::RBP, GetNodeOffset(phi->Id()), X86Reg::RAX);
+                    }
+                }
             }
         }
         masm.Jmp(loop_header_label);
@@ -705,8 +844,24 @@ std::unique_ptr<ExecutableMemory> OptimizingJIT::Compile(const BytecodeArray& by
         // Loop exit
         masm.Bind(loop_exit_label);
 
-        // Return node
-        if (graph->ReturnNode() != nullptr) {
+        // Emit any post-loop expressions consumed by Return (e.g., `return (a ^ b ^ c) | 0;`).
+        if (graph->ReturnNode() != nullptr && !graph->ReturnNode()->Inputs().empty()) {
+            std::unordered_set<Node*> post_set;
+            std::vector<Node*> post_nodes;
+            auto add_post = [&](auto& self, Node* n) -> void {
+                if (!n || n->IsDead() || post_set.contains(n) || pre_loop_set.contains(n) || body_set.contains(n)) return;
+                if (n == loop_node || n->Op() == NodeOp::Phi) return;
+                if (n->IsControl() || n->IsEffect()) return;
+                for (Node* in : n->Inputs()) {
+                    self(self, in);
+                }
+                post_set.insert(n);
+                post_nodes.push_back(n);
+            };
+            add_post(add_post, graph->ReturnNode()->Input(graph->ReturnNode()->Inputs().size() - 1));
+            for (Node* n : post_nodes) {
+                EmitNode(n);
+            }
             EmitNode(graph->ReturnNode());
         }
     } else {

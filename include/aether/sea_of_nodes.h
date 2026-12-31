@@ -48,7 +48,9 @@ enum class NodeOp : uint16_t {
 
     // Unboxed 32-bit Machine Arithmetic & Logic
     Int32Add,
+    Int32AddWrap,
     Int32Sub,
+    Int32SubWrap,
     Int32Mul,
     Int32Div,
     Int32Mod,

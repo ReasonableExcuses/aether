@@ -28,7 +28,9 @@ const char* NodeOpToString(NodeOp op) {
         case NodeOp::ConstantNull: return "ConstantNull";
         case NodeOp::Phi: return "Phi";
         case NodeOp::Int32Add: return "Int32Add";
+        case NodeOp::Int32AddWrap: return "Int32AddWrap";
         case NodeOp::Int32Sub: return "Int32Sub";
+        case NodeOp::Int32SubWrap: return "Int32SubWrap";
         case NodeOp::Int32Mul: return "Int32Mul";
         case NodeOp::Int32Div: return "Int32Div";
         case NodeOp::Int32Mod: return "Int32Mod";
@@ -661,6 +663,31 @@ std::unique_ptr<Graph> SeaOfNodesBuilder::Build() {
                 acc_ = graph_->GVN(not_node);
                 break;
             }
+            case Opcode::ToNumeric:
+            case Opcode::ToNumber: {
+                Node* guard = graph_->NewNode(NodeOp::CheckSmi);
+                guard->AddInput(cur_control_);
+                guard->AddInput(cur_effect_);
+                guard->AddInput(acc_);
+                cur_effect_ = guard;
+                break;
+            }
+            case Opcode::Inc: {
+                Node* one = graph_->NewConstantInt32(1);
+                Node* add_node = graph_->NewNode(NodeOp::Int32Add);
+                add_node->AddInput(acc_);
+                add_node->AddInput(one);
+                acc_ = graph_->GVN(add_node);
+                break;
+            }
+            case Opcode::Dec: {
+                Node* one = graph_->NewConstantInt32(1);
+                Node* sub_node = graph_->NewNode(NodeOp::Int32Sub);
+                sub_node->AddInput(acc_);
+                sub_node->AddInput(one);
+                acc_ = graph_->GVN(sub_node);
+                break;
+            }
             case Opcode::TestLessThan: {
                 uint8_t reg = code[pc++];
                 Node* cmp = graph_->NewNode(NodeOp::Int32CmpLess);
@@ -854,6 +881,50 @@ void SeaOfNodesOptimizer::ConstantFolding(Graph& graph) {
                         node->SetIntValue(value);
                         node->ClearInputs();
                     }
+                }
+                break;
+            }
+            case NodeOp::Int32Or: {
+                // Exact ES2024 ToInt32 folding:
+                //   (int32 + int32) | 0  ==>  Int32AddWrap(int32, int32)
+                //   (int32 - int32) | 0  ==>  Int32SubWrap(int32, int32)
+                //   (int32 bitwise/wrap) | 0  ==>  identity
+                // Sound for all int32 operands because |x +- y| <= 2^32 < 2^53.
+                if (node->Inputs().size() < 2) break;
+                Node* lhs = node->Input(0);
+                Node* rhs = node->Input(1);
+                Node* other = nullptr;
+                if (rhs && rhs->Op() == NodeOp::ConstantInt32 && rhs->IntValue() == 0) {
+                    other = lhs;
+                } else if (lhs && lhs->Op() == NodeOp::ConstantInt32 && lhs->IntValue() == 0) {
+                    other = rhs;
+                }
+                if (!other) break;
+                if (other->Op() == NodeOp::Int32Add && other->Inputs().size() >= 2) {
+                    Node* x = other->Input(0);
+                    Node* y = other->Input(1);
+                    node->SetOp(NodeOp::Int32AddWrap);
+                    node->ClearInputs();
+                    node->AddInput(x);
+                    node->AddInput(y);
+                } else if (other->Op() == NodeOp::Int32Sub && other->Inputs().size() >= 2) {
+                    Node* x = other->Input(0);
+                    Node* y = other->Input(1);
+                    node->SetOp(NodeOp::Int32SubWrap);
+                    node->ClearInputs();
+                    node->AddInput(x);
+                    node->AddInput(y);
+                } else if (other->Op() == NodeOp::Int32And ||
+                           other->Op() == NodeOp::Int32Or ||
+                           other->Op() == NodeOp::Int32Xor ||
+                           other->Op() == NodeOp::Int32ShiftLeft ||
+                           other->Op() == NodeOp::Int32ShiftRight ||
+                           other->Op() == NodeOp::Int32Not ||
+                           other->Op() == NodeOp::Int32AddWrap ||
+                           other->Op() == NodeOp::Int32SubWrap) {
+                    node->ReplaceUsesWith(other);
+                    node->ClearInputs();
+                    node->MarkDead();
                 }
                 break;
             }
