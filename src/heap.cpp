@@ -493,8 +493,9 @@ void IsolateHeap::MinorGC() {
     // 7. Sweep and promote in Immix
     size_t allocated_before = young_bytes_allocated_;
     size_t surviving_bytes = 0;
+    size_t released_bytes = 0;
     std::vector<HeapObject*> surviving_young;
-    surviving_young.reserve(young_objects_.size() / 2);
+    surviving_young.reserve(std::min<size_t>(young_objects_.size(), 1024));
     std::vector<HeapObject*> newly_tenured;
 
     for (HeapObject* obj : young_objects_) {
@@ -515,7 +516,9 @@ void IsolateHeap::MinorGC() {
                 surviving_young.push_back(obj);
             }
 
-            if (ImmixBlock* block = old_gen_.BlockForPointer(obj)) {
+            // Valid young_objects_ entry: either a large object or inside a committed ImmixBlock.
+            if (bytes <= kLargeObjectThreshold || !old_gen_.IsLargeObject(obj)) {
+                ImmixBlock* block = ImmixBlock::BlockFor(obj);
                 size_t start_line = block->LineFor(obj);
                 size_t end_line = block->LineFor(reinterpret_cast<const uint8_t*>(obj) + bytes - 1);
                 for (size_t l = start_line; l <= end_line && l < kLinesPerBlock; ++l) {
@@ -525,18 +528,30 @@ void IsolateHeap::MinorGC() {
         } else {
             // Dead young object: reclaim in-place
             size_t bytes = obj->GetAllocatedSize();
-            bool was_charged = obj->IsCharged();
-            obj->~HeapObject();
-            if (ImmixBlock* block = old_gen_.BlockForPointer(obj)) {
+            const bool was_charged = obj->IsCharged();
+            const HeapObjectType otype = obj->GetType();
+            const bool trivially_dead =
+                (otype == HeapObjectType::FixedArray) ||
+                (otype == HeapObjectType::ByteArray) ||
+                (otype == HeapObjectType::JSObject &&
+                 static_cast<const JSObject*>(obj)->GetExtraData() == nullptr);
+            if (!trivially_dead) {
+                obj->~HeapObject();
+            }
+            if (bytes <= kLargeObjectThreshold || !old_gen_.IsLargeObject(obj)) {
+                ImmixBlock* block = ImmixBlock::BlockFor(obj);
                 block->ClearObjectStart(obj);
                 if (Options::Get().gc_verify) {
                     std::memset(static_cast<void*>(obj), kNurseryPoisonByte, bytes);
                 }
-            } else if (old_gen_.IsLargeObject(obj)) {
+            } else {
                 old_gen_.FreeLarge(LargeObjectHeader::FromObject(obj));
             }
-            if (was_charged && budget_) budget_->ReleaseManaged(bytes);
+            if (was_charged) released_bytes += bytes;
         }
+    }
+    if (released_bytes > 0 && budget_) {
+        budget_->ReleaseManaged(released_bytes);
     }
     young_objects_.swap(surviving_young);
     young_bytes_allocated_ = 0;
