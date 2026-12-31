@@ -333,6 +333,7 @@ std::unique_ptr<ExecutableMemory> OptimizingJIT::Compile(const BytecodeArray& by
     JITLabel deopt_bailout_label;
     JITLabel loop_header_label;
     JITLabel loop_exit_label;
+    std::unordered_set<const Node*> no_overflow_nodes;
 
     auto InvertCond = [](Condition c) -> Condition {
         switch (c) {
@@ -433,7 +434,7 @@ std::unique_ptr<ExecutableMemory> OptimizingJIT::Compile(const BytecodeArray& by
 
             case NodeOp::Int32Add:
             case NodeOp::Int32AddWrap: {
-                const bool wrap = (node->Op() == NodeOp::Int32AddWrap);
+                const bool wrap = (node->Op() == NodeOp::Int32AddWrap || no_overflow_nodes.contains(node));
                 Node* lhs = node->Input(0);
                 Node* rhs = node->Input(1);
                 X86Reg dst = HasReg(node) ? GetReg(node) : X86Reg::RAX;
@@ -736,10 +737,8 @@ std::unique_ptr<ExecutableMemory> OptimizingJIT::Compile(const BytecodeArray& by
             }
         }
 
-        // Loop header
-        masm.Bind(loop_header_label);
-
-        // Compute loop body schedule before emitting so we can coalesce backedge updates into Phi regs.
+        // Compute loop body schedule before emitting so we can coalesce backedge updates into Phi regs
+        // and rotate simple counted loops into bottom-tested form (1 macro-fused branch per iteration).
         std::unordered_set<Node*> body_set;
         std::vector<Node*> body_nodes;
         auto add_body = [&](auto& self, Node* n) -> void {
@@ -767,8 +766,6 @@ std::unique_ptr<ExecutableMemory> OptimizingJIT::Compile(const BytecodeArray& by
             }
         }
 
-        // Also check condition inputs used inside the loop; coalescing must not overwrite a live Phi before cond?
-        // (Condition runs at loop header before body, so Phis are safe to overwrite in body once no later body node reads them.)
         auto is_coalesceable_op = [](NodeOp op) -> bool {
             switch (op) {
                 case NodeOp::Int32Add:
@@ -801,7 +798,6 @@ std::unique_ptr<ExecutableMemory> OptimizingJIT::Compile(const BytecodeArray& by
                 }
                 if (!target_phi) continue;
                 if (n->Input(0) != target_phi) continue;
-                // Ensure no other Phi reads target_phi as backedge, and no later body node reads target_phi.
                 bool still_live = false;
                 for (Node* other_phi : phis) {
                     if (other_phi != target_phi && other_phi->Inputs().size() > 2 && other_phi->Input(2) == target_phi) {
@@ -809,7 +805,6 @@ std::unique_ptr<ExecutableMemory> OptimizingJIT::Compile(const BytecodeArray& by
                         break;
                     }
                 }
-                // Count how many Phis use `n` as backedge (only coalesce if unique).
                 int be_count = 0;
                 for (Node* other_phi : phis) {
                     if (other_phi->Inputs().size() > 2 && other_phi->Input(2) == n) ++be_count;
@@ -833,76 +828,121 @@ std::unique_ptr<ExecutableMemory> OptimizingJIT::Compile(const BytecodeArray& by
             AssignReg(n);
         }
 
-        // Condition nodes (fuse Int32Cmp* directly into cmp + jcc)
-        if (if_node != nullptr && if_node->Inputs().size() > 1) {
-            Node* cond_val = if_node->Input(1);
-            Condition cmp_cond{};
-            if (!pre_loop_set.contains(cond_val) && CmpOpToCond(cond_val->Op(), cmp_cond) && cond_val->Inputs().size() >= 2) {
-                for (Node* in : cond_val->Inputs()) {
-                    if (!pre_loop_set.contains(in) && in->Op() != NodeOp::Phi) {
-                        AssignReg(in);
-                        EmitNode(in);
+        auto emit_cond_branch = [&](Node* cond_val, Condition cmp_cond, bool invert, JITLabel& target) {
+            Node* lhs = cond_val->Input(0);
+            Node* rhs = cond_val->Input(1);
+            X86Reg r_lhs = HasReg(lhs) ? GetReg(lhs) : X86Reg::RAX;
+            if (!HasReg(lhs)) LoadInto(X86Reg::RAX, lhs);
+            if (rhs->Op() == NodeOp::ConstantInt32) {
+                masm.CmpRegImm32(r_lhs, static_cast<int32_t>(rhs->IntValue()));
+            } else {
+                X86Reg r_rhs = LoadRhsOrReg(rhs, r_lhs);
+                masm.CmpRegReg32(r_lhs, r_rhs);
+            }
+            masm.Jcc(invert ? InvertCond(cmp_cond) : cmp_cond, target);
+        };
+
+        auto emit_phi_updates = [&]() {
+            if (has_phi_alias) {
+                for (Node* phi : phis) {
+                    if (phi->Inputs().size() > 2 && phi->Input(2) != phi) {
+                        LoadInto(X86Reg::RAX, phi->Input(2));
+                        masm.MovRegToMem(X86Reg::RBP, GetNodeOffset(phi->Id()), X86Reg::RAX);
                     }
                 }
-                Node* lhs = cond_val->Input(0);
-                Node* rhs = cond_val->Input(1);
-                X86Reg r_lhs = HasReg(lhs) ? GetReg(lhs) : X86Reg::RAX;
-                if (!HasReg(lhs)) LoadInto(X86Reg::RAX, lhs);
-                if (rhs->Op() == NodeOp::ConstantInt32) {
-                    masm.CmpRegImm32(r_lhs, static_cast<int32_t>(rhs->IntValue()));
-                } else {
-                    X86Reg r_rhs = LoadRhsOrReg(rhs, r_lhs);
-                    masm.CmpRegReg32(r_lhs, r_rhs);
+                for (Node* phi : phis) {
+                    if (phi->Inputs().size() > 2 && phi->Input(2) != phi && HasReg(phi)) {
+                        masm.MovMemToReg(GetReg(phi), X86Reg::RBP, GetNodeOffset(phi->Id()));
+                    }
                 }
-                masm.Jcc(InvertCond(cmp_cond), loop_exit_label);
             } else {
-                if (!pre_loop_set.contains(cond_val)) {
+                for (Node* phi : phis) {
+                    if (phi->Inputs().size() > 2 && phi->Input(2) != phi) {
+                        if (HasReg(phi)) {
+                            if (!HasReg(phi->Input(2)) || GetReg(phi->Input(2)) != GetReg(phi)) {
+                                LoadInto(GetReg(phi), phi->Input(2));
+                            }
+                        } else {
+                            LoadInto(X86Reg::RAX, phi->Input(2));
+                            masm.MovRegToMem(X86Reg::RBP, GetNodeOffset(phi->Id()), X86Reg::RAX);
+                        }
+                    }
+                }
+            }
+        };
+
+        // Check if loop can be rotated to bottom-tested form:
+        // cond is a fused Int32Cmp* whose operands are loop-invariant or Phis (zero body work).
+        Node* cond_val = (if_node != nullptr && if_node->Inputs().size() > 1) ? if_node->Input(1) : nullptr;
+        Condition cmp_cond{};
+        bool can_rotate = false;
+        if (cond_val && !pre_loop_set.contains(cond_val) && CmpOpToCond(cond_val->Op(), cmp_cond) && cond_val->Inputs().size() >= 2) {
+            Node* c0 = cond_val->Input(0);
+            Node* c1 = cond_val->Input(1);
+            auto ok_rot_in = [&](Node* in) {
+                return in && (pre_loop_set.contains(in) || in->Op() == NodeOp::ConstantInt32 || in->Op() == NodeOp::Phi);
+            };
+            can_rotate = ok_rot_in(c0) && ok_rot_in(c1);
+        }
+
+        if (can_rotate) {
+            // Exact induction-variable overflow elimination:
+            // If loop condition proves `phi < bound` where `bound <= INT32_MAX` (Parameter or ConstantInt32),
+            // then `phi + 1` cannot overflow signed int32 on any executed iteration.
+            if (cond_val->Op() == NodeOp::Int32CmpLess) {
+                Node* iv = cond_val->Input(0);
+                Node* bound = cond_val->Input(1);
+                if (iv->Op() == NodeOp::Phi && iv->Inputs().size() > 2 &&
+                    (bound->Op() == NodeOp::Parameter || bound->Op() == NodeOp::ConstantInt32)) {
+                    Node* be = iv->Input(2);
+                    if (be && be->Op() == NodeOp::Int32Add && be->Inputs().size() >= 2 &&
+                        be->Input(0) == iv && be->Input(1)->Op() == NodeOp::ConstantInt32 &&
+                        be->Input(1)->IntValue() == 1) {
+                        no_overflow_nodes.insert(be);
+                    }
+                }
+            }
+            // Pre-header guard: skip loop body entirely if initial condition is false.
+            emit_cond_branch(cond_val, cmp_cond, /*invert=*/true, loop_exit_label);
+            masm.Bind(loop_header_label);
+            for (Node* n : body_nodes) {
+                EmitNode(n);
+            }
+            emit_phi_updates();
+            // Bottom test: single macro-fused cmp + jcc backedge.
+            emit_cond_branch(cond_val, cmp_cond, /*invert=*/false, loop_header_label);
+        } else {
+            masm.Bind(loop_header_label);
+            if (cond_val) {
+                if (!pre_loop_set.contains(cond_val) && CmpOpToCond(cond_val->Op(), cmp_cond) && cond_val->Inputs().size() >= 2) {
                     for (Node* in : cond_val->Inputs()) {
                         if (!pre_loop_set.contains(in) && in->Op() != NodeOp::Phi) {
                             AssignReg(in);
                             EmitNode(in);
                         }
                     }
-                    EmitNode(cond_val);
-                }
-                LoadInto(X86Reg::RAX, cond_val);
-                masm.TestRegReg(X86Reg::RAX, X86Reg::RAX);
-                masm.Jcc(Condition::Equal, loop_exit_label);
-            }
-        }
-
-        for (Node* n : body_nodes) {
-            EmitNode(n);
-        }
-
-        // Update Phis for next iteration (stage via stack only if a backedge aliases a target Phi).
-        if (has_phi_alias) {
-            for (Node* phi : phis) {
-                if (phi->Inputs().size() > 2 && phi->Input(2) != phi) {
-                    LoadInto(X86Reg::RAX, phi->Input(2));
-                    masm.MovRegToMem(X86Reg::RBP, GetNodeOffset(phi->Id()), X86Reg::RAX);
-                }
-            }
-            for (Node* phi : phis) {
-                if (phi->Inputs().size() > 2 && phi->Input(2) != phi && HasReg(phi)) {
-                    masm.MovMemToReg(GetReg(phi), X86Reg::RBP, GetNodeOffset(phi->Id()));
-                }
-            }
-        } else {
-            for (Node* phi : phis) {
-                if (phi->Inputs().size() > 2 && phi->Input(2) != phi) {
-                    if (HasReg(phi)) {
-                        if (!HasReg(phi->Input(2)) || GetReg(phi->Input(2)) != GetReg(phi)) {
-                            LoadInto(GetReg(phi), phi->Input(2));
+                    emit_cond_branch(cond_val, cmp_cond, /*invert=*/true, loop_exit_label);
+                } else {
+                    if (!pre_loop_set.contains(cond_val)) {
+                        for (Node* in : cond_val->Inputs()) {
+                            if (!pre_loop_set.contains(in) && in->Op() != NodeOp::Phi) {
+                                AssignReg(in);
+                                EmitNode(in);
+                            }
                         }
-                    } else {
-                        LoadInto(X86Reg::RAX, phi->Input(2));
-                        masm.MovRegToMem(X86Reg::RBP, GetNodeOffset(phi->Id()), X86Reg::RAX);
+                        EmitNode(cond_val);
                     }
+                    LoadInto(X86Reg::RAX, cond_val);
+                    masm.TestRegReg(X86Reg::RAX, X86Reg::RAX);
+                    masm.Jcc(Condition::Equal, loop_exit_label);
                 }
             }
+            for (Node* n : body_nodes) {
+                EmitNode(n);
+            }
+            emit_phi_updates();
+            masm.Jmp(loop_header_label);
         }
-        masm.Jmp(loop_header_label);
 
         // Loop exit
         masm.Bind(loop_exit_label);
