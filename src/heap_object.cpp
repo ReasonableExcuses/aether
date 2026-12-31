@@ -1127,12 +1127,18 @@ PropertyAttributes JSObject::GetOwnPropertyAttributes(std::string_view key) cons
     return static_cast<PropertyAttributes>(bits);
 }
 
+extern "C" std::atomic<uint64_t> g_proto_attr_epoch{1};
+extern "C" void Aether_BumpProtoAttrEpoch() noexcept {
+    g_proto_attr_epoch.fetch_add(1, std::memory_order_release);
+}
+
 void JSObject::SetOwnPropertyAttributes(std::string_view key, PropertyAttributes attributes) {
     CheckPropertyGrowth(key);
     if (!HasOwnAttributeOverride(key) && OwnAttributeOverrideCount() >= kMaxObjectProperties) {
         throw std::length_error("object property limit exceeded");
     }
     SetOwnAttributeOverride(key, attributes);
+    Aether_BumpProtoAttrEpoch();
 }
 
 void JSObject::CheckPropertyGrowth(std::string_view key) const {

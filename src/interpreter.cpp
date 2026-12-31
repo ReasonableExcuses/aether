@@ -16,12 +16,32 @@
 #include <pthread.h>
 #endif
 
+extern "C" std::atomic<uint64_t> g_proto_attr_epoch;
+extern "C" void Aether_BumpProtoAttrEpoch() noexcept;
+
 namespace aether {
 
 namespace {
 thread_local LexicalEnvironment* g_jit_current_env = nullptr;
 thread_local uint64_t g_jit_current_this = 0;
+
+struct ProtoCleanEntry {
+    const void* slot{nullptr};      // offset 0
+    const void* obj_shape{nullptr}; // offset 8
+    const void* p1_shape{nullptr};  // offset 16
+    const void* p2_shape{nullptr};  // offset 24
+    uint64_t epoch{0};              // offset 32
+};
+thread_local ProtoCleanEntry g_proto_clean_table[512];
 } // namespace
+
+extern "C" void* Aether_JIT_GetProtoCleanTable() {
+    return g_proto_clean_table;
+}
+
+extern "C" const void* Aether_JIT_GetProtoAttrEpochPtr() {
+    return &g_proto_attr_epoch;
+}
 
 extern "C" void* Aether_JIT_CurrentEnv() {
     return g_jit_current_env;
@@ -211,26 +231,38 @@ extern "C" uint64_t Aether_JIT_StaNamed(const BytecodeArray* bc, uint64_t obj_ra
         if (!proto) return true;
         if (proto->AccessorCount() != 0) return false;
         JSObject* grand = proto->GetPrototype();
-        if (!grand) return true;
-        if (grand->GetPrototype() != nullptr || grand->AccessorCount() != 0) return false;
+        if (grand && (grand->GetPrototype() != nullptr || grand->AccessorCount() != 0)) return false;
+        Shape* p1s = proto->GetShape();
+        Shape* p2s = grand ? grand->GetShape() : nullptr;
+        const uint64_t cur_epoch = g_proto_attr_epoch.load(std::memory_order_acquire);
+        const size_t idx = (reinterpret_cast<uintptr_t>(&ic_slot) >> 5) & 511U;
+        ProtoCleanEntry& entry = g_proto_clean_table[idx];
+        if (entry.slot == &ic_slot && entry.obj_shape == obj_shape &&
+            entry.p1_shape == p1s && entry.p2_shape == p2s && entry.epoch == cur_epoch) {
+            return true;
+        }
         // Verify neither prototype defines a non-writable property for this key.
-        if (bc->Constants().size() > name_idx) {
+        if (grand && bc->Constants().size() > name_idx) {
             TaggedValue nv = bc->Constants()[name_idx];
-            if (nv.IsHeapObject() && nv.AsHeapObject()->IsString()) {
-                std::string fb;
-                std::string_view k = GetStringViewOrUtf8(static_cast<JSString*>(nv.AsHeapObject()), fb);
-                if (Shape* s1 = proto->GetShape()) {
-                    if (const auto* d = s1->LookupProperty(k)) {
-                        if (!(d->attributes & PropertyAttributes::Writable)) return false;
-                    }
+            if (!nv.IsHeapObject() || !nv.AsHeapObject()->IsString()) return false;
+            std::string fb;
+            std::string_view k = GetStringViewOrUtf8(static_cast<JSString*>(nv.AsHeapObject()), fb);
+            if (p1s) {
+                if (const auto* d = p1s->LookupProperty(k)) {
+                    if (!(d->attributes & PropertyAttributes::Writable)) return false;
                 }
-                if (Shape* s2 = grand->GetShape()) {
-                    if (const auto* d = s2->LookupProperty(k)) {
-                        if (!(d->attributes & PropertyAttributes::Writable)) return false;
-                    }
+            }
+            if (p2s) {
+                if (const auto* d = p2s->LookupProperty(k)) {
+                    if (!(d->attributes & PropertyAttributes::Writable)) return false;
                 }
             }
         }
+        entry.slot = &ic_slot;
+        entry.obj_shape = obj_shape;
+        entry.p1_shape = p1s;
+        entry.p2_shape = p2s;
+        entry.epoch = cur_epoch;
         return true;
     };
     if (ic_slot.state == FeedbackSlot::State::Monomorphic && ic_slot.cached_shape == obj_shape &&
@@ -246,9 +278,19 @@ extern "C" uint64_t Aether_JIT_StaNamed(const BytecodeArray* bc, uint64_t obj_ra
                 js_obj->SetShape(ic_slot.target_shape);
                 return 1;
             }
+            const uint32_t ool_idx = ic_slot.cached_slot - Shape::kDefaultInObjectProperties;
+            const uint32_t needed_len = ool_idx + 1;
+            FixedArray* ool = js_obj->GetOutOfLineSlots();
+            if (ool && needed_len <= ool->Capacity()) {
+                if (needed_len > ool->Length()) ool->SetLength(needed_len);
+                ool->Set(ool_idx, val);
+                if (AETHER_UNLIKELY(js_obj->IsOld() && val.IsHeapObject())) RecordWriteBarrier(js_obj, val);
+                js_obj->SetShape(ic_slot.target_shape);
+                return 1;
+            }
             js_obj->PrepareFastSlot(ic_slot.cached_slot, false);
-            js_obj->GetOutOfLineSlots()->Set(ic_slot.cached_slot - Shape::kDefaultInObjectProperties, val);
-            if (js_obj->IsOld() && val.IsHeapObject()) RecordWriteBarrier(js_obj, val);
+            js_obj->GetOutOfLineSlots()->Set(ool_idx, val);
+            if (AETHER_UNLIKELY(js_obj->IsOld() && val.IsHeapObject())) RecordWriteBarrier(js_obj, val);
             js_obj->SetShape(ic_slot.target_shape);
             return 1;
         }
@@ -5902,6 +5944,7 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
                     const auto* existing = obj->GetAccessor(key_str);
                     TaggedValue setter = existing ? existing->setter : TaggedValue::Undefined();
                     obj->SetAccessor(key_str, acc_, setter, PropertyAttributes::Enumerable | PropertyAttributes::Configurable);
+                    Aether_BumpProtoAttrEpoch();
                 }
                 break;
             }
@@ -5918,6 +5961,7 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
                     const auto* existing = obj->GetAccessor(key_str);
                     TaggedValue getter = existing ? existing->getter : TaggedValue::Undefined();
                     obj->SetAccessor(key_str, getter, acc_, PropertyAttributes::Enumerable | PropertyAttributes::Configurable);
+                    Aether_BumpProtoAttrEpoch();
                 }
                 break;
             }
@@ -5941,6 +5985,7 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
                     const auto* existing = obj->GetAccessor(key_str);
                     TaggedValue setter = existing ? existing->setter : TaggedValue::Undefined();
                     obj->SetAccessor(key_str, acc_, setter, PropertyAttributes::Enumerable | PropertyAttributes::Configurable);
+                    Aether_BumpProtoAttrEpoch();
                 }
                 break;
             }
@@ -5964,6 +6009,7 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
                     const auto* existing = obj->GetAccessor(key_str);
                     TaggedValue getter = existing ? existing->getter : TaggedValue::Undefined();
                     obj->SetAccessor(key_str, getter, acc_, PropertyAttributes::Enumerable | PropertyAttributes::Configurable);
+                    Aether_BumpProtoAttrEpoch();
                 }
                 break;
             }

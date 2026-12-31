@@ -3916,11 +3916,14 @@ static TaggedValue Object_is(const std::vector<TaggedValue>& args) {
     return TaggedValue::FromBoolean(StrictEqualValues(x, y));
 }
 
+extern "C" void Aether_BumpProtoAttrEpoch() noexcept;
+
 static TaggedValue Object_freeze(const std::vector<TaggedValue>& args) {
     if (args.empty()) return TaggedValue::Undefined();
     TaggedValue val = args[0];
     if (val.IsHeapObject() && val.AsHeapObject()->IsJSObject()) {
         static_cast<JSObject*>(val.AsHeapObject())->Freeze();
+        Aether_BumpProtoAttrEpoch();
     }
     return val;
 }
@@ -3937,6 +3940,7 @@ static TaggedValue Object_seal(const std::vector<TaggedValue>& args) {
     TaggedValue val = args[0];
     if (val.IsHeapObject() && val.AsHeapObject()->IsJSObject()) {
         static_cast<JSObject*>(val.AsHeapObject())->Seal();
+        Aether_BumpProtoAttrEpoch();
     }
     return val;
 }

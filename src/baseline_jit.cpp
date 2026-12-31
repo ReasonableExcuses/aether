@@ -10,6 +10,8 @@ extern "C" uint64_t Aether_JIT_CallMethod(uint64_t callee_raw, uint64_t receiver
 extern "C" void* Aether_JIT_CurrentEnv();
 extern "C" uint64_t Aether_JIT_CurrentThis();
 extern "C" uint64_t Aether_JIT_TryPromoteTier2(const aether::BytecodeArray* bc);
+extern "C" void* Aether_JIT_GetProtoCleanTable();
+extern "C" const void* Aether_JIT_GetProtoAttrEpochPtr();
 extern "C" uint64_t Aether_JIT_LdaCurrentContextSlot(uint32_t slot);
 extern "C" uint64_t Aether_JIT_LdaContextSlot(uint32_t depth, uint32_t slot);
 extern "C" uint64_t Aether_JIT_CreateObject();
@@ -640,33 +642,97 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
                 masm.TestRegReg(X86Reg::RDX, X86Reg::RDX);
                 JITLabel check_ow_extra, do_inobj_write, do_ool_ow_write;
                 masm.Jcc(Condition::Equal, check_ow_extra);
-                // Transition: require !IsOld(), cached_in_object == 1, extra_bits_ == 0, clean depth-1 prototype
+                // Transition: require !IsOld(), then validate proto chain (depth 0/1/2) via ProtoCleanEntry + epoch!
                 masm.MovMemToReg(X86Reg::R8, X86Reg::RCX, kGCMetaOffset);
                 masm.AndRegImm32(X86Reg::R8, static_cast<uint32_t>(HeapObject::kOldGenBit));
                 masm.TestRegReg(X86Reg::R8, X86Reg::R8);
                 masm.Jcc(Condition::NotEqual, slow_store);
-                masm.MovzxByteMemToReg(X86Reg::R8, X86Reg::R9, kFbInObjOff);
+                // Require extra_bits_ == 0 (for in-object) OR tagged FixedArray* (bit 0 == 1, for OOL).
+                masm.MovMemToReg(X86Reg::R8, X86Reg::RCX, kExtraBitsOffset);
+                JITLabel trans_extra_ok;
+                masm.TestRegReg(X86Reg::R8, X86Reg::R8);
+                masm.Jcc(Condition::Equal, trans_extra_ok);
+                masm.AndRegImm32(X86Reg::R8, 1);
                 masm.CmpRegImm32(X86Reg::R8, 1);
                 masm.Jcc(Condition::NotEqual, slow_store);
-                masm.MovMemToReg(X86Reg::R8, X86Reg::RCX, kExtraBitsOffset);
-                masm.TestRegReg(X86Reg::R8, X86Reg::R8);
-                masm.Jcc(Condition::NotEqual, slow_store);
+                masm.Bind(trans_extra_ok);
+
+                // Validate prototype chain (depth 0 ok immediately; depth 1/2 checked against ProtoCleanEntry + g_proto_attr_epoch).
                 masm.MovMemToReg(X86Reg::R8, X86Reg::RCX, kProtoOffset);
                 masm.TestRegReg(X86Reg::R8, X86Reg::R8);
-                JITLabel trans_proto_ok;
+                JITLabel trans_proto_ok, grand_shape_done;
                 masm.Jcc(Condition::Equal, trans_proto_ok);
-                masm.MovMemToReg(X86Reg::R11, X86Reg::R8, kProtoOffset);
-                masm.TestRegReg(X86Reg::R11, X86Reg::R11);
-                masm.Jcc(Condition::NotEqual, slow_store);
-                masm.MovMemToReg(X86Reg::R11, X86Reg::R8, kExtraBitsOffset);
-                masm.TestRegReg(X86Reg::R11, X86Reg::R11);
-                masm.Jcc(Condition::Equal, trans_proto_ok);
-                masm.AndRegImm32(X86Reg::R11, 1);
-                masm.CmpRegImm32(X86Reg::R11, 1);
-                masm.Jcc(Condition::NotEqual, slow_store);
+                {
+                    const size_t pt_idx = (reinterpret_cast<uintptr_t>(fb_ptr) >> 5) & 511U;
+                    const uint64_t entry_addr = reinterpret_cast<uint64_t>(
+                        static_cast<uint8_t*>(Aether_JIT_GetProtoCleanTable()) + pt_idx * 40);
+                    const uint64_t epoch_addr = reinterpret_cast<uint64_t>(Aether_JIT_GetProtoAttrEpochPtr());
+                    auto cmp_r11_entry = [&](uint8_t disp) {
+                        // cmp r11, qword ptr [r10 + disp]
+                        masm.Emit8(0x4D); masm.Emit8(0x3B); masm.Emit8(0x5A); masm.Emit8(disp);
+                    };
+                    masm.MovRegImm64(X86Reg::R10, entry_addr);
+                    masm.MovMemToReg(X86Reg::R11, X86Reg::R10, 0);
+                    masm.CmpRegReg(X86Reg::R11, X86Reg::R9); // entry.slot == fb_ptr
+                    masm.Jcc(Condition::NotEqual, slow_store);
+                    masm.MovMemToReg(X86Reg::R11, X86Reg::RCX, kShapeOffset);
+                    cmp_r11_entry(8); // entry.obj_shape == obj->shape
+                    masm.Jcc(Condition::NotEqual, slow_store);
+                    masm.MovMemToReg(X86Reg::R11, X86Reg::R8, kShapeOffset);
+                    cmp_r11_entry(16); // entry.p1_shape == proto->shape
+                    masm.Jcc(Condition::NotEqual, slow_store);
+                    masm.MovMemToReg(X86Reg::R11, X86Reg::R8, kProtoOffset);
+                    masm.TestRegReg(X86Reg::R11, X86Reg::R11);
+                    masm.Jcc(Condition::Equal, grand_shape_done);
+                    masm.MovMemToReg(X86Reg::R11, X86Reg::R11, kShapeOffset);
+                    masm.Bind(grand_shape_done);
+                    cmp_r11_entry(24); // entry.p2_shape == grand->shape (or 0)
+                    masm.Jcc(Condition::NotEqual, slow_store);
+                    masm.MovRegImm64(X86Reg::R11, epoch_addr);
+                    masm.MovMemToReg(X86Reg::R11, X86Reg::R11, 0);
+                    cmp_r11_entry(32); // entry.epoch == g_proto_attr_epoch
+                    masm.Jcc(Condition::NotEqual, slow_store);
+                }
                 masm.Bind(trans_proto_ok);
+                // Dispatch in-object vs already-allocated OOL transition!
+                masm.MovzxByteMemToReg(X86Reg::R8, X86Reg::R9, kFbInObjOff);
+                masm.CmpRegImm32(X86Reg::R8, 1);
+                JITLabel do_ool_trans_write;
+                masm.Jcc(Condition::NotEqual, do_ool_trans_write);
                 masm.MovRegToMem(X86Reg::RCX, kShapeOffset, X86Reg::RDX);
                 masm.Jmp(do_inobj_write);
+
+                masm.Bind(do_ool_trans_write);
+                // Inline OOL transition write when FixedArray* is already allocated with enough capacity!
+                masm.MovMemToReg(X86Reg::R10, X86Reg::RCX, kExtraBitsOffset);
+                masm.TestRegReg(X86Reg::R10, X86Reg::R10);
+                masm.Jcc(Condition::Equal, slow_store);
+                masm.MovRegImm64(X86Reg::R8, ~1ULL);
+                masm.AndRegReg(X86Reg::R10, X86Reg::R8); // R10 = FixedArray*
+                masm.MovMemToReg(X86Reg::R8, X86Reg::R9, kFbSlotOff);
+                masm.SubRegImm32(X86Reg::R8, static_cast<int32_t>(Shape::kDefaultInObjectProperties));
+                masm.CmpRegImm32(X86Reg::R8, 0);
+                masm.Jcc(Condition::Less, slow_store);
+                // Load [length_ | capacity_] into R11; check ool_idx < capacity_
+                masm.MovMemToReg(X86Reg::R11, X86Reg::R10, static_cast<int32_t>(sizeof(HeapObject)));
+                masm.MovRegReg(X86Reg::R9, X86Reg::R11);
+                masm.ShrRegImm8(X86Reg::R9, 32); // R9d = capacity_
+                masm.CmpRegReg32(X86Reg::R8, X86Reg::R9);
+                masm.Jcc(Condition::AboveOrEqual, slow_store);
+                // Update length_ if needed_len = ool_idx + 1 > length_
+                masm.AddRegImm32(X86Reg::R8, 1); // R8d = needed_len
+                masm.CmpRegReg32(X86Reg::R8, X86Reg::R11);
+                JITLabel ool_len_ok;
+                masm.Jcc(Condition::BelowOrEqual, ool_len_ok);
+                // mov dword ptr [r10 + 24], r8d
+                masm.Emit8(0x45); masm.Emit8(0x89); masm.Emit8(0x42); masm.Emit8(static_cast<uint8_t>(sizeof(HeapObject)));
+                masm.Bind(ool_len_ok);
+                masm.SubRegImm32(X86Reg::R8, 1); // R8d = ool_idx
+                masm.ShlRegImm8(X86Reg::R8, 3);
+                masm.AddRegReg(X86Reg::R8, X86Reg::R10);
+                masm.MovRegToMem(X86Reg::R8, static_cast<int32_t>(FixedArray::kHeaderSize), X86Reg::RAX);
+                masm.MovRegToMem(X86Reg::RCX, kShapeOffset, X86Reg::RDX); // publish shape last
+                masm.Jmp(store_done);
 
                 // Overwrite: reject ObjectExtraData (bit 0 == 0 && non-zero), and if old require !val.IsHeapObject()
                 masm.Bind(check_ow_extra);
