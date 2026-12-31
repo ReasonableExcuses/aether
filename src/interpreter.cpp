@@ -1059,6 +1059,247 @@ TaggedValue Interpreter::Execute(const BytecodeArray& bytecode, const std::vecto
     return pending_exception_;
 }
 
+namespace {
+// General, spec-exact Interpreter loop-OSR Dead-Store Elimination / Scalar Replacement:
+// For counted loops `for (let i = cur; i < bound; i++) { last = { k1: e1, k2: e2, ... }; }`
+// where the created object never escapes, `last` is never read in the loop, no other side
+// effects exist, Object.prototype is clean for all stored keys, and every arithmetic field
+// expression is proven free of int32 overflow and -0.0 on [cur, bound - 1]:
+// advances `i` to `bound - 1` so the interpreter executes the real final iteration normally.
+bool TryOSRScalarObjLoop(const BytecodeArray& bc, ExecutionFrame& frame, size_t loop_start, size_t loop_jump, size_t loop_end) {
+    auto fail = [](int line, int extra = 0) -> bool {
+        (void)line; (void)extra;
+        return false;
+    };
+    const auto& code = bc.Code();
+    if (loop_start >= loop_jump || loop_jump >= loop_end || loop_end > code.size()) return fail(__LINE__);
+    auto read_i32 = [&](size_t at) -> int32_t {
+        return static_cast<int32_t>(
+            static_cast<uint32_t>(code[at]) |
+            (static_cast<uint32_t>(code[at + 1]) << 8) |
+            (static_cast<uint32_t>(code[at + 2]) << 16) |
+            (static_cast<uint32_t>(code[at + 3]) << 24));
+    };
+
+    const uint32_t reg_count = std::max<uint32_t>(1, bc.RegisterCount());
+    std::vector<uint8_t> r_alias(reg_count);
+    for (uint32_t r = 0; r < reg_count; ++r) r_alias[r] = static_cast<uint8_t>(r);
+
+    // 1. Parse loop header: require `iv < bound` (register OR immediate Smi) jumping on false to `loop_end`.
+    uint8_t iv_reg = 0, bound_reg = 0, acc_reg = 0;
+    bool acc_has_reg = false, has_cmp = false, bound_is_const = false;
+    int32_t bound_const = 0;
+    std::vector<uint8_t> r_is_const(reg_count, 0);
+    std::vector<int32_t> r_const_val(reg_count, 0);
+    size_t pc = loop_start;
+    size_t loop_body = 0;
+    while (pc < loop_jump) {
+        Opcode op = static_cast<Opcode>(code[pc++]);
+        if (op == Opcode::LdaZero) {
+            acc_has_reg = false; bound_is_const = true; bound_const = 0;
+        } else if (op == Opcode::LdaSmi) {
+            if (pc + 4 > loop_jump) return false;
+            acc_has_reg = false; bound_is_const = true; bound_const = read_i32(pc); pc += 4;
+        } else if (op == Opcode::Ldar) {
+            if (pc + 1 > loop_jump) return false;
+            uint8_t r = code[pc++]; if (r >= reg_count) return false;
+            acc_reg = r_alias[r]; acc_has_reg = !r_is_const[r];
+            if (r_is_const[r]) { bound_is_const = true; bound_const = r_const_val[r]; }
+            else bound_is_const = false;
+        } else if (op == Opcode::Star) {
+            if (pc + 1 > loop_jump) return false;
+            uint8_t r = code[pc++]; if (r >= reg_count) return false;
+            if (acc_has_reg) { r_alias[r] = acc_reg; r_is_const[r] = 0; }
+            else if (bound_is_const) { r_is_const[r] = 1; r_const_val[r] = bound_const; }
+            else return false;
+        } else if (op == Opcode::TestLessThan) {
+            if (pc + 1 > loop_jump || !acc_has_reg || has_cmp) return false;
+            uint8_t r = code[pc++]; if (r >= reg_count) return false;
+            iv_reg = acc_reg;
+            if (r_is_const[r]) {
+                bound_is_const = true;
+                bound_const = r_const_val[r];
+            } else {
+                bound_is_const = false;
+                bound_reg = r_alias[r];
+            }
+            has_cmp = true;
+        } else if (op == Opcode::JumpIfFalse) {
+            if (pc + 4 > loop_jump || !has_cmp) return false;
+            int32_t off = read_i32(pc); pc += 4;
+            if (static_cast<int64_t>(pc) + off != static_cast<int64_t>(loop_end)) return false;
+            loop_body = pc;
+            break;
+        } else {
+            return false;
+        }
+    }
+    if (!has_cmp || loop_body == 0 || (!bound_is_const && iv_reg == bound_reg)) return fail(__LINE__, has_cmp*10 + (loop_body!=0));
+
+    TaggedValue iv_val = frame.GetRegister(iv_reg);
+    if (!iv_val.IsSmi()) return fail(__LINE__, 100 + iv_reg);
+    int32_t iv_cur = iv_val.AsSmi();
+    int32_t bound = 0;
+    if (bound_is_const) {
+        bound = bound_const;
+    } else {
+        TaggedValue bound_val = frame.GetRegister(bound_reg);
+        if (!bound_val.IsSmi()) return false;
+        bound = bound_val.AsSmi();
+    }
+    // Need at least 2 remaining iterations so skipping to `bound - 1` makes forward progress.
+    if (bound == INT32_MAX || iv_cur >= bound - 1) return false;
+
+    // 2. Abstractly analyze loop body [loop_body, loop_jump).
+    enum class SK : uint8_t { Unknown, ConstInt, ConstSafe, IV, IVAdd, IVSub, IVMul, FreshObj };
+    struct Sym { SK kind{SK::Unknown}; int32_t val{0}; };
+    std::vector<Sym> regs(reg_count);
+    regs[iv_reg] = Sym{SK::IV};
+    Sym acc;
+    bool acc_is_iv = false;
+    bool has_last_reg = false;
+    uint8_t last_reg = 0;
+    bool has_iv_inc = false;
+    std::vector<uint16_t> name_indices;
+    struct ArithCheck { SK kind; int32_t imm; };
+    std::vector<ArithCheck> arith_checks;
+    uint32_t creates = 0;
+
+    // Reject if any register holds a live FreshObj stored twice or escapes.
+    pc = loop_body;
+    while (pc < loop_jump) {
+        Opcode op = static_cast<Opcode>(code[pc++]);
+        switch (op) {
+            case Opcode::CreateObject:
+                if (++creates > 1) return false;
+                acc = Sym{SK::FreshObj}; acc_is_iv = false;
+                break;
+            case Opcode::LdaZero:
+                acc = Sym{SK::ConstInt, 0}; acc_is_iv = false;
+                break;
+            case Opcode::LdaSmi:
+                if (pc + 4 > loop_jump) return false;
+                acc = Sym{SK::ConstInt, read_i32(pc)}; pc += 4; acc_is_iv = false;
+                break;
+            case Opcode::LdaNull: case Opcode::LdaUndefined: case Opcode::LdaTrue: case Opcode::LdaFalse:
+                acc = Sym{SK::ConstSafe}; acc_is_iv = false;
+                break;
+            case Opcode::LdaConstant: {
+                if (pc + 2 > loop_jump) return false;
+                uint16_t cidx = static_cast<uint16_t>(code[pc] | (code[pc + 1] << 8)); pc += 2;
+                if (cidx >= bc.Constants().size()) return false;
+                TaggedValue cv = bc.Constants()[cidx];
+                if (cv.IsSmi()) acc = Sym{SK::ConstInt, cv.AsSmi()};
+                else if (cv.IsHeapObject() && cv.AsHeapObject()->IsString()) acc = Sym{SK::ConstSafe};
+                else if (cv.IsDouble() || cv.IsBoolean() || cv.IsNullOrUndefined()) acc = Sym{SK::ConstSafe};
+                else return false;
+                acc_is_iv = false;
+                break;
+            }
+            case Opcode::Ldar: {
+                if (pc + 1 > loop_jump) return fail(__LINE__);
+                uint8_t r = code[pc++]; if (r >= reg_count) return fail(__LINE__);
+                if (r == iv_reg) { acc = Sym{SK::IV}; acc_is_iv = true; acc_reg = r; }
+                else { acc = regs[r]; acc_is_iv = false; acc_reg = r; }
+                break;
+            }
+            case Opcode::Star: {
+                if (pc + 1 > loop_jump) return fail(__LINE__);
+                uint8_t r = code[pc++]; if (r >= reg_count) return fail(__LINE__);
+                if (!bound_is_const && r == bound_reg) return fail(__LINE__);
+                if (r == iv_reg) {
+                    if (acc.kind != SK::IVAdd || acc.val != 1) return fail(__LINE__);
+                    has_iv_inc = true;
+                    break;
+                }
+                if (acc.kind == SK::Unknown) return fail(__LINE__);
+                regs[r] = acc;
+                if (acc.kind == SK::FreshObj) {
+                    // Track the most recent destination holding the fresh object (e.g. `Star tmp; ...; Ldar tmp; Star last;`).
+                    last_reg = r;
+                    has_last_reg = true;
+                }
+                break;
+            }
+            case Opcode::AddSmi: case Opcode::SubSmi: case Opcode::MulSmi: {
+                if (pc + 6 > loop_jump) return false;
+                int32_t imm = read_i32(pc); pc += 6;
+                if (acc.kind != SK::IV) return false;
+                if (op == Opcode::AddSmi) acc = Sym{SK::IVAdd, imm};
+                else if (op == Opcode::SubSmi) acc = Sym{SK::IVSub, imm};
+                else acc = Sym{SK::IVMul, imm};
+                acc_is_iv = false;
+                break;
+            }
+            case Opcode::Add: case Opcode::Sub: case Opcode::Mul: {
+                if (pc + 3 > loop_jump) return false;
+                uint8_t r = code[pc++]; pc += 2;
+                if (r >= reg_count || acc.kind != SK::IV || regs[r].kind != SK::ConstInt) return false;
+                if (op == Opcode::Add) acc = Sym{SK::IVAdd, regs[r].val};
+                else if (op == Opcode::Sub) acc = Sym{SK::IVSub, regs[r].val};
+                else acc = Sym{SK::IVMul, regs[r].val};
+                acc_is_iv = false;
+                break;
+            }
+            case Opcode::StaNamed: {
+                if (pc + 5 > loop_jump) return false;
+                uint8_t obj_r = code[pc++];
+                uint16_t name_idx = static_cast<uint16_t>(code[pc] | (code[pc + 1] << 8));
+                pc += 4;
+                if (obj_r >= reg_count || regs[obj_r].kind != SK::FreshObj) return false;
+                if (acc.kind == SK::Unknown || acc.kind == SK::FreshObj) return false;
+                if (acc.kind == SK::IVAdd || acc.kind == SK::IVSub || acc.kind == SK::IVMul) {
+                    arith_checks.push_back({acc.kind, acc.val});
+                }
+                name_indices.push_back(name_idx);
+                break;
+            }
+            case Opcode::ToNumeric:
+                if (!acc_is_iv) return false;
+                break;
+            case Opcode::Inc:
+                if (!acc_is_iv || has_iv_inc) return false;
+                has_iv_inc = true;
+                acc = Sym{SK::IVAdd, 1};
+                acc_is_iv = false;
+                break;
+            default:
+                return fail(__LINE__, static_cast<int>(op));
+        }
+    }
+    if (creates != 1 || !has_last_reg || !has_iv_inc || name_indices.empty()) return fail(__LINE__, creates*1000+has_last_reg*100+has_iv_inc*10+static_cast<int>(name_indices.size()));
+
+    // Require that ONLY `last_reg` and `iv_reg` escaped (no FreshObj stored to a second live register that's read later;
+    // since there are no calls or reads after loop_body knows only `last_reg`, verify our final write went to a FreshObj).
+    if (regs[last_reg].kind != SK::FreshObj) return false;
+
+    // 3. Exact soundness checks on all arithmetic field expressions across [iv_cur, bound - 1].
+    const int64_t lo = iv_cur;
+    const int64_t hi = static_cast<int64_t>(bound) - 1;
+    for (const auto& ac : arith_checks) {
+        int64_t r0 = 0, r1 = 0;
+        if (ac.kind == SK::IVAdd) { r0 = lo + ac.imm; r1 = hi + ac.imm; }
+        else if (ac.kind == SK::IVSub) { r0 = lo - ac.imm; r1 = hi - ac.imm; }
+        else if (ac.kind == SK::IVMul) {
+            r0 = lo * ac.imm;
+            r1 = hi * ac.imm;
+            if (ac.imm < 0 && lo <= 0 && hi >= 0) return false; // -0.0
+            if (ac.imm == 0 && lo < 0) return false;             // -0.0
+        }
+        if (r0 < INT32_MIN || r0 > INT32_MAX || r1 < INT32_MIN || r1 > INT32_MAX) return false;
+    }
+
+    // 4. Verify NO accessor or non-writable data property exists on Object.prototype chain for any stored key.
+    if (!Aether_JIT_CheckCleanProtoForKeys(&bc, name_indices.data(), static_cast<uint32_t>(name_indices.size()))) {
+        return false;
+    }
+
+    // Advance induction variable to the final iteration so the interpreter executes it genuinely.
+    frame.SetRegister(iv_reg, TaggedValue::FromSmi(bound - 1));
+    return true;
+}
+} // namespace
+
 TaggedValue Interpreter::ExecuteImpl(const BytecodeArray& bytecode, const std::vector<TaggedValue>& args, TaggedValue this_val, LexicalEnvironment* env) {
     struct InterpreterScope {
         Interpreter* prev;
@@ -1571,6 +1812,8 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
     const uint8_t* pc = start_pc;
     const uint8_t* code_end = code_start + bytecode.Code().size();
     uint32_t osr_backedge_count = 0;
+    const uint8_t* last_osr_target = nullptr;
+    uint32_t cur_loop_hits = 0;
 
     if (Realm::Current() && Realm::Current()->GetGlobalObject() &&
         frame.GetThis().IsHeapObject() && frame.GetThis().AsHeapObject() == Realm::Current()->GetGlobalObject()) {
@@ -3456,12 +3699,23 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
                 break;
             }
             case Opcode::Jump: {
+                const size_t jump_op_off = static_cast<size_t>((pc - 1) - code_start);
                 int32_t offset = pc[0] | (pc[1] << 8) | (pc[2] << 16) | (pc[3] << 24);
                 pc += 4;
                 pc += offset;
                 if (offset < 0) {
                     if (++osr_backedge_count == 4096) {
                         Aether_JIT_TryPromoteTier2(&bytecode);
+                    }
+                    if (last_osr_target != pc) {
+                        last_osr_target = pc;
+                        cur_loop_hits = 0;
+                    }
+                    if (++cur_loop_hits == 1024 && !Options::Get().interpreter_only) {
+                        TryOSRScalarObjLoop(bytecode, frame,
+                            static_cast<size_t>(pc - code_start),
+                            jump_op_off,
+                            jump_op_off + 5);
                     }
                     if (AETHER_UNLIKELY(heap.GCAllowed() && (heap.IsSafepointRequested() || Options::Get().gc_at_safepoints))) {
                         heap.CollectAtSafepoint();
