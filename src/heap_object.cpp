@@ -1174,22 +1174,15 @@ std::vector<std::string> JSObject::GetOwnPropertyNames() const {
         }
     }
 
-    // Collect shape property names ordered by slot_index (creation order)
+    // Collect shape property names in creation (slot_index) order
     Shape* shape = GetShape();
     if (shape != nullptr) {
-        std::vector<std::pair<uint32_t, std::string>> ordered_props;
-        for (const auto& [name, desc] : shape->GetPropertyMap()) {
+        shape->ForEachDescriptor([&](const std::string& name, const PropertyDescriptor& desc) {
             TaggedValue val = GetFastSlot(desc.slot_index, desc.is_in_object);
             if (!val.IsEmpty()) {
-                ordered_props.emplace_back(desc.slot_index, name);
+                add_key(name);
             }
-        }
-        std::sort(ordered_props.begin(), ordered_props.end(), [](const auto& a, const auto& b) {
-            return a.first < b.first;
         });
-        for (const auto& [slot, name] : ordered_props) {
-            add_key(name);
-        }
     }
 
     // Sort integer indices ascending numerically
@@ -1211,8 +1204,15 @@ std::vector<std::string> JSObject::GetOwnPropertyNames() const {
 }
 
 void JSObject::SetNamedProperty(std::string_view key, TaggedValue value, uint32_t& next_shape_id) {
-    std::string key_str(key);
-    key = key_str;
+    char key_stack[64];
+    std::string key_heap;
+    if (AETHER_LIKELY(key.size() <= sizeof(key_stack))) {
+        std::memcpy(key_stack, key.data(), key.size());
+        key = std::string_view(key_stack, key.size());
+    } else {
+        key_heap.assign(key);
+        key = key_heap;
+    }
     PinnedScope pin_this(this);
     PinnedScope pin_val(value.IsHeapObject() ? value.AsHeapObject() : nullptr);
     IsolateHeap* heap = IsolateHeap::HeapForObject(this);

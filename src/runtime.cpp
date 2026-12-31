@@ -4076,11 +4076,11 @@ static std::string StringifyValue(TaggedValue val) {
             std::string out = "{";
             bool first = true;
             if (shape) {
-                for (const auto& [prop_name, desc] : shape->GetPropertyMap()) {
+                shape->ForEachDescriptor([&](const std::string& prop_name, const PropertyDescriptor&) {
                     if (!first) out += ",";
                     first = false;
                     out += "\"" + prop_name + "\":" + StringifyValue(obj->GetNamedProperty(prop_name));
-                }
+                });
             }
             out += "}";
             return out;

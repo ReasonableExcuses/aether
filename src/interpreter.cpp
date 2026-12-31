@@ -3450,14 +3450,14 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
                 JSObject* js_obj = static_cast<JSObject*>(obj_val.AsHeapObject());
 
                 // Inline Cache check
-                FeedbackSlot& ic_slot = bytecode.GetFeedbackVector().GetSlot(slot_id);
+                FeedbackSlot& ic_slot = bytecode.GetFeedbackVector().GetSlotFast(slot_id);
                 Shape* obj_shape = js_obj->GetShape();
                 if (obj_shape == nullptr && Realm::Current()) {
                     obj_shape = Realm::Current()->GetRootShape();
                     js_obj->SetShape(obj_shape);
                 }
 
-                if (obj_shape && AETHER_LIKELY(ic_slot.state == FeedbackSlot::State::Monomorphic && ic_slot.cached_shape == obj_shape)) {
+                if (obj_shape && AETHER_LIKELY(ic_slot.state == FeedbackSlot::State::Monomorphic && ic_slot.target_shape == nullptr && ic_slot.cached_shape == obj_shape)) {
                     // Monomorphic IC Hit: Direct O(1) slot read
                     acc_ = js_obj->GetFastSlot(ic_slot.cached_slot, ic_slot.cached_in_object);
                 } else {
@@ -3468,6 +3468,7 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
                     if (obj_shape) {
                         if (const PropertyDescriptor* desc = obj_shape->LookupProperty(prop_key)) {
                             ic_slot.state = FeedbackSlot::State::Monomorphic;
+                            ic_slot.target_shape = nullptr;
                             ic_slot.cached_shape = obj_shape;
                             ic_slot.cached_slot = desc->slot_index;
                             ic_slot.cached_in_object = desc->is_in_object;
@@ -3677,15 +3678,39 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
                 assert(obj_val.AsHeapObject()->IsJSObject());
                 JSObject* js_obj = static_cast<JSObject*>(obj_val.AsHeapObject());
 
-                // Inline Cache check
-                FeedbackSlot& ic_slot = bytecode.GetFeedbackVector().GetSlot(slot_id);
+                // Inline Cache check (supports both overwrite and transition ICs)
+                FeedbackSlot& ic_slot = bytecode.GetFeedbackVector().GetSlotFast(slot_id);
                 Shape* obj_shape = js_obj->GetShape();
 
                 if (AETHER_LIKELY(ic_slot.state == FeedbackSlot::State::Monomorphic && ic_slot.cached_shape == obj_shape && !js_obj->IsFrozen() && js_obj->IsExtensible())) {
-                    // Monomorphic IC Hit: Direct O(1) slot write
-                    js_obj->SetFastSlot(ic_slot.cached_slot, ic_slot.cached_in_object, acc_);
-                } else {
+                    if (AETHER_LIKELY(ic_slot.target_shape == nullptr)) {
+                        // Overwrite IC Hit: Direct O(1) slot write
+                        js_obj->SetFastSlot(ic_slot.cached_slot, ic_slot.cached_in_object, acc_);
+                        break;
+                    }
+                    JSObject* proto = js_obj->GetPrototype();
+                    const bool clean_proto = !proto || (!proto->GetPrototype() && proto->AccessorCount() == 0);
+                    if (AETHER_LIKELY(!js_obj->IsArray() && !js_obj->IsFunction() && clean_proto)) {
+                        if (AETHER_LIKELY(ic_slot.cached_in_object)) {
+                            // Fast in-object transition: zero allocation, zero lookup
+                            js_obj->SetFastSlot(ic_slot.cached_slot, true, acc_);
+                            js_obj->SetShape(ic_slot.target_shape);
+                            break;
+                        }
+                        if (!js_obj->HasAccessor(prop_key) && !js_obj->IsDeletedProperty(prop_key)) {
+                            // Out-of-line transition IC hit: skip Shape lookup & FindOrCreateTransition
+                            js_obj->PrepareFastSlot(ic_slot.cached_slot, false);
+                            js_obj->SetFastSlot(ic_slot.cached_slot, false, acc_);
+                            js_obj->SetShape(ic_slot.target_shape);
+                            break;
+                        }
+                    }
+                }
+                {
                     // IC Miss: Set property and update Shape / IC
+                    const bool can_cache_transition = obj_shape && !js_obj->IsArray() && !js_obj->IsFunction() &&
+                                                      !js_obj->IsFrozen() && js_obj->IsExtensible() &&
+                                                      !js_obj->GetExtraData();
                     js_obj->SetNamedProperty(prop_key, acc_, next_shape_id_);
                     if (has_pending_exception_) {
                         if (frame.HasExceptionHandler()) {
@@ -3705,10 +3730,20 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
                         prop_name_val = bytecode.Constants()[name_idx];
                         prop_key = GetStringViewOrUtf8(static_cast<JSString*>(prop_name_val.AsHeapObject()), fallback_prop_str);
                         if (const PropertyDescriptor* desc = new_shape->LookupProperty(prop_key)) {
-                            ic_slot.state = FeedbackSlot::State::Monomorphic;
-                            ic_slot.cached_shape = new_shape;
-                            ic_slot.cached_slot = desc->slot_index;
-                            ic_slot.cached_in_object = desc->is_in_object;
+                            if (can_cache_transition && new_shape != obj_shape && new_shape->Parent() == obj_shape &&
+                                desc->slot_index == obj_shape->PropertyCount()) {
+                                ic_slot.state = FeedbackSlot::State::Monomorphic;
+                                ic_slot.cached_shape = obj_shape;
+                                ic_slot.target_shape = new_shape;
+                                ic_slot.cached_slot = desc->slot_index;
+                                ic_slot.cached_in_object = desc->is_in_object;
+                            } else {
+                                ic_slot.state = FeedbackSlot::State::Monomorphic;
+                                ic_slot.cached_shape = new_shape;
+                                ic_slot.target_shape = nullptr;
+                                ic_slot.cached_slot = desc->slot_index;
+                                ic_slot.cached_in_object = desc->is_in_object;
+                            }
                         }
                     }
                 }

@@ -198,6 +198,7 @@ struct FeedbackSlot {
     State state{State::Uninitialized};
     uint8_t observed_type{static_cast<uint8_t>(ObservedType::None)};
     Shape* cached_shape{nullptr};
+    Shape* target_shape{nullptr}; // Non-null for StaNamed transition ICs (cached_shape -> target_shape)
     uint32_t cached_slot{0};
     bool cached_in_object{true};
 
@@ -219,6 +220,7 @@ struct FeedbackSlot {
         state = State::Uninitialized;
         observed_type = static_cast<uint8_t>(ObservedType::None);
         cached_shape = nullptr;
+        target_shape = nullptr;
         cached_slot = 0;
         cached_in_object = true;
     }
@@ -273,6 +275,14 @@ public:
         return slots_[idx];
     }
 
+    // Lock-free fast path for single-threaded interpreter dispatch.
+    FeedbackSlot& GetSlotFast(size_t idx) {
+        if (AETHER_LIKELY(idx < slots_.size())) {
+            return slots_[idx];
+        }
+        return GetSlot(idx);
+    }
+
     const FeedbackSlot& GetSlot(size_t idx) const {
         std::lock_guard<std::mutex> lock(mutex_);
         assert(idx < slots_.size());
@@ -287,9 +297,12 @@ public:
     void PruneDeadShapes(const std::unordered_set<Shape*>& live_shapes) {
         std::lock_guard<std::mutex> lock(mutex_);
         for (auto& slot : slots_) {
-            if (slot.cached_shape && live_shapes.find(slot.cached_shape) == live_shapes.end()) {
+            const bool src_dead = slot.cached_shape && live_shapes.find(slot.cached_shape) == live_shapes.end();
+            const bool dst_dead = slot.target_shape && live_shapes.find(slot.target_shape) == live_shapes.end();
+            if (src_dead || dst_dead) {
                 slot.state = FeedbackSlot::State::Uninitialized;
                 slot.cached_shape = nullptr;
+                slot.target_shape = nullptr;
                 slot.cached_slot = 0;
                 slot.cached_in_object = true;
             }
@@ -301,6 +314,7 @@ public:
         for (auto& slot : slots_) {
             slot.state = FeedbackSlot::State::Uninitialized;
             slot.cached_shape = nullptr;
+            slot.target_shape = nullptr;
             slot.cached_slot = 0;
             slot.cached_in_object = true;
         }
