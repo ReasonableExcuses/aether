@@ -802,6 +802,7 @@ TaggedValue Interpreter::ExecuteImpl(const BytecodeArray& bytecode, const std::v
         if (auto t2 = bytecode.GetTier2SharedCode()) {
             TaggedValue res = BaselineJIT::Invoke(*t2, args.empty() ? nullptr : args.data(), static_cast<uint32_t>(args.size()));
             if (!res.IsEmpty()) return res;
+            // Tier 2 deoptimized — fall through to Tier 1 Baseline JIT before interpreter!
         }
 
         // 2. Direct dispatch to Tier 1 Baseline JIT if already compiled; promote to Tier 2 when hot
@@ -809,7 +810,7 @@ TaggedValue Interpreter::ExecuteImpl(const BytecodeArray& bytecode, const std::v
             bytecode.IncrementInvocationCount();
             size_t opt_threshold = Options::Get().always_optimize ? 1 :
                 (Options::Get().tier_threshold > 0 ? static_cast<size_t>(Options::Get().tier_threshold) : OptimizingJIT::kInvocationThreshold);
-            if (bytecode.InvocationCount() >= opt_threshold && OptimizingJIT::CanCompile(bytecode)) {
+            if (!bytecode.GetTier2SharedCode() && bytecode.InvocationCount() >= opt_threshold && OptimizingJIT::CanCompile(bytecode)) {
                 if (BackgroundCompiler::IsEnabled() && BackgroundCompiler::Current()) {
                     if (bytecode.TryBeginTier2Compilation()) {
                         auto fb_snap = feedback_.Snapshot();
@@ -828,11 +829,11 @@ TaggedValue Interpreter::ExecuteImpl(const BytecodeArray& bytecode, const std::v
             if (!res.IsEmpty()) return res;
         }
 
-        // 3. Increment invocation profile counter; promote to Tier 2 if hot enough, or Tier 1
+        // 3. Increment invocation profile counter; promote to Tier 2 if hot enough, and always keep Tier 1 fallback
         bytecode.IncrementInvocationCount();
         size_t opt_threshold = Options::Get().always_optimize ? 1 :
             (Options::Get().tier_threshold > 0 ? static_cast<size_t>(Options::Get().tier_threshold) : OptimizingJIT::kInvocationThreshold);
-        if (bytecode.InvocationCount() >= opt_threshold && OptimizingJIT::CanCompile(bytecode)) {
+        if (!bytecode.GetTier2SharedCode() && bytecode.InvocationCount() >= opt_threshold && OptimizingJIT::CanCompile(bytecode)) {
             if (BackgroundCompiler::IsEnabled() && BackgroundCompiler::Current()) {
                 if (bytecode.TryBeginTier2Compilation()) {
                     auto fb_snap = feedback_.Snapshot();
@@ -847,9 +848,9 @@ TaggedValue Interpreter::ExecuteImpl(const BytecodeArray& bytecode, const std::v
                 }
             }
         }
-        size_t baseline_threshold = Options::Get().always_baseline ? 1 :
+        size_t baseline_threshold = (Options::Get().always_baseline || Options::Get().always_optimize) ? 1 :
             (Options::Get().tier_threshold > 0 ? static_cast<size_t>(Options::Get().tier_threshold) : BaselineJIT::kInvocationThreshold);
-        if (bytecode.InvocationCount() >= baseline_threshold && BaselineJIT::CanCompile(bytecode)) {
+        if (!bytecode.GetTier1SharedCode() && bytecode.InvocationCount() >= baseline_threshold && BaselineJIT::CanCompile(bytecode)) {
             auto jit_code = BaselineJIT::Compile(bytecode);
             if (jit_code) {
                 bytecode.SetTier1Code(std::move(jit_code));

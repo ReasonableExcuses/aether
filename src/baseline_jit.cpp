@@ -126,12 +126,67 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
         masm.MovRegToMem(X86Reg::RBP, GetRegisterOffset(static_cast<uint8_t>(i)), X86Reg::RAX);
     }
 
+    // Mark bytecode offsets targeted by branches so peepholes never skip a label.
+    const auto& code = bytecode.Code();
+    std::vector<uint8_t> is_jump_target(code.size() + 1, 0);
+    {
+        size_t scan = 0;
+        while (scan < code.size()) {
+            Opcode sop = static_cast<Opcode>(code[scan++]);
+            switch (sop) {
+                case Opcode::LdaZero: case Opcode::LdaUndefined: case Opcode::LdaNull:
+                case Opcode::LdaTrue: case Opcode::LdaFalse: case Opcode::LdaEmpty:
+                case Opcode::LogicalNot: case Opcode::Negate: case Opcode::BitwiseNot:
+                case Opcode::TestNull: case Opcode::TestUndefined:
+                case Opcode::ToNumber: case Opcode::ToNumeric:
+                case Opcode::Inc: case Opcode::Dec: case Opcode::Debugger: case Opcode::Return:
+                    break;
+                case Opcode::LdaSmi: case Opcode::BitwiseAndSmi: case Opcode::BitwiseOrSmi: case Opcode::BitwiseXorSmi:
+                    scan += 4; break;
+                case Opcode::LdaConstant: case Opcode::Mov:
+                    scan += 2; break;
+                case Opcode::Star: case Opcode::Ldar:
+                case Opcode::ShiftLeftSmi: case Opcode::ShiftRightSmi: case Opcode::ShiftRightUnsignedSmi:
+                case Opcode::BitwiseAnd: case Opcode::BitwiseOr: case Opcode::BitwiseXor:
+                case Opcode::ShiftLeft: case Opcode::ShiftRight: case Opcode::ShiftRightUnsigned:
+                case Opcode::TestLessThan: case Opcode::TestLessThanOrEqual:
+                case Opcode::TestGreaterThan: case Opcode::TestGreaterThanOrEqual:
+                case Opcode::TestEqual: case Opcode::TestStrictEqual:
+                case Opcode::TestNotEqual: case Opcode::TestStrictNotEqual:
+                    scan += 1; break;
+                case Opcode::Add: case Opcode::Sub: case Opcode::Mul: case Opcode::Div: case Opcode::Mod:
+                    scan += 3; break;
+                case Opcode::AddSmi: case Opcode::SubSmi: case Opcode::MulSmi: case Opcode::DivSmi: case Opcode::ModSmi:
+                    scan += 6; break;
+                case Opcode::Jump: case Opcode::JumpIfTrue: case Opcode::JumpIfFalse:
+                case Opcode::JumpIfNotNullish: case Opcode::JumpIfNullish:
+                case Opcode::JumpIfUndefined: case Opcode::JumpIfNotUndefined:
+                case Opcode::JumpIfNull: case Opcode::JumpIfNotNull: {
+                    int32_t offset = static_cast<int32_t>(code[scan] | (code[scan + 1] << 8) | (code[scan + 2] << 16) | (code[scan + 3] << 24));
+                    scan += 4;
+                    int64_t target = static_cast<int64_t>(scan) + offset;
+                    if (target >= 0 && static_cast<size_t>(target) <= code.size()) {
+                        is_jump_target[static_cast<size_t>(target)] = 1;
+                    }
+                    break;
+                }
+                default:
+                    break;
+            }
+        }
+    }
+    auto next_is_or_zero = [&](size_t off) -> bool {
+        if (off + 5 > code.size() || is_jump_target[off]) return false;
+        if (static_cast<Opcode>(code[off]) != Opcode::BitwiseOrSmi) return false;
+        int32_t imm = static_cast<int32_t>(code[off + 1] | (code[off + 2] << 8) | (code[off + 3] << 16) | (code[off + 4] << 24));
+        return imm == 0;
+    };
+
     // Label per bytecode offset
-    std::vector<JITLabel> labels(bytecode.Code().size() + 1);
+    std::vector<JITLabel> labels(code.size() + 1);
     JITLabel deopt_bailout_label;
 
     size_t pc = 0;
-    const auto& code = bytecode.Code();
 
     while (pc < code.size()) {
         masm.Bind(labels[pc]);
@@ -201,13 +256,18 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
             case Opcode::Add: {
                 uint8_t reg = code[pc++];
                 pc += 2; // slot
+                const bool wrap_i32 = next_is_or_zero(pc);
                 masm.MovMemToReg(X86Reg::RCX, X86Reg::RBP, GetRegisterOffset(reg));
                 masm.TestSmiAndBranchIfNot(X86Reg::RAX, deopt_bailout_label);
                 masm.TestSmiAndBranchIfNot(X86Reg::RCX, deopt_bailout_label);
                 masm.Movsxd(X86Reg::RDX, X86Reg::RAX);
                 masm.Movsxd(X86Reg::R8, X86Reg::RCX);
                 masm.AddRegReg32(X86Reg::RDX, X86Reg::R8);
-                masm.Jcc(Condition::Overflow, deopt_bailout_label);
+                if (wrap_i32) {
+                    pc += 5; // fuse exact ES2024 ToInt32((int32+int32)|0)
+                } else {
+                    masm.Jcc(Condition::Overflow, deopt_bailout_label);
+                }
                 masm.MovRegReg32(X86Reg::RAX, X86Reg::RDX);
                 masm.MovRegImm64(X86Reg::RCX, TaggedValue::kTagSmi);
                 masm.OrRegReg(X86Reg::RAX, X86Reg::RCX);
@@ -216,13 +276,18 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
             case Opcode::Sub: {
                 uint8_t reg = code[pc++];
                 pc += 2;
+                const bool wrap_i32 = next_is_or_zero(pc);
                 masm.MovMemToReg(X86Reg::RCX, X86Reg::RBP, GetRegisterOffset(reg));
                 masm.TestSmiAndBranchIfNot(X86Reg::RAX, deopt_bailout_label);
                 masm.TestSmiAndBranchIfNot(X86Reg::RCX, deopt_bailout_label);
                 masm.Movsxd(X86Reg::RDX, X86Reg::RAX);
                 masm.Movsxd(X86Reg::R8, X86Reg::RCX);
                 masm.SubRegReg32(X86Reg::RDX, X86Reg::R8);
-                masm.Jcc(Condition::Overflow, deopt_bailout_label);
+                if (wrap_i32) {
+                    pc += 5; // fuse exact ES2024 ToInt32((int32-int32)|0)
+                } else {
+                    masm.Jcc(Condition::Overflow, deopt_bailout_label);
+                }
                 masm.MovRegReg32(X86Reg::RAX, X86Reg::RDX);
                 masm.MovRegImm64(X86Reg::RCX, TaggedValue::kTagSmi);
                 masm.OrRegReg(X86Reg::RAX, X86Reg::RCX);
@@ -379,10 +444,15 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
                 int32_t imm = code[pc] | (code[pc + 1] << 8) | (code[pc + 2] << 16) | (code[pc + 3] << 24);
                 pc += 4;
                 pc += 2;
+                const bool wrap_i32 = next_is_or_zero(pc);
                 masm.TestSmiAndBranchIfNot(X86Reg::RAX, deopt_bailout_label);
                 masm.Movsxd(X86Reg::RDX, X86Reg::RAX);
                 masm.AddRegImm32(X86Reg::RDX, imm);
-                masm.Jcc(Condition::Overflow, deopt_bailout_label);
+                if (wrap_i32) {
+                    pc += 5;
+                } else {
+                    masm.Jcc(Condition::Overflow, deopt_bailout_label);
+                }
                 masm.MovRegReg32(X86Reg::RAX, X86Reg::RDX);
                 masm.MovRegImm64(X86Reg::RCX, TaggedValue::kTagSmi);
                 masm.OrRegReg(X86Reg::RAX, X86Reg::RCX);
@@ -392,10 +462,15 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
                 int32_t imm = code[pc] | (code[pc + 1] << 8) | (code[pc + 2] << 16) | (code[pc + 3] << 24);
                 pc += 4;
                 pc += 2;
+                const bool wrap_i32 = next_is_or_zero(pc);
                 masm.TestSmiAndBranchIfNot(X86Reg::RAX, deopt_bailout_label);
                 masm.Movsxd(X86Reg::RDX, X86Reg::RAX);
                 masm.SubRegImm32(X86Reg::RDX, imm);
-                masm.Jcc(Condition::Overflow, deopt_bailout_label);
+                if (wrap_i32) {
+                    pc += 5;
+                } else {
+                    masm.Jcc(Condition::Overflow, deopt_bailout_label);
+                }
                 masm.MovRegReg32(X86Reg::RAX, X86Reg::RDX);
                 masm.MovRegImm64(X86Reg::RCX, TaggedValue::kTagSmi);
                 masm.OrRegReg(X86Reg::RAX, X86Reg::RCX);
