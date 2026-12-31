@@ -18,6 +18,7 @@ const char* NodeOpToString(NodeOp op) {
         case NodeOp::EffectPhi: return "EffectPhi";
         case NodeOp::CheckSmi: return "CheckSmi";
         case NodeOp::CheckShape: return "CheckShape";
+        case NodeOp::CreateObject: return "CreateObject";
         case NodeOp::LoadField: return "LoadField";
         case NodeOp::StoreField: return "StoreField";
         case NodeOp::Parameter: return "Parameter";
@@ -75,6 +76,7 @@ bool Node::IsEffect() const noexcept {
         case NodeOp::EffectPhi:
         case NodeOp::CheckSmi:
         case NodeOp::CheckShape:
+        case NodeOp::CreateObject:
         case NodeOp::LoadField:
         case NodeOp::StoreField:
             return true;
@@ -270,6 +272,8 @@ std::unique_ptr<Graph> SeaOfNodesBuilder::Build() {
             case Opcode::Star: scan_pc += 1; break;
             case Opcode::Ldar: scan_pc += 1; break;
             case Opcode::Mov: scan_pc += 2; break;
+            case Opcode::LdaNamed:
+            case Opcode::StaNamed: scan_pc += 5; break;
             case Opcode::Add:
             case Opcode::Sub:
             case Opcode::Mul:
@@ -408,6 +412,39 @@ std::unique_ptr<Graph> SeaOfNodesBuilder::Build() {
                 if (src < registers_.size() && dst < registers_.size()) {
                     registers_[dst] = registers_[src];
                 }
+                break;
+            }
+            case Opcode::CreateObject: {
+                Node* obj = graph_->NewNode(NodeOp::CreateObject);
+                obj->AddInput(cur_control_);
+                obj->AddInput(cur_effect_);
+                cur_effect_ = obj;
+                acc_ = obj;
+                break;
+            }
+            case Opcode::LdaNamed: {
+                uint8_t obj_reg = code[pc++];
+                uint16_t name_idx = static_cast<uint16_t>(code[pc] | (code[pc + 1] << 8)); pc += 2;
+                uint16_t slot_id = static_cast<uint16_t>(code[pc] | (code[pc + 1] << 8)); pc += 2;
+                Node* load = graph_->NewNode(NodeOp::LoadField);
+                load->AddInput(cur_control_);
+                load->AddInput(cur_effect_);
+                load->AddInput(registers_[obj_reg]);
+                load->SetIntValue(static_cast<int64_t>(static_cast<uint32_t>(name_idx) | (static_cast<uint32_t>(slot_id) << 16)));
+                acc_ = load;
+                break;
+            }
+            case Opcode::StaNamed: {
+                uint8_t obj_reg = code[pc++];
+                uint16_t name_idx = static_cast<uint16_t>(code[pc] | (code[pc + 1] << 8)); pc += 2;
+                uint16_t slot_id = static_cast<uint16_t>(code[pc] | (code[pc + 1] << 8)); pc += 2;
+                Node* store = graph_->NewNode(NodeOp::StoreField);
+                store->AddInput(cur_control_);
+                store->AddInput(cur_effect_);
+                store->AddInput(registers_[obj_reg]);
+                store->AddInput(acc_);
+                store->SetIntValue(static_cast<int64_t>(static_cast<uint32_t>(name_idx) | (static_cast<uint32_t>(slot_id) << 16)));
+                cur_effect_ = store;
                 break;
             }
             case Opcode::Add: {
@@ -831,6 +868,26 @@ std::unique_ptr<Graph> SeaOfNodesBuilder::Build() {
 }
 
 void SeaOfNodesOptimizer::Optimize(Graph& graph) {
+    // Eliminate trivial loop-invariant Phis: Phi(loop, init, self) ==> init.
+    // Unlocks LICM hoisting (e.g., invariant object receivers), IV overflow proofs, and frees GPRs.
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (const auto& node_ptr : graph.Nodes()) {
+            Node* node = node_ptr.get();
+            if (node->IsDead() || node->Op() != NodeOp::Phi) continue;
+            if (node->Inputs().size() == 3 && node->Input(1) &&
+                (node->Input(2) == node || node->Input(2) == node->Input(1))) {
+                Node* init = node->Input(1);
+                if (init != node) {
+                    node->ReplaceUsesWith(init);
+                    node->ClearInputs();
+                    node->MarkDead();
+                    changed = true;
+                }
+            }
+        }
+    }
     ConstantFolding(graph);
     DeadCodeElimination(graph);
     LoopInvariantCodeMotion(graph);

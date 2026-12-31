@@ -1,9 +1,14 @@
 #include "aether/optimizing_jit.h"
 #include "aether/baseline_jit.h"
+#include "aether/heap_object.h"
 #include <iostream>
 #include <unordered_set>
 #include <unordered_map>
 #include <limits>
+
+extern "C" uint64_t Aether_JIT_CreateObject();
+extern "C" uint64_t Aether_JIT_LdaNamed(const aether::BytecodeArray* bc, uint64_t obj_raw, uint32_t name_and_slot);
+extern "C" uint64_t Aether_JIT_StaNamed(const aether::BytecodeArray* bc, uint64_t obj_raw, uint32_t name_and_slot, uint64_t val_raw);
 
 namespace aether {
 
@@ -23,6 +28,7 @@ bool IsInt32Value(Node* node, std::unordered_set<Node*>& visiting) {
     switch (node->Op()) {
         case NodeOp::ConstantInt32:
         case NodeOp::Parameter:
+        case NodeOp::LoadField:
             result = true;
             break;
         case NodeOp::Int32Add:
@@ -75,11 +81,36 @@ bool OptimizingJIT::CanCompile(const BytecodeArray& bytecode) {
     uint32_t conditional_jumps = 0;
     uint32_t forward_unconditional_jumps = 0;
     uint32_t return_count = 0;
+    bool has_create_or_store = false;
+    bool has_load_field = false;
+    bool has_in_loop_side_effect = false;
+    size_t loop_start_pc = std::numeric_limits<size_t>::max();
+    size_t loop_end_pc = 0;
+    std::vector<size_t> effect_pcs;
 
     while (pc < code.size()) {
+        const size_t op_pc = pc;
         Opcode op = static_cast<Opcode>(code[pc++]);
         switch (op) {
             case Opcode::LdaZero:
+                break;
+
+            case Opcode::CreateObject:
+                has_create_or_store = true;
+                effect_pcs.push_back(op_pc);
+                break;
+
+            case Opcode::StaNamed:
+                if (pc + 5 > code.size()) return false;
+                has_create_or_store = true;
+                effect_pcs.push_back(op_pc);
+                pc += 5;
+                break;
+
+            case Opcode::LdaNamed:
+                if (pc + 5 > code.size()) return false;
+                has_load_field = true;
+                pc += 5;
                 break;
 
             case Opcode::LdaSmi:
@@ -176,6 +207,8 @@ bool OptimizingJIT::CanCompile(const BytecodeArray& bytecode) {
                 pc += 4;
                 if (offset < 0) {
                     backward_jumps++;
+                    loop_start_pc = pc + offset;
+                    loop_end_pc = pc;
                 } else {
                     forward_unconditional_jumps++;
                 }
@@ -205,6 +238,22 @@ bool OptimizingJIT::CanCompile(const BytecodeArray& bytecode) {
         return false;
     }
 
+    // Only allow CreateObject/StaNamed strictly BEFORE the loop (so hoisted LoadFields are invariant!).
+    if (backward_jumps == 1) {
+        for (size_t epc : effect_pcs) {
+            if (epc >= loop_start_pc && epc < loop_end_pc) {
+                has_in_loop_side_effect = true;
+                break;
+            }
+        }
+    }
+    if (has_in_loop_side_effect) {
+        return false;
+    }
+    // Straight-line CreateObject/StaNamed without a loop gain nothing over Tier 1; keep test_milestone5 gating intact.
+    if (backward_jumps == 0 && (has_create_or_store || has_load_field)) {
+        return false;
+    }
     // The Tier 2 code generator supports:
     // 1. Straight-line execution graphs (0 jumps)
     // 2. Exactly one loop (1 backward jump, 1 loop-condition JumpIfFalse, 0 other jumps)
@@ -320,14 +369,42 @@ std::unique_ptr<ExecutableMemory> OptimizingJIT::Compile(const BytecodeArray& by
         return tmp;
     };
 
-    // Pre-assign registers to Parameters and live loop Phis first for maximum loop throughput.
-    // Body nodes are assigned below after loop structure discovery so backedges can coalesce
-    // directly into their target Phi register (zero copy-back instructions inside loops).
+    // Check if the graph has pre-loop C++ helper calls (CreateObject / StoreField / LoadField).
+    bool has_pre_loop_calls = false;
+    uint32_t max_ic_slot = 0;
+    for (const auto& n : graph->Nodes()) {
+        if (n->IsDead()) continue;
+        if (n->Op() == NodeOp::CreateObject || n->Op() == NodeOp::StoreField || n->Op() == NodeOp::LoadField) {
+            has_pre_loop_calls = true;
+            if (n->Op() == NodeOp::StoreField || n->Op() == NodeOp::LoadField) {
+                uint32_t slot = static_cast<uint32_t>(n->IntValue()) >> 16;
+                if (slot > max_ic_slot) max_ic_slot = slot;
+            }
+        }
+    }
+    if (has_pre_loop_calls) {
+        const_cast<BytecodeArray&>(bytecode).GetFeedbackVector().EnsureSlotCapacity(max_ic_slot + 1);
+    }
+    JSFunction dummy_fn("", static_cast<const BytecodeArray*>(nullptr));
+    const int32_t kTypeOffset = dummy_fn.TypeByteOffset();
+    const int32_t kShapeOffset = dummy_fn.ShapeByteOffset();
+    const int32_t kExtraBitsOffset = dummy_fn.ExtraBitsByteOffset();
+    alignas(FeedbackSlot) char dummy_fb_buf[sizeof(FeedbackSlot)]{};
+    const auto* dummy_fb = reinterpret_cast<const FeedbackSlot*>(dummy_fb_buf);
+    const int32_t kFbStateOff = static_cast<int32_t>(reinterpret_cast<const char*>(&dummy_fb->state) - dummy_fb_buf);
+    const int32_t kFbIsProtoOff = static_cast<int32_t>(reinterpret_cast<const char*>(&dummy_fb->is_proto_load) - dummy_fb_buf);
+    const int32_t kFbShapeOff = static_cast<int32_t>(reinterpret_cast<const char*>(&dummy_fb->cached_shape) - dummy_fb_buf);
+    const uint64_t kSelfBytecodeAddr = reinterpret_cast<uint64_t>(&bytecode);
+
+    // Pre-assign registers to Parameters, live loop Phis, and hoisted LoadFields first.
     for (const auto& n : graph->Nodes()) {
         if (n->Op() == NodeOp::Parameter && !n->IsDead()) AssignReg(n.get());
     }
     for (const auto& n : graph->Nodes()) {
         if (n->Op() == NodeOp::Phi && !n->IsDead()) AssignReg(n.get());
+    }
+    for (const auto& n : graph->Nodes()) {
+        if (n->Op() == NodeOp::LoadField && !n->IsDead()) AssignReg(n.get());
     }
 
     JITLabel deopt_bailout_label;
@@ -386,7 +463,101 @@ std::unique_ptr<ExecutableMemory> OptimizingJIT::Compile(const BytecodeArray& by
                 masm.TestSmiAndBranchIfNot(X86Reg::RAX, deopt_bailout_label);
                 // Extract unboxed 32-bit payload
                 masm.MovRegReg32(X86Reg::RAX, X86Reg::RAX);
-                StoreResult(node, X86Reg::RAX);
+                if (has_pre_loop_calls) {
+                    masm.MovRegToMem(X86Reg::RBP, GetNodeOffset(node->Id()), X86Reg::RAX);
+                } else {
+                    StoreResult(node, X86Reg::RAX);
+                }
+                break;
+            }
+
+            case NodeOp::CreateObject: {
+                masm.SubRspImm32(40);
+                masm.MovRegImm64(X86Reg::R10, reinterpret_cast<uint64_t>(&Aether_JIT_CreateObject));
+                masm.CallReg(X86Reg::R10);
+                masm.AddRspImm32(40);
+                masm.MovRegToMem(X86Reg::RBP, GetNodeOffset(node->Id()), X86Reg::RAX);
+                break;
+            }
+
+            case NodeOp::StoreField: {
+                // Inputs: [0]=ctrl, [1]=eff, [2]=obj, [3]=val
+                const uint32_t packed = static_cast<uint32_t>(node->IntValue());
+                Node* obj_node = node->Input(2);
+                Node* val_node = node->Input(3);
+                // Box int32 value as Smi
+                if (val_node->Op() == NodeOp::ConstantInt32) {
+                    uint64_t smi = TaggedValue::FromSmi(static_cast<int32_t>(val_node->IntValue())).RawBits();
+                    masm.MovRegImm64(kJITArg3Reg, smi);
+                } else {
+                    masm.MovMemToReg(kJITArg3Reg, X86Reg::RBP, GetNodeOffset(val_node->Id()));
+                    masm.MovRegReg32(kJITArg3Reg, kJITArg3Reg);
+                    masm.MovRegImm64(X86Reg::R10, TaggedValue::kTagSmi);
+                    masm.OrRegReg(kJITArg3Reg, X86Reg::R10);
+                }
+                masm.MovRegImm64(kJITArg0Reg, kSelfBytecodeAddr);
+                masm.MovMemToReg(kJITArg1Reg, X86Reg::RBP, GetNodeOffset(obj_node->Id()));
+                masm.MovRegImm32(kJITArg2Reg, packed);
+                masm.SubRspImm32(40);
+                masm.MovRegImm64(X86Reg::R10, reinterpret_cast<uint64_t>(&Aether_JIT_StaNamed));
+                masm.CallReg(X86Reg::R10);
+                masm.AddRspImm32(40);
+                masm.TestRegReg(X86Reg::RAX, X86Reg::RAX);
+                masm.Jcc(Condition::Equal, deopt_bailout_label);
+                break;
+            }
+
+            case NodeOp::LoadField: {
+                // Inputs: [0]=ctrl, [1]=eff, [2]=obj (hoisted to pre_loop when invariant!)
+                const uint32_t packed = static_cast<uint32_t>(node->IntValue());
+                const uint16_t slot_id = static_cast<uint16_t>((packed >> 16) & 0xFFFFU);
+                Node* obj_node = node->Input(2);
+                FeedbackSlot* fb_ptr = const_cast<BytecodeArray&>(bytecode).GetFeedbackVector().GetSlotPtr(slot_id);
+                masm.MovRegImm64(kJITArg0Reg, kSelfBytecodeAddr);
+                masm.MovMemToReg(kJITArg1Reg, X86Reg::RBP, GetNodeOffset(obj_node->Id()));
+                masm.MovRegImm32(kJITArg2Reg, packed);
+                masm.SubRspImm32(40);
+                masm.MovRegImm64(X86Reg::R10, reinterpret_cast<uint64_t>(&Aether_JIT_LdaNamed));
+                masm.CallReg(X86Reg::R10);
+                masm.AddRspImm32(40);
+                masm.MovRegImm64(X86Reg::RCX, TaggedValue::Empty().RawBits());
+                masm.CmpRegReg(X86Reg::RAX, X86Reg::RCX);
+                masm.Jcc(Condition::Equal, deopt_bailout_label);
+                // Must be a Smi value
+                masm.TestSmiAndBranchIfNot(X86Reg::RAX, deopt_bailout_label);
+                // Soundness guard: prove it is a monomorphic own DATA property (not an accessor/proto/proxy!)
+                masm.MovMemToReg(X86Reg::RCX, X86Reg::RBP, GetNodeOffset(obj_node->Id()));
+                masm.MovRegReg(X86Reg::R8, X86Reg::RCX);
+                masm.ShrRegImm8(X86Reg::R8, 48);
+                masm.CmpRegImm32(X86Reg::R8, 0x7FFA);
+                masm.Jcc(Condition::NotEqual, deopt_bailout_label);
+                masm.MovRegImm64(X86Reg::R8, TaggedValue::kPayloadMask);
+                masm.AndRegReg(X86Reg::RCX, X86Reg::R8);
+                masm.MovzxByteMemToReg(X86Reg::R8, X86Reg::RCX, kTypeOffset);
+                masm.CmpRegImm32(X86Reg::R8, static_cast<int32_t>(HeapObjectType::JSObject));
+                masm.Jcc(Condition::NotEqual, deopt_bailout_label);
+                masm.MovMemToReg(X86Reg::R8, X86Reg::RCX, kExtraBitsOffset);
+                masm.TestRegReg(X86Reg::R8, X86Reg::R8);
+                JITLabel lf_extra_ok;
+                masm.Jcc(Condition::Equal, lf_extra_ok);
+                masm.AndRegImm32(X86Reg::R8, 1);
+                masm.CmpRegImm32(X86Reg::R8, 1);
+                masm.Jcc(Condition::NotEqual, deopt_bailout_label);
+                masm.Bind(lf_extra_ok);
+                masm.MovRegImm64(X86Reg::R9, reinterpret_cast<uint64_t>(fb_ptr));
+                masm.MovzxByteMemToReg(X86Reg::R8, X86Reg::R9, kFbStateOff);
+                masm.CmpRegImm32(X86Reg::R8, static_cast<int32_t>(FeedbackSlot::State::Monomorphic));
+                masm.Jcc(Condition::NotEqual, deopt_bailout_label);
+                masm.MovzxByteMemToReg(X86Reg::R8, X86Reg::R9, kFbIsProtoOff);
+                masm.CmpRegImm32(X86Reg::R8, 0);
+                masm.Jcc(Condition::NotEqual, deopt_bailout_label);
+                masm.MovMemToReg(X86Reg::R8, X86Reg::R9, kFbShapeOff);
+                masm.MovMemToReg(X86Reg::RDX, X86Reg::RCX, kShapeOffset);
+                masm.CmpRegReg(X86Reg::R8, X86Reg::RDX);
+                masm.Jcc(Condition::NotEqual, deopt_bailout_label);
+                // Store unboxed int32 to stack slot; reloaded into GPR after pre_loop calls finish.
+                masm.MovRegReg32(X86Reg::RAX, X86Reg::RAX);
+                masm.MovRegToMem(X86Reg::RBP, GetNodeOffset(node->Id()), X86Reg::RAX);
                 break;
             }
 
@@ -702,7 +873,13 @@ std::unique_ptr<ExecutableMemory> OptimizingJIT::Compile(const BytecodeArray& by
         std::vector<Node*> pre_loop_nodes;
         auto add_pre = [&](auto& self, Node* n) -> void {
             if (!n || n->IsDead() || pre_loop_set.contains(n)) return;
-            if (n == loop_node || n->Op() == NodeOp::Phi) return;
+            if (n == loop_node || n->Op() == NodeOp::Phi || n->IsControl()) return;
+            if (n->Op() == NodeOp::CheckSmi) {
+                // Walk only the effect chain; never hoist loop-varying guarded values (e.g. s + o.a) into pre_loop.
+                if (n->Inputs().size() > 1) self(self, n->Input(1));
+                pre_loop_set.insert(n);
+                return;
+            }
             for (Node* in : n->Inputs()) {
                 self(self, in);
             }
@@ -719,10 +896,28 @@ std::unique_ptr<ExecutableMemory> OptimizingJIT::Compile(const BytecodeArray& by
                 add_pre(add_pre, n.get());
             }
         }
+        // Hoist loop-invariant LoadField (and its CreateObject/StoreField effect chain) to pre_loop!
+        for (const auto& n : graph->Nodes()) {
+            if (n->Op() == NodeOp::LoadField && !n->IsDead()) {
+                if (n->Inputs().size() < 3 || !n->Input(2) || n->Input(2)->Op() == NodeOp::Phi) {
+                    return nullptr; // non-invariant receiver; fall back cleanly to Tier 1
+                }
+                add_pre(add_pre, n.get());
+            }
+        }
 
         // Emit pre-loop nodes
         for (Node* n : pre_loop_nodes) {
             EmitNode(n);
+        }
+
+        // After all pre-loop C++ calls finish, load Parameters and hoisted LoadFields into persistent GPRs.
+        if (has_pre_loop_calls) {
+            for (Node* n : pre_loop_nodes) {
+                if ((n->Op() == NodeOp::Parameter || n->Op() == NodeOp::LoadField) && HasReg(n)) {
+                    masm.MovMemToReg(GetReg(n), X86Reg::RBP, GetNodeOffset(n->Id()));
+                }
+            }
         }
 
         // Initialize Phis with their loop entry value

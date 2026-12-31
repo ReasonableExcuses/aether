@@ -34,6 +34,7 @@ enum class NodeOp : uint16_t {
     EffectPhi,
     CheckSmi,
     CheckShape,
+    CreateObject,
     LoadField,
     StoreField,
 
