@@ -1292,6 +1292,13 @@ void JSObject::SetNamedProperty(std::string_view key, TaggedValue value, uint32_
             return;
         }
         if (IsAllDigits(key)) {
+            if (HasOwnAttributeOverride(key) && !(GetOwnAttributeOverride(key) & PropertyAttributes::Writable)) {
+                if (Interpreter::Current() && Interpreter::Current()->IsStrictMode()) {
+                    Interpreter::Current()->SetPendingException(TaggedValue::FromHeapObject(
+                        AllocateRuntime<JSError>("TypeError", "Cannot assign to read only property")));
+                }
+                return;
+            }
             size_t idx = 0;
             if (!TryParseArrayIndex(key, idx)) {
                 throw std::length_error("array index overflow");

@@ -1336,6 +1336,22 @@ static bool DefinePropertyOnObject(JSObject* obj, std::string_view key, TaggedVa
         return true;
     }
 
+    auto set_data_prop = [&](TaggedValue v, PropertyAttributes attrs) {
+        if (obj->IsArray() && !key.empty() &&
+            std::all_of(key.begin(), key.end(), [](unsigned char c) { return std::isdigit(c) != 0; })) {
+            try {
+                size_t idx = std::stoull(std::string(key));
+                static_cast<JSArray*>(obj)->SetElement(idx, v);
+                obj->ClearDeletedProperty(key);
+                obj->SetOwnPropertyAttributes(key, attrs);
+                return;
+            } catch (...) {}
+        }
+        uint32_t sid = 0;
+        obj->SetNamedProperty(key, v, sid);
+        obj->SetOwnPropertyAttributes(key, attrs);
+    };
+
     bool current_exists = obj->HasOwnProperty(key);
     if (!current_exists) {
         if (!obj->IsExtensible()) {
@@ -1354,9 +1370,7 @@ static bool DefinePropertyOnObject(JSObject* obj, std::string_view key, TaggedVa
         PropertyAttributes attrs = (wri ? PropertyAttributes::Writable : PropertyAttributes::None) |
                                    (enu ? PropertyAttributes::Enumerable : PropertyAttributes::None) |
                                    (cnf ? PropertyAttributes::Configurable : PropertyAttributes::None);
-        uint32_t sid = 0;
-        obj->SetNamedProperty(key, val, sid);
-        obj->SetOwnPropertyAttributes(key, attrs);
+        set_data_prop(val, attrs);
         return true;
     }
 
@@ -1438,9 +1452,7 @@ static bool DefinePropertyOnObject(JSObject* obj, std::string_view key, TaggedVa
         PropertyAttributes final_attrs = (final_wri ? PropertyAttributes::Writable : PropertyAttributes::None) |
                                          (final_enu ? PropertyAttributes::Enumerable : PropertyAttributes::None) |
                                          (final_cnf ? PropertyAttributes::Configurable : PropertyAttributes::None);
-        uint32_t sid = 0;
-        obj->SetNamedProperty(key, final_val, sid);
-        obj->SetOwnPropertyAttributes(key, final_attrs);
+        set_data_prop(final_val, final_attrs);
         return true;
     }
 }
@@ -3356,42 +3368,14 @@ static TaggedValue Object_hasOwnProperty(TaggedValue this_val, const std::vector
 
 static TaggedValue Object_propertyIsEnumerable(TaggedValue this_val, const std::vector<TaggedValue>& args) {
     if (args.empty() || !this_val.IsHeapObject()) return TaggedValue::FromBoolean(false);
-    std::string key = args[0].ToString();
+    std::string key = ToPropertyKeyString(args[0]);
+    if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) {
+        return TaggedValue::FromBoolean(false);
+    }
     auto* ho = this_val.AsHeapObject();
     if (ho->IsJSObject()) {
         auto* obj = static_cast<JSObject*>(ho);
-        bool has_own = false;
-        if (obj->HasAccessor(key)) {
-            has_own = true;
-        } else {
-            Shape* shape = obj->GetShape();
-            if (shape != nullptr) {
-                const PropertyDescriptor* desc = shape->LookupProperty(key);
-                if (desc != nullptr) {
-                    TaggedValue val = obj->GetFastSlot(desc->slot_index, desc->is_in_object);
-                    if (!val.IsEmpty()) has_own = true;
-                }
-            }
-            if (!has_own && obj->IsArray()) {
-                if (key == "length") {
-                    has_own = true;
-                } else {
-                    auto is_digits = [](std::string_view sv) {
-                        if (sv.empty()) return false;
-                        for (char c : sv) if (!std::isdigit(static_cast<unsigned char>(c))) return false;
-                        return true;
-                    };
-                    if (is_digits(key)) {
-                        size_t idx = static_cast<size_t>(std::stoull(key));
-                        auto* arr = static_cast<const JSArray*>(obj);
-                        if (arr->HasElement(idx)) {
-                            has_own = true;
-                        }
-                    }
-                }
-            }
-        }
-        if (!has_own) return TaggedValue::FromBoolean(false);
+        if (!obj->HasOwnProperty(key)) return TaggedValue::FromBoolean(false);
         PropertyAttributes attrs = obj->GetOwnPropertyAttributes(key);
         return TaggedValue::FromBoolean(static_cast<uint8_t>(attrs) & static_cast<uint8_t>(PropertyAttributes::Enumerable));
     }
@@ -6947,6 +6931,9 @@ void Realm::InitializeIntrinsics(Heap& heap) {
         if (obj->HasOwnProperty(key)) {
             Shape* root = Realm::Current() ? Realm::Current()->GetRootShape() : nullptr;
             auto* desc = AllocateRuntime<JSObject>(root);
+            if (Realm::Current() && Realm::Current()->GetObjectPrototype()) {
+                desc->SetPrototype(Realm::Current()->GetObjectPrototype());
+            }
             uint32_t sid = 9400;
             if (const auto* accessor = obj->GetAccessor(key)) {
                 desc->SetNamedProperty("get", accessor->getter, sid);
@@ -6987,6 +6974,9 @@ void Realm::InitializeIntrinsics(Heap& heap) {
                     desc_val = ProxyGetOwnPropertyDescriptor(static_cast<JSProxy*>(obj), key);
                 } else if (obj->HasOwnProperty(key)) {
                     auto* desc = AllocateRuntime<JSObject>(root);
+                    if (Realm::Current() && Realm::Current()->GetObjectPrototype()) {
+                        desc->SetPrototype(Realm::Current()->GetObjectPrototype());
+                    }
                     if (const auto* accessor = obj->GetAccessor(key)) {
                         desc->SetNamedProperty("get", accessor->getter, sid);
                         desc->SetNamedProperty("set", accessor->setter, sid);
@@ -7334,18 +7324,28 @@ void Realm::InitializeIntrinsics(Heap& heap) {
             return TaggedValue::Undefined();
         }
         std::string key = args.size() > 1 ? ToPropertyKeyString(args[1]) : "undefined";
+        if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return TaggedValue::Undefined();
         if (args[0].AsHeapObject()->IsProxy()) return ProxyGetOwnPropertyDescriptor(static_cast<JSProxy*>(args[0].AsHeapObject()), key);
         if (args[0].AsHeapObject()->IsJSObject()) {
             auto* obj = static_cast<JSObject*>(args[0].AsHeapObject());
-            if (obj->HasNamedProperty(key)) {
-                TaggedValue val = obj->GetNamedProperty(key);
+            if (obj->HasOwnProperty(key)) {
                 Shape* root = Realm::Current() ? Realm::Current()->GetRootShape() : nullptr;
                 auto* desc = AllocateRuntime<JSObject>(root);
+                if (Realm::Current() && Realm::Current()->GetObjectPrototype()) {
+                    desc->SetPrototype(Realm::Current()->GetObjectPrototype());
+                }
                 uint32_t sid = 9400;
-                desc->SetNamedProperty("value", val, sid);
-                desc->SetNamedProperty("writable", TaggedValue::FromBoolean(true), sid);
-                desc->SetNamedProperty("enumerable", TaggedValue::FromBoolean(true), sid);
-                desc->SetNamedProperty("configurable", TaggedValue::FromBoolean(true), sid);
+                if (const auto* accessor = obj->GetAccessor(key)) {
+                    desc->SetNamedProperty("get", accessor->getter, sid);
+                    desc->SetNamedProperty("set", accessor->setter, sid);
+                } else {
+                    desc->SetNamedProperty("value", obj->GetNamedProperty(key), sid);
+                    PropertyAttributes attrs = obj->GetOwnPropertyAttributes(key);
+                    desc->SetNamedProperty("writable", TaggedValue::FromBoolean(attrs & PropertyAttributes::Writable), sid);
+                }
+                PropertyAttributes attrs = obj->GetOwnPropertyAttributes(key);
+                desc->SetNamedProperty("enumerable", TaggedValue::FromBoolean(attrs & PropertyAttributes::Enumerable), sid);
+                desc->SetNamedProperty("configurable", TaggedValue::FromBoolean(attrs & PropertyAttributes::Configurable), sid);
                 return TaggedValue::FromHeapObject(desc);
             }
         }
@@ -7358,15 +7358,31 @@ void Realm::InitializeIntrinsics(Heap& heap) {
             return TaggedValue::FromBoolean(false);
         }
         std::string key = args.size() > 1 ? ToPropertyKeyString(args[1]) : "undefined";
+        if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) return TaggedValue::FromBoolean(false);
         TaggedValue desc = args.size() > 2 ? args[2] : TaggedValue::Undefined();
+        if (!desc.IsHeapObject() || !desc.AsHeapObject()->IsECMAObject()) {
+            if (Interpreter::Current()) Interpreter::Current()->SetPendingException(TaggedValue::FromHeapObject(AllocateRuntime<JSError>("TypeError", "Property description must be an object")));
+            return TaggedValue::FromBoolean(false);
+        }
         if (args[0].AsHeapObject()->IsProxy()) {
             return TaggedValue::FromBoolean(ProxyDefineProperty(static_cast<JSProxy*>(args[0].AsHeapObject()), key, desc));
         }
-        TaggedValue val = TaggedValue::Undefined();
-        if (desc.IsHeapObject() && desc.AsHeapObject()->IsECMAObject()) {
-            val = GetProperty(desc, "value");
+        bool ok = DefinePropertyOnObject(static_cast<JSObject*>(args[0].AsHeapObject()), key, desc);
+        if (!ok && Interpreter::Current() && Interpreter::Current()->HasPendingException()) {
+            // Check if exception was from invalid descriptor (must throw) vs ordinary define rejection (return false)
+            TaggedValue exc = Interpreter::Current()->PendingException();
+            std::string msg;
+            if (exc.IsHeapObject() && exc.AsHeapObject()->IsJSObject()) {
+                msg = static_cast<JSObject*>(exc.AsHeapObject())->GetNamedProperty("message").ToString();
+            }
+            if (msg.find("Invalid property descriptor") == std::string::npos &&
+                msg.find("Getter must be") == std::string::npos &&
+                msg.find("Setter must be") == std::string::npos &&
+                msg.find("Property description must be") == std::string::npos) {
+                Interpreter::Current()->ClearPendingException();
+            }
         }
-        return TaggedValue::FromBoolean(SetProperty(args[0], key, val));
+        return TaggedValue::FromBoolean(ok);
     })), next_shape_id_);
 
     global_object_->SetNamedProperty("Reflect", TaggedValue::FromHeapObject(reflect_obj), next_shape_id_);

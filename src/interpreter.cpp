@@ -4978,13 +4978,24 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
                             }
                             break;
                         }
+                        const bool arr_has_overrides = arr->OwnAttributeOverrideCount() > 0 || arr->AccessorCount() > 0;
                         if (key_val.IsSmi()) {
                             int32_t idx = key_val.AsSmi();
-                            if (idx >= 0) arr->SetElement(static_cast<size_t>(idx), acc_);
+                            if (idx >= 0) {
+                                if (arr_has_overrides) {
+                                    arr->SetNamedProperty(std::to_string(idx), acc_, next_shape_id_);
+                                } else {
+                                    arr->SetElement(static_cast<size_t>(idx), acc_);
+                                }
+                            }
                         } else if (key_val.IsNumber()) {
                             double d = key_val.AsNumber();
                             if (d >= 0.0 && std::floor(d) == d) {
-                                arr->SetElement(static_cast<size_t>(d), acc_);
+                                if (arr_has_overrides) {
+                                    arr->SetNamedProperty(std::to_string(static_cast<size_t>(d)), acc_, next_shape_id_);
+                                } else {
+                                    arr->SetElement(static_cast<size_t>(d), acc_);
+                                }
                             } else {
                                 arr->SetNamedProperty(key_val.ToString(), acc_, next_shape_id_);
                             }
@@ -4993,6 +5004,17 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
                             arr->SetNamedProperty(GetStringViewOrUtf8(static_cast<JSString*>(key_val.AsHeapObject()), fallback_k), acc_, next_shape_id_);
                         } else {
                             arr->SetNamedProperty(key_val.ToString(), acc_, next_shape_id_);
+                        }
+                        if (has_pending_exception_) {
+                            if (frame.HasExceptionHandler()) {
+                                auto h = frame.PopExceptionHandler();
+                                pc = h.target_pc;
+                                frame.SetEnvironment(h.env);
+                                acc_ = pending_exception_;
+                                has_pending_exception_ = false;
+                            } else {
+                                return pending_exception_;
+                            }
                         }
                     } else if (h_obj->IsTypedArray()) {
                         auto* t_arr = static_cast<JSTypedArray*>(h_obj);
