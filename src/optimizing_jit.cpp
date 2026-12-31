@@ -321,22 +321,13 @@ std::unique_ptr<ExecutableMemory> OptimizingJIT::Compile(const BytecodeArray& by
     };
 
     // Pre-assign registers to Parameters and live loop Phis first for maximum loop throughput.
+    // Body nodes are assigned below after loop structure discovery so backedges can coalesce
+    // directly into their target Phi register (zero copy-back instructions inside loops).
     for (const auto& n : graph->Nodes()) {
         if (n->Op() == NodeOp::Parameter && !n->IsDead()) AssignReg(n.get());
     }
     for (const auto& n : graph->Nodes()) {
         if (n->Op() == NodeOp::Phi && !n->IsDead()) AssignReg(n.get());
-    }
-    for (const auto& n : graph->Nodes()) {
-        Node* np = n.get();
-        if (np->IsDead() || !np->IsValue()) continue;
-        if (np->Op() == NodeOp::Int32Add || np->Op() == NodeOp::Int32AddWrap ||
-            np->Op() == NodeOp::Int32Sub || np->Op() == NodeOp::Int32SubWrap ||
-            np->Op() == NodeOp::Int32And || np->Op() == NodeOp::Int32Or ||
-            np->Op() == NodeOp::Int32Xor || np->Op() == NodeOp::Int32Mul ||
-            np->Op() == NodeOp::Int32ShiftLeft || np->Op() == NodeOp::Int32ShiftRight) {
-            AssignReg(np);
-        }
     }
 
     JITLabel deopt_bailout_label;
@@ -748,6 +739,100 @@ std::unique_ptr<ExecutableMemory> OptimizingJIT::Compile(const BytecodeArray& by
         // Loop header
         masm.Bind(loop_header_label);
 
+        // Compute loop body schedule before emitting so we can coalesce backedge updates into Phi regs.
+        std::unordered_set<Node*> body_set;
+        std::vector<Node*> body_nodes;
+        auto add_body = [&](auto& self, Node* n) -> void {
+            if (!n || n->IsDead() || body_set.contains(n) || pre_loop_set.contains(n)) return;
+            if (n == loop_node || n->Op() == NodeOp::Phi) return;
+            for (Node* in : n->Inputs()) {
+                self(self, in);
+            }
+            body_set.insert(n);
+            body_nodes.push_back(n);
+        };
+        for (Node* phi : phis) {
+            if (phi->Inputs().size() > 2) {
+                add_body(add_body, phi->Input(2));
+            }
+        }
+
+        // Check for Phi-to-Phi backedge aliases (e.g., swaps) before allowing coalescing.
+        std::unordered_set<const Node*> phi_set(phis.begin(), phis.end());
+        bool has_phi_alias = false;
+        for (Node* phi : phis) {
+            if (phi->Inputs().size() > 2 && phi_set.contains(phi->Input(2)) && phi->Input(2) != phi) {
+                has_phi_alias = true;
+                break;
+            }
+        }
+
+        // Also check condition inputs used inside the loop; coalescing must not overwrite a live Phi before cond?
+        // (Condition runs at loop header before body, so Phis are safe to overwrite in body once no later body node reads them.)
+        auto is_coalesceable_op = [](NodeOp op) -> bool {
+            switch (op) {
+                case NodeOp::Int32Add:
+                case NodeOp::Int32AddWrap:
+                case NodeOp::Int32Sub:
+                case NodeOp::Int32SubWrap:
+                case NodeOp::Int32And:
+                case NodeOp::Int32Or:
+                case NodeOp::Int32Xor:
+                case NodeOp::Int32ShiftLeft:
+                case NodeOp::Int32ShiftRight:
+                case NodeOp::Int32Not:
+                case NodeOp::Int32Neg:
+                    return true;
+                default:
+                    return false;
+            }
+        };
+        std::unordered_set<const Node*> coalesced_phis;
+        if (!has_phi_alias) {
+            for (size_t idx = 0; idx < body_nodes.size(); ++idx) {
+                Node* n = body_nodes[idx];
+                if (!is_coalesceable_op(n->Op()) || n->Inputs().empty()) continue;
+                Node* target_phi = nullptr;
+                for (Node* phi : phis) {
+                    if (phi->Inputs().size() > 2 && phi->Input(2) == n && HasReg(phi) && !coalesced_phis.contains(phi)) {
+                        target_phi = phi;
+                        break;
+                    }
+                }
+                if (!target_phi) continue;
+                if (n->Input(0) != target_phi) continue;
+                // Ensure no other Phi reads target_phi as backedge, and no later body node reads target_phi.
+                bool still_live = false;
+                for (Node* other_phi : phis) {
+                    if (other_phi != target_phi && other_phi->Inputs().size() > 2 && other_phi->Input(2) == target_phi) {
+                        still_live = true;
+                        break;
+                    }
+                }
+                // Count how many Phis use `n` as backedge (only coalesce if unique).
+                int be_count = 0;
+                for (Node* other_phi : phis) {
+                    if (other_phi->Inputs().size() > 2 && other_phi->Input(2) == n) ++be_count;
+                }
+                if (be_count != 1) still_live = true;
+                for (size_t j = idx + 1; !still_live && j < body_nodes.size(); ++j) {
+                    for (Node* in : body_nodes[j]->Inputs()) {
+                        if (in == target_phi) {
+                            still_live = true;
+                            break;
+                        }
+                    }
+                }
+                if (!still_live) {
+                    node_reg[n] = GetReg(target_phi);
+                    coalesced_phis.insert(target_phi);
+                }
+            }
+        }
+        for (Node* n : body_nodes) {
+            AssignReg(n);
+        }
+
         // Condition nodes (fuse Int32Cmp* directly into cmp + jcc)
         if (if_node != nullptr && if_node->Inputs().size() > 1) {
             Node* cond_val = if_node->Input(1);
@@ -755,6 +840,7 @@ std::unique_ptr<ExecutableMemory> OptimizingJIT::Compile(const BytecodeArray& by
             if (!pre_loop_set.contains(cond_val) && CmpOpToCond(cond_val->Op(), cmp_cond) && cond_val->Inputs().size() >= 2) {
                 for (Node* in : cond_val->Inputs()) {
                     if (!pre_loop_set.contains(in) && in->Op() != NodeOp::Phi) {
+                        AssignReg(in);
                         EmitNode(in);
                     }
                 }
@@ -773,6 +859,7 @@ std::unique_ptr<ExecutableMemory> OptimizingJIT::Compile(const BytecodeArray& by
                 if (!pre_loop_set.contains(cond_val)) {
                     for (Node* in : cond_val->Inputs()) {
                         if (!pre_loop_set.contains(in) && in->Op() != NodeOp::Phi) {
+                            AssignReg(in);
                             EmitNode(in);
                         }
                     }
@@ -784,37 +871,11 @@ std::unique_ptr<ExecutableMemory> OptimizingJIT::Compile(const BytecodeArray& by
             }
         }
 
-        // Loop body nodes: compute backedge values
-        std::unordered_set<Node*> body_set;
-        std::vector<Node*> body_nodes;
-        auto add_body = [&](auto& self, Node* n) -> void {
-            if (!n || n->IsDead() || body_set.contains(n) || pre_loop_set.contains(n)) return;
-            if (n == loop_node || n->Op() == NodeOp::Phi) return;
-            for (Node* in : n->Inputs()) {
-                self(self, in);
-            }
-            body_set.insert(n);
-            body_nodes.push_back(n);
-        };
-        for (Node* phi : phis) {
-            if (phi->Inputs().size() > 2) {
-                add_body(add_body, phi->Input(2));
-            }
-        }
-
         for (Node* n : body_nodes) {
             EmitNode(n);
         }
 
         // Update Phis for next iteration (stage via stack only if a backedge aliases a target Phi).
-        std::unordered_set<const Node*> phi_set(phis.begin(), phis.end());
-        bool has_phi_alias = false;
-        for (Node* phi : phis) {
-            if (phi->Inputs().size() > 2 && phi_set.contains(phi->Input(2)) && phi->Input(2) != phi) {
-                has_phi_alias = true;
-                break;
-            }
-        }
         if (has_phi_alias) {
             for (Node* phi : phis) {
                 if (phi->Inputs().size() > 2 && phi->Input(2) != phi) {
@@ -831,7 +892,9 @@ std::unique_ptr<ExecutableMemory> OptimizingJIT::Compile(const BytecodeArray& by
             for (Node* phi : phis) {
                 if (phi->Inputs().size() > 2 && phi->Input(2) != phi) {
                     if (HasReg(phi)) {
-                        LoadInto(GetReg(phi), phi->Input(2));
+                        if (!HasReg(phi->Input(2)) || GetReg(phi->Input(2)) != GetReg(phi)) {
+                            LoadInto(GetReg(phi), phi->Input(2));
+                        }
                     } else {
                         LoadInto(X86Reg::RAX, phi->Input(2));
                         masm.MovRegToMem(X86Reg::RBP, GetNodeOffset(phi->Id()), X86Reg::RAX);
