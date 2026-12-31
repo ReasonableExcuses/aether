@@ -897,7 +897,7 @@ TaggedValue InstanceofOperator(TaggedValue V, TaggedValue target) {
 // Math Builtins
 static TaggedValue Math_abs(const std::vector<TaggedValue>& args) {
     if (args.empty()) return TaggedValue::FromDouble(std::nan(""));
-    TaggedValue val = args[0];
+    TaggedValue val = args.empty() ? TaggedValue::Undefined() : args[0];
     if (val.IsSmi()) {
         int32_t s = val.AsSmi();
         return TaggedValue::FromSmi(s < 0 ? -s : s);
@@ -3920,7 +3920,7 @@ extern "C" void Aether_BumpProtoAttrEpoch() noexcept;
 
 static TaggedValue Object_freeze(const std::vector<TaggedValue>& args) {
     if (args.empty()) return TaggedValue::Undefined();
-    TaggedValue val = args[0];
+    TaggedValue val = args.empty() ? TaggedValue::Undefined() : args[0];
     if (val.IsHeapObject() && val.AsHeapObject()->IsJSObject()) {
         static_cast<JSObject*>(val.AsHeapObject())->Freeze();
         Aether_BumpProtoAttrEpoch();
@@ -3930,14 +3930,14 @@ static TaggedValue Object_freeze(const std::vector<TaggedValue>& args) {
 
 static TaggedValue Object_isFrozen(const std::vector<TaggedValue>& args) {
     if (args.empty()) return TaggedValue::FromBoolean(true);
-    TaggedValue val = args[0];
+    TaggedValue val = args.empty() ? TaggedValue::Undefined() : args[0];
     if (!val.IsHeapObject() || !val.AsHeapObject()->IsJSObject()) return TaggedValue::FromBoolean(true);
     return TaggedValue::FromBoolean(static_cast<JSObject*>(val.AsHeapObject())->IsFrozen());
 }
 
 static TaggedValue Object_seal(const std::vector<TaggedValue>& args) {
     if (args.empty()) return TaggedValue::Undefined();
-    TaggedValue val = args[0];
+    TaggedValue val = args.empty() ? TaggedValue::Undefined() : args[0];
     if (val.IsHeapObject() && val.AsHeapObject()->IsJSObject()) {
         static_cast<JSObject*>(val.AsHeapObject())->Seal();
         Aether_BumpProtoAttrEpoch();
@@ -3947,7 +3947,7 @@ static TaggedValue Object_seal(const std::vector<TaggedValue>& args) {
 
 static TaggedValue Object_isSealed(const std::vector<TaggedValue>& args) {
     if (args.empty()) return TaggedValue::FromBoolean(true);
-    TaggedValue val = args[0];
+    TaggedValue val = args.empty() ? TaggedValue::Undefined() : args[0];
     if (!val.IsHeapObject() || !val.AsHeapObject()->IsJSObject()) return TaggedValue::FromBoolean(true);
     return TaggedValue::FromBoolean(static_cast<JSObject*>(val.AsHeapObject())->IsSealed());
 }
@@ -5651,6 +5651,19 @@ static TaggedValue ArrayBuffer_isView(const std::vector<TaggedValue>& args) {
 }
 
 // TypedArray Methods
+static JSTypedArray* ValidateTypedArray(TaggedValue this_val, const char* method_name) {
+    if (!this_val.IsHeapObject() || !this_val.AsHeapObject()->IsTypedArray()) {
+        SetTypeException(std::string("Method %TypedArray%.prototype.") + method_name + " called on incompatible receiver");
+        return nullptr;
+    }
+    auto* ta = static_cast<JSTypedArray*>(this_val.AsHeapObject());
+    if (ta->Buffer() && ta->Buffer()->IsDetached()) {
+        SetTypeException(std::string("Cannot perform %TypedArray%.prototype.") + method_name + " on a detached ArrayBuffer");
+        return nullptr;
+    }
+    return ta;
+}
+
 static TaggedValue TypedArray_subarray(TaggedValue this_val, const std::vector<TaggedValue>& args) {
     if (!this_val.IsHeapObject() || !this_val.AsHeapObject()->IsTypedArray()) return TaggedValue::Undefined();
     auto* ta = static_cast<JSTypedArray*>(this_val.AsHeapObject());
@@ -5664,10 +5677,16 @@ static TaggedValue TypedArray_subarray(TaggedValue this_val, const std::vector<T
 }
 
 static TaggedValue TypedArray_set(TaggedValue this_val, const std::vector<TaggedValue>& args) {
-    if (!this_val.IsHeapObject() || !this_val.AsHeapObject()->IsTypedArray() || args.empty()) {
+    if (!this_val.IsHeapObject() || !this_val.AsHeapObject()->IsTypedArray()) {
+        SetTypeException("Method %TypedArray%.prototype.set called on incompatible receiver");
         return TaggedValue::Undefined();
     }
+    if (args.empty()) return TaggedValue::Undefined();
     auto* dst = static_cast<JSTypedArray*>(this_val.AsHeapObject());
+    if (dst->Buffer() && dst->Buffer()->IsDetached()) {
+        SetTypeException("Cannot perform %TypedArray%.prototype.set on a detached ArrayBuffer");
+        return TaggedValue::Undefined();
+    }
     size_t target_offset = 0;
     if (args.size() > 1 && args[1].IsNumber()) {
         double off = args[1].AsNumber();
@@ -5694,8 +5713,12 @@ static TaggedValue TypedArray_set(TaggedValue this_val, const std::vector<Tagged
 }
 
 static TaggedValue TypedArray_slice(TaggedValue this_val, const std::vector<TaggedValue>& args) {
-    if (!this_val.IsHeapObject() || !this_val.AsHeapObject()->IsTypedArray()) return TaggedValue::Undefined();
+    if (!this_val.IsHeapObject() || !this_val.AsHeapObject()->IsTypedArray()) { SetTypeException("Method %TypedArray%.prototype.slice called on incompatible receiver"); return TaggedValue::Undefined(); }
     auto* ta = static_cast<JSTypedArray*>(this_val.AsHeapObject());
+    if (ta->Buffer() && ta->Buffer()->IsDetached()) {
+        SetTypeException("Cannot perform %TypedArray%.prototype.slice on a detached ArrayBuffer");
+        return TaggedValue::Undefined();
+    }
     int64_t len = static_cast<int64_t>(ta->Length());
     int64_t begin = args.size() > 0 ? (args[0].IsSmi() ? args[0].AsSmi() : static_cast<int64_t>(args[0].AsNumber())) : 0;
     int64_t end = args.size() > 1 ? (args[1].IsSmi() ? args[1].AsSmi() : static_cast<int64_t>(args[1].AsNumber())) : len;
@@ -5719,9 +5742,13 @@ static TaggedValue TypedArray_slice(TaggedValue this_val, const std::vector<Tagg
 }
 
 static TaggedValue TypedArray_fill(TaggedValue this_val, const std::vector<TaggedValue>& args) {
-    if (!this_val.IsHeapObject() || !this_val.AsHeapObject()->IsTypedArray() || args.empty()) return this_val;
+    if (!this_val.IsHeapObject() || !this_val.AsHeapObject()->IsTypedArray()) { SetTypeException("Method %TypedArray%.prototype.fill called on incompatible receiver"); return TaggedValue::Undefined(); }
     auto* ta = static_cast<JSTypedArray*>(this_val.AsHeapObject());
-    TaggedValue val = args[0];
+    if (ta->Buffer() && ta->Buffer()->IsDetached()) {
+        SetTypeException("Cannot perform %TypedArray%.prototype.fill on a detached ArrayBuffer");
+        return TaggedValue::Undefined();
+    }
+    TaggedValue val = args.empty() ? TaggedValue::Undefined() : args[0];
     int64_t len = static_cast<int64_t>(ta->Length());
     int64_t start = args.size() > 1 ? (args[1].IsSmi() ? args[1].AsSmi() : static_cast<int64_t>(args[1].AsNumber())) : 0;
     int64_t end = args.size() > 2 ? (args[2].IsSmi() ? args[2].AsSmi() : static_cast<int64_t>(args[2].AsNumber())) : len;
@@ -5741,6 +5768,10 @@ static TaggedValue TypedArray_indexOf(TaggedValue this_val, const std::vector<Ta
         return TaggedValue::Undefined();
     }
     auto* ta = static_cast<JSTypedArray*>(this_val.AsHeapObject());
+    if (ta->Buffer() && ta->Buffer()->IsDetached()) {
+        SetTypeException("Cannot perform %TypedArray%.prototype.indexOf on a detached ArrayBuffer");
+        return TaggedValue::Undefined();
+    }
     int64_t len = static_cast<int64_t>(ta->Length());
     if (len == 0 || args.empty()) return TaggedValue::FromSmi(-1);
     TaggedValue target = args[0];
@@ -5765,6 +5796,10 @@ static TaggedValue TypedArray_includes(TaggedValue this_val, const std::vector<T
         return TaggedValue::Undefined();
     }
     auto* ta = static_cast<JSTypedArray*>(this_val.AsHeapObject());
+    if (ta->Buffer() && ta->Buffer()->IsDetached()) {
+        SetTypeException("Cannot perform %TypedArray%.prototype.includes on a detached ArrayBuffer");
+        return TaggedValue::Undefined();
+    }
     int64_t len = static_cast<int64_t>(ta->Length());
     if (len == 0 || args.empty()) return TaggedValue::FromBoolean(false);
     TaggedValue target = args[0];
@@ -5791,6 +5826,10 @@ static TaggedValue TypedArray_reverse(TaggedValue this_val, const std::vector<Ta
         return TaggedValue::Undefined();
     }
     auto* ta = static_cast<JSTypedArray*>(this_val.AsHeapObject());
+    if (ta->Buffer() && ta->Buffer()->IsDetached()) {
+        SetTypeException("Cannot perform %TypedArray%.prototype.reverse on a detached ArrayBuffer");
+        return TaggedValue::Undefined();
+    }
     size_t n = ta->Length();
     for (size_t i = 0; i < n / 2; ++i) {
         TaggedValue tmp = ta->GetElement(i);
@@ -5806,6 +5845,10 @@ static TaggedValue TypedArray_join(TaggedValue this_val, const std::vector<Tagge
         return TaggedValue::Undefined();
     }
     auto* ta = static_cast<JSTypedArray*>(this_val.AsHeapObject());
+    if (ta->Buffer() && ta->Buffer()->IsDetached()) {
+        SetTypeException("Cannot perform %TypedArray%.prototype.join on a detached ArrayBuffer");
+        return TaggedValue::Undefined();
+    }
     std::string sep = (!args.empty() && !args[0].IsUndefined()) ? args[0].ToString() : ",";
     std::string res;
     for (size_t i = 0; i < ta->Length(); ++i) {
@@ -5825,6 +5868,10 @@ static TaggedValue TypedArray_forEach(TaggedValue this_val, const std::vector<Ta
         return TaggedValue::Undefined();
     }
     auto* ta = static_cast<JSTypedArray*>(this_val.AsHeapObject());
+    if (ta->Buffer() && ta->Buffer()->IsDetached()) {
+        SetTypeException("Cannot perform %TypedArray%.prototype.forEach on a detached ArrayBuffer");
+        return TaggedValue::Undefined();
+    }
     TaggedValue cb = args[0];
     TaggedValue this_arg = args.size() > 1 ? args[1] : TaggedValue::Undefined();
     for (size_t i = 0; i < ta->Length(); ++i) {
@@ -5844,6 +5891,10 @@ static TaggedValue TypedArray_map(TaggedValue this_val, const std::vector<Tagged
         return TaggedValue::Undefined();
     }
     auto* ta = static_cast<JSTypedArray*>(this_val.AsHeapObject());
+    if (ta->Buffer() && ta->Buffer()->IsDetached()) {
+        SetTypeException("Cannot perform %TypedArray%.prototype.map on a detached ArrayBuffer");
+        return TaggedValue::Undefined();
+    }
     TaggedValue cb = args[0];
     TaggedValue this_arg = args.size() > 1 ? args[1] : TaggedValue::Undefined();
     Shape* root_shape = Realm::Current() ? Realm::Current()->GetRootShape() : nullptr;
@@ -5873,6 +5924,10 @@ static TaggedValue TypedArray_filter(TaggedValue this_val, const std::vector<Tag
         return TaggedValue::Undefined();
     }
     auto* ta = static_cast<JSTypedArray*>(this_val.AsHeapObject());
+    if (ta->Buffer() && ta->Buffer()->IsDetached()) {
+        SetTypeException("Cannot perform %TypedArray%.prototype.filter on a detached ArrayBuffer");
+        return TaggedValue::Undefined();
+    }
     TaggedValue cb = args[0];
     TaggedValue this_arg = args.size() > 1 ? args[1] : TaggedValue::Undefined();
     std::vector<TaggedValue> kept;
@@ -5909,6 +5964,10 @@ static TaggedValue TypedArray_reduce(TaggedValue this_val, const std::vector<Tag
         return TaggedValue::Undefined();
     }
     auto* ta = static_cast<JSTypedArray*>(this_val.AsHeapObject());
+    if (ta->Buffer() && ta->Buffer()->IsDetached()) {
+        SetTypeException("Cannot perform %TypedArray%.prototype.reduce on a detached ArrayBuffer");
+        return TaggedValue::Undefined();
+    }
     int64_t len = static_cast<int64_t>(ta->Length());
     TaggedValue cb = args[0];
     size_t i = 0;
@@ -5940,6 +5999,10 @@ static TaggedValue TypedArray_find(TaggedValue this_val, const std::vector<Tagge
         return TaggedValue::Undefined();
     }
     auto* ta = static_cast<JSTypedArray*>(this_val.AsHeapObject());
+    if (ta->Buffer() && ta->Buffer()->IsDetached()) {
+        SetTypeException("Cannot perform %TypedArray%.prototype.find on a detached ArrayBuffer");
+        return TaggedValue::Undefined();
+    }
     TaggedValue cb = args[0];
     TaggedValue this_arg = args.size() > 1 ? args[1] : TaggedValue::Undefined();
     for (size_t i = 0; i < ta->Length(); ++i) {
@@ -5963,6 +6026,10 @@ static TaggedValue TypedArray_findIndex(TaggedValue this_val, const std::vector<
         return TaggedValue::Undefined();
     }
     auto* ta = static_cast<JSTypedArray*>(this_val.AsHeapObject());
+    if (ta->Buffer() && ta->Buffer()->IsDetached()) {
+        SetTypeException("Cannot perform %TypedArray%.prototype.findIndex on a detached ArrayBuffer");
+        return TaggedValue::Undefined();
+    }
     TaggedValue cb = args[0];
     TaggedValue this_arg = args.size() > 1 ? args[1] : TaggedValue::Undefined();
     for (size_t i = 0; i < ta->Length(); ++i) {
@@ -5982,6 +6049,10 @@ static TaggedValue TypedArray_sort(TaggedValue this_val, const std::vector<Tagge
         return TaggedValue::Undefined();
     }
     auto* ta = static_cast<JSTypedArray*>(this_val.AsHeapObject());
+    if (ta->Buffer() && ta->Buffer()->IsDetached()) {
+        SetTypeException("Cannot perform %TypedArray%.prototype.sort on a detached ArrayBuffer");
+        return TaggedValue::Undefined();
+    }
     size_t n = ta->Length();
     if (n <= 1) return this_val;
     std::vector<TaggedValue> elems;
@@ -6024,6 +6095,10 @@ static TaggedValue TypedArray_every(TaggedValue this_val, const std::vector<Tagg
         return TaggedValue::Undefined();
     }
     auto* ta = static_cast<JSTypedArray*>(this_val.AsHeapObject());
+    if (ta->Buffer() && ta->Buffer()->IsDetached()) {
+        SetTypeException("Cannot perform %TypedArray%.prototype.every on a detached ArrayBuffer");
+        return TaggedValue::Undefined();
+    }
     TaggedValue cb = args[0];
     TaggedValue this_arg = args.size() > 1 ? args[1] : TaggedValue::Undefined();
     for (size_t i = 0; i < ta->Length(); ++i) {
@@ -6045,6 +6120,10 @@ static TaggedValue TypedArray_some(TaggedValue this_val, const std::vector<Tagge
         return TaggedValue::Undefined();
     }
     auto* ta = static_cast<JSTypedArray*>(this_val.AsHeapObject());
+    if (ta->Buffer() && ta->Buffer()->IsDetached()) {
+        SetTypeException("Cannot perform %TypedArray%.prototype.some on a detached ArrayBuffer");
+        return TaggedValue::Undefined();
+    }
     TaggedValue cb = args[0];
     TaggedValue this_arg = args.size() > 1 ? args[1] : TaggedValue::Undefined();
     for (size_t i = 0; i < ta->Length(); ++i) {
@@ -6062,6 +6141,10 @@ static TaggedValue TypedArray_at(TaggedValue this_val, const std::vector<TaggedV
         return TaggedValue::Undefined();
     }
     auto* ta = static_cast<JSTypedArray*>(this_val.AsHeapObject());
+    if (ta->Buffer() && ta->Buffer()->IsDetached()) {
+        SetTypeException("Cannot perform %TypedArray%.prototype.at on a detached ArrayBuffer");
+        return TaggedValue::Undefined();
+    }
     int64_t len = static_cast<int64_t>(ta->Length());
     int64_t relative_idx = args.empty() ? 0 : (args[0].IsSmi() ? args[0].AsSmi() : static_cast<int64_t>(args[0].ToDouble()));
     int64_t k = relative_idx >= 0 ? relative_idx : len + relative_idx;
@@ -6079,6 +6162,10 @@ static TaggedValue TypedArray_findLast(TaggedValue this_val, const std::vector<T
         return TaggedValue::Undefined();
     }
     auto* ta = static_cast<JSTypedArray*>(this_val.AsHeapObject());
+    if (ta->Buffer() && ta->Buffer()->IsDetached()) {
+        SetTypeException("Cannot perform %TypedArray%.prototype.findLast on a detached ArrayBuffer");
+        return TaggedValue::Undefined();
+    }
     TaggedValue cb = args[0];
     TaggedValue this_arg = args.size() > 1 ? args[1] : TaggedValue::Undefined();
     int64_t len = static_cast<int64_t>(ta->Length());
@@ -6101,6 +6188,10 @@ static TaggedValue TypedArray_findLastIndex(TaggedValue this_val, const std::vec
         return TaggedValue::Undefined();
     }
     auto* ta = static_cast<JSTypedArray*>(this_val.AsHeapObject());
+    if (ta->Buffer() && ta->Buffer()->IsDetached()) {
+        SetTypeException("Cannot perform %TypedArray%.prototype.findLastIndex on a detached ArrayBuffer");
+        return TaggedValue::Undefined();
+    }
     TaggedValue cb = args[0];
     TaggedValue this_arg = args.size() > 1 ? args[1] : TaggedValue::Undefined();
     int64_t len = static_cast<int64_t>(ta->Length());
@@ -6119,6 +6210,10 @@ static TaggedValue TypedArray_lastIndexOf(TaggedValue this_val, const std::vecto
         return TaggedValue::Undefined();
     }
     auto* ta = static_cast<JSTypedArray*>(this_val.AsHeapObject());
+    if (ta->Buffer() && ta->Buffer()->IsDetached()) {
+        SetTypeException("Cannot perform %TypedArray%.prototype.lastIndexOf on a detached ArrayBuffer");
+        return TaggedValue::Undefined();
+    }
     int64_t len = static_cast<int64_t>(ta->Length());
     if (len == 0 || args.empty()) return TaggedValue::FromSmi(-1);
     TaggedValue target = args[0];
@@ -6148,6 +6243,10 @@ static TaggedValue TypedArray_reduceRight(TaggedValue this_val, const std::vecto
         return TaggedValue::Undefined();
     }
     auto* ta = static_cast<JSTypedArray*>(this_val.AsHeapObject());
+    if (ta->Buffer() && ta->Buffer()->IsDetached()) {
+        SetTypeException("Cannot perform %TypedArray%.prototype.reduceRight on a detached ArrayBuffer");
+        return TaggedValue::Undefined();
+    }
     int64_t len = static_cast<int64_t>(ta->Length());
     TaggedValue cb = args[0];
     TaggedValue accum = TaggedValue::Undefined();
@@ -6175,6 +6274,10 @@ static TaggedValue TypedArray_copyWithin(TaggedValue this_val, const std::vector
         return TaggedValue::Undefined();
     }
     auto* ta = static_cast<JSTypedArray*>(this_val.AsHeapObject());
+    if (ta->Buffer() && ta->Buffer()->IsDetached()) {
+        SetTypeException("Cannot perform %TypedArray%.prototype.copyWithin on a detached ArrayBuffer");
+        return TaggedValue::Undefined();
+    }
     int64_t len = static_cast<int64_t>(ta->Length());
     int64_t target = args.empty() ? 0 : static_cast<int64_t>(args[0].ToDouble());
     int64_t start = args.size() > 1 ? static_cast<int64_t>(args[1].ToDouble()) : 0;
@@ -6203,6 +6306,10 @@ static TaggedValue TypedArray_toReversed(TaggedValue this_val, const std::vector
         return TaggedValue::Undefined();
     }
     auto* ta = static_cast<JSTypedArray*>(this_val.AsHeapObject());
+    if (ta->Buffer() && ta->Buffer()->IsDetached()) {
+        SetTypeException("Cannot perform %TypedArray%.prototype.toReversed on a detached ArrayBuffer");
+        return TaggedValue::Undefined();
+    }
     size_t len = ta->Length();
     Shape* root_shape = Realm::Current() ? Realm::Current()->GetRootShape() : nullptr;
     size_t elem_size = TypedArrayElementSize(ta->Kind());
@@ -6224,6 +6331,10 @@ static TaggedValue TypedArray_toSorted(TaggedValue this_val, const std::vector<T
         return TaggedValue::Undefined();
     }
     auto* ta = static_cast<JSTypedArray*>(this_val.AsHeapObject());
+    if (ta->Buffer() && ta->Buffer()->IsDetached()) {
+        SetTypeException("Cannot perform %TypedArray%.prototype.toSorted on a detached ArrayBuffer");
+        return TaggedValue::Undefined();
+    }
     size_t len = ta->Length();
     Shape* root_shape = Realm::Current() ? Realm::Current()->GetRootShape() : nullptr;
     size_t elem_size = TypedArrayElementSize(ta->Kind());
@@ -6246,6 +6357,10 @@ static TaggedValue TypedArray_with(TaggedValue this_val, const std::vector<Tagge
         return TaggedValue::Undefined();
     }
     auto* ta = static_cast<JSTypedArray*>(this_val.AsHeapObject());
+    if (ta->Buffer() && ta->Buffer()->IsDetached()) {
+        SetTypeException("Cannot perform %TypedArray%.prototype.with on a detached ArrayBuffer");
+        return TaggedValue::Undefined();
+    }
     int64_t len = static_cast<int64_t>(ta->Length());
     int64_t relative_idx = args.empty() ? 0 : static_cast<int64_t>(args[0].ToDouble());
     int64_t actual_idx = relative_idx >= 0 ? relative_idx : len + relative_idx;
@@ -6275,6 +6390,10 @@ static TaggedValue TypedArray_toLocaleString(TaggedValue this_val, const std::ve
         return TaggedValue::Undefined();
     }
     auto* ta = static_cast<JSTypedArray*>(this_val.AsHeapObject());
+    if (ta->Buffer() && ta->Buffer()->IsDetached()) {
+        SetTypeException("Cannot perform %TypedArray%.prototype.toLocaleString on a detached ArrayBuffer");
+        return TaggedValue::Undefined();
+    }
     size_t len = ta->Length();
     std::string res;
     for (size_t i = 0; i < len; ++i) {
@@ -6837,8 +6956,8 @@ static TaggedValue Set_entries(TaggedValue this_val, const std::vector<TaggedVal
 }
 
 static TaggedValue TypedArray_values(TaggedValue this_val, const std::vector<TaggedValue>&) {
-    auto* ta = (this_val.IsHeapObject() && this_val.AsHeapObject()->IsTypedArray())
-               ? static_cast<JSTypedArray*>(this_val.AsHeapObject()) : nullptr;
+    auto* ta = ValidateTypedArray(this_val, "values");
+    if (!ta) return TaggedValue::Undefined();
     auto idx_ptr = std::make_shared<size_t>(0);
     auto* iter_obj = AllocateRuntime<JSObject>(Realm::Current() ? Realm::Current()->GetRootShape() : nullptr);
     auto* next_fn = AllocateRuntime<JSNativeFunction>("next", [ta, idx_ptr](const std::vector<TaggedValue>&) -> TaggedValue {
@@ -6859,8 +6978,8 @@ static TaggedValue TypedArray_values(TaggedValue this_val, const std::vector<Tag
 }
 
 static TaggedValue TypedArray_keys(TaggedValue this_val, const std::vector<TaggedValue>&) {
-    auto* ta = (this_val.IsHeapObject() && this_val.AsHeapObject()->IsTypedArray())
-               ? static_cast<JSTypedArray*>(this_val.AsHeapObject()) : nullptr;
+    auto* ta = ValidateTypedArray(this_val, "keys");
+    if (!ta) return TaggedValue::Undefined();
     auto idx_ptr = std::make_shared<size_t>(0);
     auto* iter_obj = AllocateRuntime<JSObject>(Realm::Current() ? Realm::Current()->GetRootShape() : nullptr);
     auto* next_fn = AllocateRuntime<JSNativeFunction>("next", [ta, idx_ptr](const std::vector<TaggedValue>&) -> TaggedValue {
@@ -6881,8 +7000,8 @@ static TaggedValue TypedArray_keys(TaggedValue this_val, const std::vector<Tagge
 }
 
 static TaggedValue TypedArray_entries(TaggedValue this_val, const std::vector<TaggedValue>&) {
-    auto* ta = (this_val.IsHeapObject() && this_val.AsHeapObject()->IsTypedArray())
-               ? static_cast<JSTypedArray*>(this_val.AsHeapObject()) : nullptr;
+    auto* ta = ValidateTypedArray(this_val, "entries");
+    if (!ta) return TaggedValue::Undefined();
     auto idx_ptr = std::make_shared<size_t>(0);
     auto* iter_obj = AllocateRuntime<JSObject>(Realm::Current() ? Realm::Current()->GetRootShape() : nullptr);
     auto* next_fn = AllocateRuntime<JSNativeFunction>("next", [ta, idx_ptr](const std::vector<TaggedValue>&) -> TaggedValue {
@@ -8770,33 +8889,33 @@ void Realm::InitializeIntrinsics(Heap& heap) {
     global_object_->SetNamedProperty("DataView", TaggedValue::FromHeapObject(data_view_ctor), next_shape_id_);
 
     // TypedArray Shared Prototype
-    typed_array_prototype_->SetNamedProperty("set", TaggedValue::FromHeapObject(make_native("set", &TypedArray_set)), next_shape_id_);
-    typed_array_prototype_->SetNamedProperty("subarray", TaggedValue::FromHeapObject(make_native("subarray", &TypedArray_subarray)), next_shape_id_);
-    typed_array_prototype_->SetNamedProperty("slice", TaggedValue::FromHeapObject(make_native("slice", &TypedArray_slice)), next_shape_id_);
-    typed_array_prototype_->SetNamedProperty("fill", TaggedValue::FromHeapObject(make_native("fill", &TypedArray_fill)), next_shape_id_);
-    typed_array_prototype_->SetNamedProperty("indexOf", TaggedValue::FromHeapObject(make_native("indexOf", &TypedArray_indexOf)), next_shape_id_);
-    typed_array_prototype_->SetNamedProperty("includes", TaggedValue::FromHeapObject(make_native("includes", &TypedArray_includes)), next_shape_id_);
-    typed_array_prototype_->SetNamedProperty("join", TaggedValue::FromHeapObject(make_native("join", &TypedArray_join)), next_shape_id_);
-    typed_array_prototype_->SetNamedProperty("reverse", TaggedValue::FromHeapObject(make_native("reverse", &TypedArray_reverse)), next_shape_id_);
-    typed_array_prototype_->SetNamedProperty("forEach", TaggedValue::FromHeapObject(make_native("forEach", &TypedArray_forEach)), next_shape_id_);
-    typed_array_prototype_->SetNamedProperty("map", TaggedValue::FromHeapObject(make_native("map", &TypedArray_map)), next_shape_id_);
-    typed_array_prototype_->SetNamedProperty("filter", TaggedValue::FromHeapObject(make_native("filter", &TypedArray_filter)), next_shape_id_);
-    typed_array_prototype_->SetNamedProperty("reduce", TaggedValue::FromHeapObject(make_native("reduce", &TypedArray_reduce)), next_shape_id_);
-    typed_array_prototype_->SetNamedProperty("reduceRight", TaggedValue::FromHeapObject(make_native("reduceRight", &TypedArray_reduceRight)), next_shape_id_);
-    typed_array_prototype_->SetNamedProperty("find", TaggedValue::FromHeapObject(make_native("find", &TypedArray_find)), next_shape_id_);
-    typed_array_prototype_->SetNamedProperty("findIndex", TaggedValue::FromHeapObject(make_native("findIndex", &TypedArray_findIndex)), next_shape_id_);
-    typed_array_prototype_->SetNamedProperty("findLast", TaggedValue::FromHeapObject(make_native("findLast", &TypedArray_findLast)), next_shape_id_);
-    typed_array_prototype_->SetNamedProperty("findLastIndex", TaggedValue::FromHeapObject(make_native("findLastIndex", &TypedArray_findLastIndex)), next_shape_id_);
-    typed_array_prototype_->SetNamedProperty("lastIndexOf", TaggedValue::FromHeapObject(make_native("lastIndexOf", &TypedArray_lastIndexOf)), next_shape_id_);
-    typed_array_prototype_->SetNamedProperty("sort", TaggedValue::FromHeapObject(make_native("sort", &TypedArray_sort)), next_shape_id_);
-    typed_array_prototype_->SetNamedProperty("every", TaggedValue::FromHeapObject(make_native("every", &TypedArray_every)), next_shape_id_);
-    typed_array_prototype_->SetNamedProperty("some", TaggedValue::FromHeapObject(make_native("some", &TypedArray_some)), next_shape_id_);
-    typed_array_prototype_->SetNamedProperty("at", TaggedValue::FromHeapObject(make_native("at", &TypedArray_at)), next_shape_id_);
-    typed_array_prototype_->SetNamedProperty("copyWithin", TaggedValue::FromHeapObject(make_native("copyWithin", &TypedArray_copyWithin)), next_shape_id_);
-    typed_array_prototype_->SetNamedProperty("toReversed", TaggedValue::FromHeapObject(make_native("toReversed", &TypedArray_toReversed)), next_shape_id_);
-    typed_array_prototype_->SetNamedProperty("toSorted", TaggedValue::FromHeapObject(make_native("toSorted", &TypedArray_toSorted)), next_shape_id_);
-    typed_array_prototype_->SetNamedProperty("with", TaggedValue::FromHeapObject(make_native("with", &TypedArray_with)), next_shape_id_);
-    typed_array_prototype_->SetNamedProperty("toLocaleString", TaggedValue::FromHeapObject(make_native("toLocaleString", &TypedArray_toLocaleString)), next_shape_id_);
+    typed_array_prototype_->SetNamedProperty("set", TaggedValue::FromHeapObject(make_native("set", &TypedArray_set, 1)), next_shape_id_);
+    typed_array_prototype_->SetNamedProperty("subarray", TaggedValue::FromHeapObject(make_native("subarray", &TypedArray_subarray, 2)), next_shape_id_);
+    typed_array_prototype_->SetNamedProperty("slice", TaggedValue::FromHeapObject(make_native("slice", &TypedArray_slice, 2)), next_shape_id_);
+    typed_array_prototype_->SetNamedProperty("fill", TaggedValue::FromHeapObject(make_native("fill", &TypedArray_fill, 1)), next_shape_id_);
+    typed_array_prototype_->SetNamedProperty("indexOf", TaggedValue::FromHeapObject(make_native("indexOf", &TypedArray_indexOf, 1)), next_shape_id_);
+    typed_array_prototype_->SetNamedProperty("includes", TaggedValue::FromHeapObject(make_native("includes", &TypedArray_includes, 1)), next_shape_id_);
+    typed_array_prototype_->SetNamedProperty("join", TaggedValue::FromHeapObject(make_native("join", &TypedArray_join, 1)), next_shape_id_);
+    typed_array_prototype_->SetNamedProperty("reverse", TaggedValue::FromHeapObject(make_native("reverse", &TypedArray_reverse, 0)), next_shape_id_);
+    typed_array_prototype_->SetNamedProperty("forEach", TaggedValue::FromHeapObject(make_native("forEach", &TypedArray_forEach, 1)), next_shape_id_);
+    typed_array_prototype_->SetNamedProperty("map", TaggedValue::FromHeapObject(make_native("map", &TypedArray_map, 1)), next_shape_id_);
+    typed_array_prototype_->SetNamedProperty("filter", TaggedValue::FromHeapObject(make_native("filter", &TypedArray_filter, 1)), next_shape_id_);
+    typed_array_prototype_->SetNamedProperty("reduce", TaggedValue::FromHeapObject(make_native("reduce", &TypedArray_reduce, 1)), next_shape_id_);
+    typed_array_prototype_->SetNamedProperty("reduceRight", TaggedValue::FromHeapObject(make_native("reduceRight", &TypedArray_reduceRight, 1)), next_shape_id_);
+    typed_array_prototype_->SetNamedProperty("find", TaggedValue::FromHeapObject(make_native("find", &TypedArray_find, 1)), next_shape_id_);
+    typed_array_prototype_->SetNamedProperty("findIndex", TaggedValue::FromHeapObject(make_native("findIndex", &TypedArray_findIndex, 1)), next_shape_id_);
+    typed_array_prototype_->SetNamedProperty("findLast", TaggedValue::FromHeapObject(make_native("findLast", &TypedArray_findLast, 1)), next_shape_id_);
+    typed_array_prototype_->SetNamedProperty("findLastIndex", TaggedValue::FromHeapObject(make_native("findLastIndex", &TypedArray_findLastIndex, 1)), next_shape_id_);
+    typed_array_prototype_->SetNamedProperty("lastIndexOf", TaggedValue::FromHeapObject(make_native("lastIndexOf", &TypedArray_lastIndexOf, 1)), next_shape_id_);
+    typed_array_prototype_->SetNamedProperty("sort", TaggedValue::FromHeapObject(make_native("sort", &TypedArray_sort, 1)), next_shape_id_);
+    typed_array_prototype_->SetNamedProperty("every", TaggedValue::FromHeapObject(make_native("every", &TypedArray_every, 1)), next_shape_id_);
+    typed_array_prototype_->SetNamedProperty("some", TaggedValue::FromHeapObject(make_native("some", &TypedArray_some, 1)), next_shape_id_);
+    typed_array_prototype_->SetNamedProperty("at", TaggedValue::FromHeapObject(make_native("at", &TypedArray_at, 1)), next_shape_id_);
+    typed_array_prototype_->SetNamedProperty("copyWithin", TaggedValue::FromHeapObject(make_native("copyWithin", &TypedArray_copyWithin, 2)), next_shape_id_);
+    typed_array_prototype_->SetNamedProperty("toReversed", TaggedValue::FromHeapObject(make_native("toReversed", &TypedArray_toReversed, 0)), next_shape_id_);
+    typed_array_prototype_->SetNamedProperty("toSorted", TaggedValue::FromHeapObject(make_native("toSorted", &TypedArray_toSorted, 1)), next_shape_id_);
+    typed_array_prototype_->SetNamedProperty("with", TaggedValue::FromHeapObject(make_native("with", &TypedArray_with, 2)), next_shape_id_);
+    typed_array_prototype_->SetNamedProperty("toLocaleString", TaggedValue::FromHeapObject(make_native("toLocaleString", &TypedArray_toLocaleString, 0)), next_shape_id_);
     if (array_prototype_) {
         typed_array_prototype_->SetNamedProperty("toString", array_prototype_->GetNamedProperty("toString"), next_shape_id_);
         typed_array_prototype_->SetOwnPropertyAttributes("toString", PropertyAttributes::Writable | PropertyAttributes::Configurable);
