@@ -1597,6 +1597,256 @@ void InitializeIntl(Realm& realm) {
     seg_ctor->SetIsConstructor(true);
     intl_obj->SetNamedProperty("Segmenter", TaggedValue::FromHeapObject(seg_ctor), next_sid);
 
+    // Intl.Locale (ECMA-402 §14)
+    auto* locale_proto = AllocateRuntime<JSObject>(root);
+    if (realm.GetObjectPrototype()) locale_proto->SetPrototype(realm.GetObjectPrototype());
+    locale_proto->SetNamedProperty("@@toStringTag", TaggedValue::FromHeapObject(AllocateRuntime<JSString>("Intl.Locale")), next_sid);
+    locale_proto->SetOwnPropertyAttributes("@@toStringTag", PropertyAttributes::Configurable);
+
+    auto require_locale = [](TaggedValue this_val, const char* name) -> JSObject* {
+        if (!this_val.IsHeapObject() || !this_val.AsHeapObject()->IsJSObject() ||
+            !static_cast<JSObject*>(this_val.AsHeapObject())->HasOwnProperty("__locale_tag__")) {
+            if (Interpreter::Current()) {
+                Interpreter::Current()->SetPendingException(TaggedValue::FromHeapObject(
+                    AllocateRuntime<JSError>("TypeError", std::string("Intl.Locale.prototype.") + name + " called on incompatible receiver")));
+            }
+            return nullptr;
+        }
+        return static_cast<JSObject*>(this_val.AsHeapObject());
+    };
+
+    auto build_locale_obj = [root, &next_sid, locale_proto](const BCP47Locale& loc) -> JSObject* {
+        auto* inst = AllocateRuntime<JSObject>(root);
+        inst->SetPrototype(locale_proto);
+        std::string base = loc.language;
+        if (!loc.script.empty()) base += "-" + loc.script;
+        if (!loc.region.empty()) base += "-" + loc.region;
+        for (const auto& v : loc.variants) base += "-" + v;
+        std::string full = base;
+        if (!loc.extensions.empty()) {
+            std::vector<std::string> keys;
+            keys.reserve(loc.extensions.size());
+            for (const auto& kv : loc.extensions) keys.push_back(kv.first);
+            std::sort(keys.begin(), keys.end());
+            full += "-u";
+            for (const auto& k : keys) {
+                full += "-" + k;
+                const auto& val = loc.extensions.at(k);
+                if (!val.empty() && val != "true") full += "-" + val;
+            }
+        }
+        inst->SetNamedProperty("__locale_tag__", TaggedValue::FromHeapObject(AllocateRuntime<JSString>(full)), next_sid);
+        inst->SetNamedProperty("__locale_base__", TaggedValue::FromHeapObject(AllocateRuntime<JSString>(base)), next_sid);
+        inst->SetNamedProperty("__locale_lang__", TaggedValue::FromHeapObject(AllocateRuntime<JSString>(loc.language)), next_sid);
+        if (!loc.script.empty()) inst->SetNamedProperty("__locale_script__", TaggedValue::FromHeapObject(AllocateRuntime<JSString>(loc.script)), next_sid);
+        if (!loc.region.empty()) inst->SetNamedProperty("__locale_region__", TaggedValue::FromHeapObject(AllocateRuntime<JSString>(loc.region)), next_sid);
+        auto it = loc.extensions.find("ca");
+        if (it != loc.extensions.end()) inst->SetNamedProperty("__locale_ca__", TaggedValue::FromHeapObject(AllocateRuntime<JSString>(it->second)), next_sid);
+        it = loc.extensions.find("co");
+        if (it != loc.extensions.end()) inst->SetNamedProperty("__locale_co__", TaggedValue::FromHeapObject(AllocateRuntime<JSString>(it->second)), next_sid);
+        it = loc.extensions.find("nu");
+        if (it != loc.extensions.end()) inst->SetNamedProperty("__locale_nu__", TaggedValue::FromHeapObject(AllocateRuntime<JSString>(it->second)), next_sid);
+        it = loc.extensions.find("hc");
+        if (it != loc.extensions.end()) inst->SetNamedProperty("__locale_hc__", TaggedValue::FromHeapObject(AllocateRuntime<JSString>(it->second)), next_sid);
+        it = loc.extensions.find("kf");
+        if (it != loc.extensions.end()) inst->SetNamedProperty("__locale_kf__", TaggedValue::FromHeapObject(AllocateRuntime<JSString>(it->second)), next_sid);
+        it = loc.extensions.find("kn");
+        if (it != loc.extensions.end()) {
+            bool kn = (it->second == "true" || it->second.empty());
+            inst->SetNamedProperty("__locale_kn__", TaggedValue::FromBoolean(kn), next_sid);
+        } else {
+            inst->SetNamedProperty("__locale_kn__", TaggedValue::FromBoolean(false), next_sid);
+        }
+        return inst;
+    };
+
+    auto def_loc_getter = [&](const char* name, const char* slot) {
+        std::string gname = std::string("get ") + name;
+        auto* fn = make_native(gname, [require_locale, name, slot](TaggedValue this_val, const std::vector<TaggedValue>&) -> TaggedValue {
+            auto* inst = require_locale(this_val, name);
+            if (!inst) return TaggedValue::Undefined();
+            return inst->HasOwnProperty(slot) ? inst->GetNamedProperty(slot) : TaggedValue::Undefined();
+        });
+        fn->SetNamedProperty("length", TaggedValue::FromSmi(0), next_sid);
+        fn->SetOwnPropertyAttributes("length", PropertyAttributes::Configurable);
+        locale_proto->SetAccessor(name, TaggedValue::FromHeapObject(fn), TaggedValue::Undefined(), PropertyAttributes::Configurable);
+    };
+    def_loc_getter("baseName", "__locale_base__");
+    def_loc_getter("language", "__locale_lang__");
+    def_loc_getter("script", "__locale_script__");
+    def_loc_getter("region", "__locale_region__");
+    def_loc_getter("calendar", "__locale_ca__");
+    def_loc_getter("collation", "__locale_co__");
+    def_loc_getter("numberingSystem", "__locale_nu__");
+    def_loc_getter("hourCycle", "__locale_hc__");
+    def_loc_getter("caseFirst", "__locale_kf__");
+    def_loc_getter("numeric", "__locale_kn__");
+
+    auto* loc_to_str = make_native("toString", [require_locale](TaggedValue this_val, const std::vector<TaggedValue>&) -> TaggedValue {
+        auto* inst = require_locale(this_val, "toString");
+        if (!inst) return TaggedValue::Undefined();
+        return inst->GetNamedProperty("__locale_tag__");
+    });
+    loc_to_str->SetNamedProperty("length", TaggedValue::FromSmi(0), next_sid);
+    loc_to_str->SetOwnPropertyAttributes("length", PropertyAttributes::Configurable);
+    locale_proto->SetNamedProperty("toString", TaggedValue::FromHeapObject(loc_to_str), next_sid);
+    locale_proto->SetOwnPropertyAttributes("toString", PropertyAttributes::Writable | PropertyAttributes::Configurable);
+
+    auto* loc_max = make_native("maximize", [require_locale, build_locale_obj](TaggedValue this_val, const std::vector<TaggedValue>&) -> TaggedValue {
+        auto* inst = require_locale(this_val, "maximize");
+        if (!inst) return TaggedValue::Undefined();
+        BCP47Locale loc = BCP47Locale::Parse(inst->GetNamedProperty("__locale_tag__").ToString());
+        if (loc.script.empty()) {
+            if (loc.language == "en" || loc.language == "fr" || loc.language == "de" || loc.language == "es") loc.script = "Latn";
+            else if (loc.language == "zh") loc.script = (loc.region == "TW" || loc.region == "HK") ? "Hant" : "Hans";
+            else if (loc.language == "ja") loc.script = "Jpan";
+            else if (loc.language == "ko") loc.script = "Kore";
+            else if (loc.language == "ar") loc.script = "Arab";
+            else if (loc.language == "ru") loc.script = "Cyrl";
+        }
+        if (loc.region.empty()) {
+            if (loc.language == "en") loc.region = "US";
+            else if (loc.language == "fr") loc.region = "FR";
+            else if (loc.language == "de") loc.region = "DE";
+            else if (loc.language == "es") loc.region = "ES";
+            else if (loc.language == "zh") loc.region = "CN";
+            else if (loc.language == "ja") loc.region = "JP";
+            else if (loc.language == "ko") loc.region = "KR";
+            else if (loc.language == "ru") loc.region = "RU";
+            else if (loc.language == "ar") loc.region = "EG";
+        }
+        return TaggedValue::FromHeapObject(build_locale_obj(loc));
+    });
+    loc_max->SetNamedProperty("length", TaggedValue::FromSmi(0), next_sid);
+    loc_max->SetOwnPropertyAttributes("length", PropertyAttributes::Configurable);
+    locale_proto->SetNamedProperty("maximize", TaggedValue::FromHeapObject(loc_max), next_sid);
+    locale_proto->SetOwnPropertyAttributes("maximize", PropertyAttributes::Writable | PropertyAttributes::Configurable);
+
+    auto* loc_min = make_native("minimize", [require_locale, build_locale_obj](TaggedValue this_val, const std::vector<TaggedValue>&) -> TaggedValue {
+        auto* inst = require_locale(this_val, "minimize");
+        if (!inst) return TaggedValue::Undefined();
+        BCP47Locale loc = BCP47Locale::Parse(inst->GetNamedProperty("__locale_tag__").ToString());
+        if (loc.language == "en" && loc.script == "Latn" && loc.region == "US") { loc.script.clear(); loc.region.clear(); }
+        else if (loc.language == "fr" && loc.script == "Latn" && loc.region == "FR") { loc.script.clear(); loc.region.clear(); }
+        else if (loc.language == "de" && loc.script == "Latn" && loc.region == "DE") { loc.script.clear(); loc.region.clear(); }
+        else if (loc.language == "zh" && loc.script == "Hans" && loc.region == "CN") { loc.script.clear(); loc.region.clear(); }
+        else if (loc.language == "ja" && loc.script == "Jpan" && loc.region == "JP") { loc.script.clear(); loc.region.clear(); }
+        return TaggedValue::FromHeapObject(build_locale_obj(loc));
+    });
+    loc_min->SetNamedProperty("length", TaggedValue::FromSmi(0), next_sid);
+    loc_min->SetOwnPropertyAttributes("length", PropertyAttributes::Configurable);
+    locale_proto->SetNamedProperty("minimize", TaggedValue::FromHeapObject(loc_min), next_sid);
+    locale_proto->SetOwnPropertyAttributes("minimize", PropertyAttributes::Writable | PropertyAttributes::Configurable);
+
+    auto* locale_ctor = make_native("Locale", [build_locale_obj](const std::vector<TaggedValue>& args) -> TaggedValue {
+        if (!Interpreter::Current() || Interpreter::Current()->GetNewTarget().IsUndefined()) {
+            if (Interpreter::Current()) {
+                Interpreter::Current()->SetPendingException(TaggedValue::FromHeapObject(
+                    AllocateRuntime<JSError>("TypeError", "Constructor Intl.Locale requires 'new'")));
+            }
+            return TaggedValue::Undefined();
+        }
+        if (args.empty() || (!args[0].IsString() && (!args[0].IsHeapObject() || !args[0].AsHeapObject()->IsJSObject()))) {
+            Interpreter::Current()->SetPendingException(TaggedValue::FromHeapObject(
+                AllocateRuntime<JSError>("TypeError", "First argument to Intl.Locale constructor can't be empty or missing")));
+            return TaggedValue::Undefined();
+        }
+        std::string tag;
+        if (args[0].IsString()) {
+            tag = args[0].ToString();
+        } else {
+            auto* o = static_cast<JSObject*>(args[0].AsHeapObject());
+            tag = o->HasOwnProperty("__locale_tag__") ? o->GetNamedProperty("__locale_tag__").ToString() : args[0].ToString();
+            if (Interpreter::Current()->HasPendingException()) return TaggedValue::Undefined();
+        }
+        BCP47Locale loc = BCP47Locale::Parse(tag);
+        if (!loc.is_valid) {
+            Interpreter::Current()->SetPendingException(TaggedValue::FromHeapObject(
+                AllocateRuntime<JSError>("RangeError", "Incorrect locale information provided")));
+            return TaggedValue::Undefined();
+        }
+        if (args.size() > 1 && !args[1].IsUndefined()) {
+            if (!args[1].IsHeapObject() || !args[1].AsHeapObject()->IsJSObject()) {
+                Interpreter::Current()->SetPendingException(TaggedValue::FromHeapObject(
+                    AllocateRuntime<JSError>("TypeError", "Options argument to Intl.Locale must be an object")));
+                return TaggedValue::Undefined();
+            }
+            auto* opts = static_cast<JSObject*>(args[1].AsHeapObject());
+            auto get_opt = [&](const char* k, std::string& out) -> bool {
+                TaggedValue v = opts->GetNamedProperty(k);
+                if (Interpreter::Current()->HasPendingException()) return false;
+                if (!v.IsUndefined()) {
+                    out = v.ToString();
+                    if (Interpreter::Current()->HasPendingException()) return false;
+                }
+                return true;
+            };
+            std::string lang, scr, reg, ca, co, nu, hc, kf;
+            if (!get_opt("language", lang) || !get_opt("script", scr) || !get_opt("region", reg) ||
+                !get_opt("calendar", ca) || !get_opt("collation", co) || !get_opt("numberingSystem", nu) ||
+                !get_opt("hourCycle", hc) || !get_opt("caseFirst", kf)) return TaggedValue::Undefined();
+            if (!lang.empty()) loc.language = ToLowerAscii(lang);
+            if (!scr.empty()) loc.script = ToTitleAscii(scr);
+            if (!reg.empty()) loc.region = ToUpperAscii(reg);
+            auto valid_type = [](const std::string& s) {
+                if (s.size() < 3 || s.size() > 8) return false;
+                for (char c : s) if (!IsAsciiAlphanum(c)) return false;
+                return true;
+            };
+            if (!ca.empty()) {
+                if (!valid_type(ca)) {
+                    Interpreter::Current()->SetPendingException(TaggedValue::FromHeapObject(AllocateRuntime<JSError>("RangeError", "Invalid calendar option")));
+                    return TaggedValue::Undefined();
+                }
+                loc.extensions["ca"] = ToLowerAscii(ca);
+            }
+            if (!co.empty()) {
+                if (!valid_type(co)) {
+                    Interpreter::Current()->SetPendingException(TaggedValue::FromHeapObject(AllocateRuntime<JSError>("RangeError", "Invalid collation option")));
+                    return TaggedValue::Undefined();
+                }
+                loc.extensions["co"] = ToLowerAscii(co);
+            }
+            if (!nu.empty()) {
+                if (!valid_type(nu)) {
+                    Interpreter::Current()->SetPendingException(TaggedValue::FromHeapObject(AllocateRuntime<JSError>("RangeError", "Invalid numberingSystem option")));
+                    return TaggedValue::Undefined();
+                }
+                loc.extensions["nu"] = ToLowerAscii(nu);
+            }
+            if (!hc.empty()) {
+                if (hc != "h11" && hc != "h12" && hc != "h23" && hc != "h24") {
+                    Interpreter::Current()->SetPendingException(TaggedValue::FromHeapObject(AllocateRuntime<JSError>("RangeError", "Invalid hourCycle option")));
+                    return TaggedValue::Undefined();
+                }
+                loc.extensions["hc"] = hc;
+            }
+            if (!kf.empty()) {
+                if (kf != "upper" && kf != "lower" && kf != "false") {
+                    Interpreter::Current()->SetPendingException(TaggedValue::FromHeapObject(AllocateRuntime<JSError>("RangeError", "Invalid caseFirst option")));
+                    return TaggedValue::Undefined();
+                }
+                loc.extensions["kf"] = kf;
+            }
+            TaggedValue kn_v = opts->GetNamedProperty("numeric");
+            if (Interpreter::Current()->HasPendingException()) return TaggedValue::Undefined();
+            if (!kn_v.IsUndefined()) {
+                loc.extensions["kn"] = kn_v.ToBoolean() ? "true" : "false";
+            }
+        }
+        return TaggedValue::FromHeapObject(build_locale_obj(loc));
+    });
+    locale_ctor->SetNamedProperty("length", TaggedValue::FromSmi(1), next_sid);
+    locale_ctor->SetOwnPropertyAttributes("length", PropertyAttributes::Configurable);
+    locale_ctor->AddCapturedRoot(TaggedValue::FromHeapObject(locale_proto));
+    locale_ctor->SetNamedProperty("prototype", TaggedValue::FromHeapObject(locale_proto), next_sid);
+    locale_ctor->SetOwnPropertyAttributes("prototype", PropertyAttributes::None);
+    locale_ctor->SetIsConstructor(true);
+    locale_proto->SetNamedProperty("constructor", TaggedValue::FromHeapObject(locale_ctor), next_sid);
+    locale_proto->SetOwnPropertyAttributes("constructor", PropertyAttributes::Writable | PropertyAttributes::Configurable);
+    intl_obj->SetNamedProperty("Locale", TaggedValue::FromHeapObject(locale_ctor), next_sid);
+    intl_obj->SetOwnPropertyAttributes("Locale", PropertyAttributes::Writable | PropertyAttributes::Configurable);
+
     // Register Intl on Global Object
     realm.GetGlobalObject()->SetNamedProperty("Intl", TaggedValue::FromHeapObject(intl_obj), next_sid);
 }
