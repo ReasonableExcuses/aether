@@ -1205,11 +1205,17 @@ void BytecodeEmitter::VisitPropertyAssign(PropertyAssignExpr* node) {
     // 2. Evaluate value
     node->Value()->Accept(this);
 
-    // 3. Emit StaNamed (acc -> obj.prop)
+    // 3. Emit StaPrivate / StaNamed (acc -> obj.prop)
     std::string prop = node->Property();
     if (prop.rfind("__private__", 0) == 0) {
         std::string raw = prop.substr(11);
-        prop = "__private__" + LookupPrivateName(raw);
+        auto* s = InternString(LookupPrivateName(raw));
+        uint16_t name_idx = bytecode_->AddConstant(TaggedValue::FromHeapObject(s));
+        bytecode_->EmitOpcode(Opcode::StaPrivate);
+        bytecode_->EmitU8(obj_reg);
+        bytecode_->EmitU16(name_idx);
+        FreeRegister(obj_reg);
+        return;
     }
     auto* s = InternString(prop);
     uint16_t name_idx = bytecode_->AddConstant(TaggedValue::FromHeapObject(s));
@@ -1462,6 +1468,47 @@ void BytecodeEmitter::VisitCall(CallExpr* node) {
         CleanupCallArguments(has_spread, arr_reg, args_start, arg_count);
         FreeRegister(callee_reg);
         FreeRegister(key_reg);
+        FreeRegister(this_reg);
+        return;
+    }
+
+    if (auto* priv = dynamic_cast<PrivateAccessExpr*>(node->Callee())) {
+        uint8_t this_reg = AllocateRegister();
+        priv->Object()->Accept(this);
+        bytecode_->EmitOpcode(Opcode::Star);
+        bytecode_->EmitU8(this_reg);
+
+        uint16_t name_idx = bytecode_->AddConstant(TaggedValue::FromHeapObject(InternString(LookupPrivateName(priv->Name()))));
+        bytecode_->EmitOpcode(Opcode::LdaPrivate);
+        bytecode_->EmitU8(this_reg);
+        bytecode_->EmitU16(name_idx);
+
+        uint8_t callee_reg = AllocateRegister();
+        bytecode_->EmitOpcode(Opcode::Star);
+        bytecode_->EmitU8(callee_reg);
+
+        bool has_spread = false;
+        uint8_t arr_reg = 0, args_start = 0, arg_count = 0;
+        EmitCallArguments(node->Args(), has_spread, arr_reg, args_start, arg_count);
+
+        uint16_t call_slot = next_feedback_slot_++;
+        if (has_spread) {
+            bytecode_->EmitOpcode(Opcode::CallMethodWithSpread);
+            bytecode_->EmitU8(callee_reg);
+            bytecode_->EmitU8(this_reg);
+            bytecode_->EmitU8(arr_reg);
+            bytecode_->EmitU16(call_slot);
+        } else {
+            bytecode_->EmitOpcode(Opcode::CallMethod);
+            bytecode_->EmitU8(callee_reg);
+            bytecode_->EmitU8(this_reg);
+            bytecode_->EmitU8(args_start);
+            bytecode_->EmitU8(arg_count);
+            bytecode_->EmitU16(call_slot);
+        }
+
+        CleanupCallArguments(has_spread, arr_reg, args_start, arg_count);
+        FreeRegister(callee_reg);
         FreeRegister(this_reg);
         return;
     }
@@ -3855,12 +3902,107 @@ void BytecodeEmitter::VisitSpread(SpreadExpr* node) {
 }
 
 void BytecodeEmitter::VisitYield(YieldExpr* node) {
+    if (!node->IsDelegate()) {
+        if (node->GetExpr()) {
+            node->GetExpr()->Accept(this);
+        } else {
+            bytecode_->EmitOpcode(Opcode::LdaUndefined);
+        }
+        bytecode_->EmitOpcode(Opcode::Yield);
+        return;
+    }
+
     if (node->GetExpr()) {
         node->GetExpr()->Accept(this);
     } else {
         bytecode_->EmitOpcode(Opcode::LdaUndefined);
     }
+    uint8_t src_reg = AllocateRegister();
+    bytecode_->EmitOpcode(Opcode::Star);
+    bytecode_->EmitU8(src_reg);
+
+    uint16_t iter_sym_idx = bytecode_->AddConstant(TaggedValue::FromHeapObject(InternString("@@iterator")));
+    uint16_t slot1 = next_feedback_slot_++;
+    bytecode_->EmitOpcode(Opcode::LdaNamed);
+    bytecode_->EmitU8(src_reg);
+    bytecode_->EmitU16(iter_sym_idx);
+    bytecode_->EmitU16(slot1);
+
+    uint8_t iter_fn_reg = AllocateRegister();
+    bytecode_->EmitOpcode(Opcode::Star);
+    bytecode_->EmitU8(iter_fn_reg);
+
+    uint16_t slot2 = next_feedback_slot_++;
+    bytecode_->EmitOpcode(Opcode::CallMethod);
+    bytecode_->EmitU8(iter_fn_reg);
+    bytecode_->EmitU8(src_reg);
+    bytecode_->EmitU8(0);
+    bytecode_->EmitU8(0);
+    bytecode_->EmitU16(slot2);
+
+    uint8_t iter_reg = AllocateRegister();
+    bytecode_->EmitOpcode(Opcode::Star);
+    bytecode_->EmitU8(iter_reg);
+
+    uint16_t next_idx = bytecode_->AddConstant(TaggedValue::FromHeapObject(InternString("next")));
+    uint16_t done_idx = bytecode_->AddConstant(TaggedValue::FromHeapObject(InternString("done")));
+    uint16_t value_idx = bytecode_->AddConstant(TaggedValue::FromHeapObject(InternString("value")));
+
+    Label loop_head;
+    Label loop_exit;
+    Bind(loop_head);
+
+    uint16_t slot3 = next_feedback_slot_++;
+    bytecode_->EmitOpcode(Opcode::LdaNamed);
+    bytecode_->EmitU8(iter_reg);
+    bytecode_->EmitU16(next_idx);
+    bytecode_->EmitU16(slot3);
+
+    uint8_t next_fn_reg = AllocateRegister();
+    bytecode_->EmitOpcode(Opcode::Star);
+    bytecode_->EmitU8(next_fn_reg);
+
+    uint16_t slot4 = next_feedback_slot_++;
+    bytecode_->EmitOpcode(Opcode::CallMethod);
+    bytecode_->EmitU8(next_fn_reg);
+    bytecode_->EmitU8(iter_reg);
+    bytecode_->EmitU8(0);
+    bytecode_->EmitU8(0);
+    bytecode_->EmitU16(slot4);
+
+    uint8_t step_reg = AllocateRegister();
+    bytecode_->EmitOpcode(Opcode::Star);
+    bytecode_->EmitU8(step_reg);
+
+    uint16_t slot5 = next_feedback_slot_++;
+    bytecode_->EmitOpcode(Opcode::LdaNamed);
+    bytecode_->EmitU8(step_reg);
+    bytecode_->EmitU16(done_idx);
+    bytecode_->EmitU16(slot5);
+
+    EmitJump(Opcode::JumpIfTrue, loop_exit);
+
+    uint16_t slot6 = next_feedback_slot_++;
+    bytecode_->EmitOpcode(Opcode::LdaNamed);
+    bytecode_->EmitU8(step_reg);
+    bytecode_->EmitU16(value_idx);
+    bytecode_->EmitU16(slot6);
+
     bytecode_->EmitOpcode(Opcode::Yield);
+    EmitJump(Opcode::Jump, loop_head);
+
+    Bind(loop_exit);
+    uint16_t slot7 = next_feedback_slot_++;
+    bytecode_->EmitOpcode(Opcode::LdaNamed);
+    bytecode_->EmitU8(step_reg);
+    bytecode_->EmitU16(value_idx);
+    bytecode_->EmitU16(slot7);
+
+    FreeRegister(step_reg);
+    FreeRegister(next_fn_reg);
+    FreeRegister(iter_reg);
+    FreeRegister(iter_fn_reg);
+    FreeRegister(src_reg);
 }
 
 void BytecodeEmitter::VisitAwait(AwaitExpr* node) {

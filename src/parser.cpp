@@ -646,6 +646,18 @@ std::unique_ptr<Stmt> Parser::ParseVarDecl(bool is_const, VarDeclStmt::Kind kind
         } else {
             name_tok = Consume(TokenKind::Identifier, "Expected identifier in variable declaration");
         }
+        if (name_tok.has_escape && IsReservedWord(name_tok.text)) {
+            throw std::runtime_error("SyntaxError: Escaped characters not allowed in reserved words");
+        }
+        if (name_tok.text == "await" && (in_async_ || is_module_)) {
+            throw std::runtime_error("SyntaxError: 'await' is a reserved identifier in this context");
+        }
+        if (name_tok.text == "yield" && (in_generator_ || strict_mode_)) {
+            throw std::runtime_error("SyntaxError: 'yield' is a reserved identifier in this context");
+        }
+        if (IsStrictReservedWord(name_tok.text) && (strict_mode_ || is_module_)) {
+            throw std::runtime_error("SyntaxError: Unexpected strict reserved word: " + name_tok.text);
+        }
         std::unique_ptr<Expr> init = nullptr;
         if (Match(TokenKind::Equal)) {
             init = ParseExpression();

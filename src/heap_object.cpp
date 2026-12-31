@@ -1,5 +1,6 @@
 #include "aether/heap_object.h"
 #include "aether/runtime.h"
+#include "aether/interpreter.h"
 #include "aether/typed_array.h"
 #include "aether/bytecode.h"
 #include "aether/bounded_regex.h"
@@ -1618,6 +1619,45 @@ std::vector<TaggedValue> JSSet::Values() const {
 }
 
 // JSPromise Implementation
+static void ResolvePromiseValue(JSPromise* downstream, TaggedValue val, MicrotaskQueue& queue) {
+    if (!downstream) return;
+    if (val.IsHeapObject() && val.AsHeapObject() == downstream) {
+        downstream->Reject(TaggedValue::FromHeapObject(AllocateRuntime<JSError>("TypeError", "Chaining cycle detected for promise")), queue);
+        return;
+    }
+    if (val.IsHeapObject() && val.AsHeapObject()->IsPromise()) {
+        auto* inner = static_cast<JSPromise*>(val.AsHeapObject());
+        if (inner->State() == PromiseState::Fulfilled) {
+            ResolvePromiseValue(downstream, inner->Result(), queue);
+        } else if (inner->State() == PromiseState::Rejected) {
+            downstream->Reject(inner->Result(), queue);
+        } else {
+            inner->AddReaction(TaggedValue::Undefined(), TaggedValue::Undefined(), downstream, queue);
+        }
+        return;
+    }
+    downstream->Fulfill(val, queue);
+}
+
+static void InvokePromiseReaction(TaggedValue handler, bool is_reject, TaggedValue arg, JSPromise* downstream, MicrotaskQueue& queue) {
+    if (!handler.IsEmpty() && !handler.IsUndefined()) {
+        TaggedValue res = CallFunction(handler, TaggedValue::Undefined(), {arg});
+        if (Interpreter::Current() && Interpreter::Current()->HasPendingException()) {
+            TaggedValue exc = Interpreter::Current()->PendingException();
+            Interpreter::Current()->ClearPendingException();
+            if (downstream) downstream->Reject(exc, queue);
+            return;
+        }
+        ResolvePromiseValue(downstream, res, queue);
+    } else if (downstream) {
+        if (is_reject) {
+            downstream->Reject(arg, queue);
+        } else {
+            ResolvePromiseValue(downstream, arg, queue);
+        }
+    }
+}
+
 void JSPromise::Fulfill(TaggedValue val, MicrotaskQueue& queue) {
     if (state_ != PromiseState::Pending) return;
     state_ = PromiseState::Fulfilled;
@@ -1630,17 +1670,11 @@ void JSPromise::Fulfill(TaggedValue val, MicrotaskQueue& queue) {
         size_t count = ReactionCount();
         for (size_t i = 0; i < count; ++i) {
             TaggedValue on_fulfilled = reactions_->Get(static_cast<uint32_t>(i * 3 + 0));
-            TaggedValue on_rejected = reactions_->Get(static_cast<uint32_t>(i * 3 + 1));
             TaggedValue downstream_val = reactions_->Get(static_cast<uint32_t>(i * 3 + 2));
             auto* downstream = (downstream_val.IsHeapObject() && downstream_val.AsHeapObject()->IsJSObject())
                 ? static_cast<JSPromise*>(downstream_val.AsHeapObject()) : nullptr;
             queue.Enqueue([on_fulfilled, val, downstream, &queue]() {
-                if (!on_fulfilled.IsEmpty() && !on_fulfilled.IsUndefined()) {
-                    TaggedValue res = CallFunction(on_fulfilled, TaggedValue::Undefined(), {val});
-                    if (downstream) downstream->Fulfill(res, queue);
-                } else {
-                    if (downstream) downstream->Fulfill(val, queue);
-                }
+                InvokePromiseReaction(on_fulfilled, false, val, downstream, queue);
             }, {on_fulfilled, val, downstream ? TaggedValue::FromHeapObject(downstream) : TaggedValue::Undefined()});
         }
         reactions_ = nullptr;
@@ -1658,18 +1692,12 @@ void JSPromise::Reject(TaggedValue reason, MicrotaskQueue& queue) {
     if (reactions_) {
         size_t count = ReactionCount();
         for (size_t i = 0; i < count; ++i) {
-            TaggedValue on_fulfilled = reactions_->Get(static_cast<uint32_t>(i * 3 + 0));
             TaggedValue on_rejected = reactions_->Get(static_cast<uint32_t>(i * 3 + 1));
             TaggedValue downstream_val = reactions_->Get(static_cast<uint32_t>(i * 3 + 2));
             auto* downstream = (downstream_val.IsHeapObject() && downstream_val.AsHeapObject()->IsJSObject())
                 ? static_cast<JSPromise*>(downstream_val.AsHeapObject()) : nullptr;
             queue.Enqueue([on_rejected, reason, downstream, &queue]() {
-                if (!on_rejected.IsEmpty() && !on_rejected.IsUndefined()) {
-                    TaggedValue res = CallFunction(on_rejected, TaggedValue::Undefined(), {reason});
-                    if (downstream) downstream->Fulfill(res, queue);
-                } else {
-                    if (downstream) downstream->Reject(reason, queue);
-                }
+                InvokePromiseReaction(on_rejected, true, reason, downstream, queue);
             }, {on_rejected, reason, downstream ? TaggedValue::FromHeapObject(downstream) : TaggedValue::Undefined()});
         }
         reactions_ = nullptr;
@@ -1680,22 +1708,12 @@ void JSPromise::AddReaction(TaggedValue on_fulfilled, TaggedValue on_rejected, J
     if (state_ == PromiseState::Fulfilled) {
         TaggedValue val = result_;
         queue.Enqueue([on_fulfilled, val, downstream, &queue]() {
-            if (!on_fulfilled.IsEmpty() && !on_fulfilled.IsUndefined()) {
-                TaggedValue res = CallFunction(on_fulfilled, TaggedValue::Undefined(), {val});
-                if (downstream) downstream->Fulfill(res, queue);
-            } else {
-                if (downstream) downstream->Fulfill(val, queue);
-            }
+            InvokePromiseReaction(on_fulfilled, false, val, downstream, queue);
         }, {on_fulfilled, val, downstream ? TaggedValue::FromHeapObject(downstream) : TaggedValue::Undefined()});
     } else if (state_ == PromiseState::Rejected) {
         TaggedValue reason = result_;
         queue.Enqueue([on_rejected, reason, downstream, &queue]() {
-            if (!on_rejected.IsEmpty() && !on_rejected.IsUndefined()) {
-                TaggedValue res = CallFunction(on_rejected, TaggedValue::Undefined(), {reason});
-                if (downstream) downstream->Fulfill(res, queue);
-            } else {
-                if (downstream) downstream->Reject(reason, queue);
-            }
+            InvokePromiseReaction(on_rejected, true, reason, downstream, queue);
         }, {on_rejected, reason, downstream ? TaggedValue::FromHeapObject(downstream) : TaggedValue::Undefined()});
     } else {
         size_t current_count = ReactionCount();
