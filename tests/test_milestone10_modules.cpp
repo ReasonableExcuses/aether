@@ -142,7 +142,13 @@ void TestProcessGlobalAndEnvironment() {
 
     TaggedValue arch = agent.EvaluateScript("process.arch;");
     assert(arch.IsHeapObject() && arch.AsHeapObject()->IsString());
+#if defined(_M_X64) || defined(__x86_64__)
     assert(static_cast<JSString*>(arch.AsHeapObject())->Value() == "x64");
+#elif defined(_M_ARM64) || defined(__aarch64__)
+    assert(static_cast<JSString*>(arch.AsHeapObject())->Value() == "arm64");
+#else
+    assert(!static_cast<JSString*>(arch.AsHeapObject())->Value().empty());
+#endif
 
     // 3. process.cwd()
     TaggedValue cwd = agent.EvaluateScript("process.cwd();");

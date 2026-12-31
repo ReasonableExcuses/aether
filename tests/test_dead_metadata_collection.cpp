@@ -7,6 +7,7 @@
 #include "aether/runtime.h"
 #include "aether/options.h"
 #include "aether/assembler.h"
+#include <algorithm>
 #include <iostream>
 #include <vector>
 #include <string>
@@ -164,8 +165,11 @@ void TestOneMillionShapesAcceptance() {
     Shape* root = realm.GetRootShape();
 
     size_t idle_rss = GetProcessRSS();
+    size_t idle_committed = heap.TotalCommittedBytes();
     size_t baseline_shapes = root->TotalTreeShapeCount();
-    std::cout << "  -> Baseline shapes: " << baseline_shapes << ", Idle RSS: " << (idle_rss / 1024) << " KB\n" << std::flush;
+    std::cout << "  -> Baseline shapes: " << baseline_shapes
+              << ", Idle committed: " << (idle_committed / 1024) << " KB"
+              << ", Idle RSS: " << (idle_rss / 1024) << " KB\n" << std::flush;
 
     auto start = std::chrono::steady_clock::now();
     uint32_t next_shape_id = 10000;
@@ -188,19 +192,29 @@ void TestOneMillionShapesAcceptance() {
     auto end = std::chrono::steady_clock::now();
     double elapsed_s = std::chrono::duration<double>(end - start).count();
     size_t final_shapes = root->TotalTreeShapeCount();
+    size_t final_committed = heap.TotalCommittedBytes();
     size_t final_rss = GetProcessRSS();
 
     std::cout << "  -> Completed 1,000,000 distinct shapes in " << elapsed_s << "s\n"
               << "  -> Final shapes: " << final_shapes << " (strictly bounded)\n"
+              << "  -> Final committed: " << (final_committed / 1024) << " KB\n"
               << "  -> Final RSS: " << (final_rss / 1024) << " KB\n" << std::flush;
 
     // In a system with weak transitions, after discarding all objects,
     // shape count must not exceed a tiny bound (e.g. <= baseline_shapes + 5).
     assert(final_shapes <= baseline_shapes + 5);
+    assert(final_committed <= std::max<size_t>(512 * 1024, idle_committed * 2));
     // RSS must remain bounded (< 3x idle).
+    // Skip raw process RSS bound under sanitizers because ASan's default
+    // quarantine buffer retains ~256MB of freed C++ Shape allocations plus
+    // shadow memory, and Linux ru_maxrss tracks lifetime peak RSS.
+#if !defined(AETHER_SANITIZE_ACTIVE) && !defined(__SANITIZE_ADDRESS__) && !defined(_MSVC_SANITIZE_ADDRESS)
     if (idle_rss > 0 && final_rss > 0) {
         assert(final_rss < idle_rss * 3);
     }
+#else
+    std::cout << "  -> Skipping process RSS bound check under sanitizer (ASan quarantine/shadow overhead).\n" << std::flush;
+#endif
 
     std::cout << "  -> PASSED: 1M distinct shapes discarded without unbounded memory growth.\n" << std::flush;
 }

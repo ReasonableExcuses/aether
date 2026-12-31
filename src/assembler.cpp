@@ -6,6 +6,10 @@
 #else
 #include <sys/mman.h>
 #include <unistd.h>
+#if defined(__APPLE__) && defined(__aarch64__)
+#include <pthread.h>
+#include <libkern/OSCacheControl.h>
+#endif
 #endif
 
 namespace aether {
@@ -17,6 +21,14 @@ ExecutableMemory::ExecutableMemory(const std::vector<uint8_t>& machine_code)
     assert(address_ != nullptr && "VirtualAlloc failed for ExecutableMemory");
     std::memcpy(address_, machine_code.data(), size_);
     FlushInstructionCache(GetCurrentProcess(), address_, size_);
+#elif defined(__APPLE__) && defined(__aarch64__)
+    address_ = mmap(nullptr, size_, PROT_READ | PROT_WRITE | PROT_EXEC,
+                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
+    assert(address_ != MAP_FAILED && "mmap MAP_JIT failed for ExecutableMemory");
+    pthread_jit_write_protect_np(0);
+    std::memcpy(address_, machine_code.data(), size_);
+    pthread_jit_write_protect_np(1);
+    sys_icache_invalidate(address_, size_);
 #else
     address_ = mmap(nullptr, size_, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     assert(address_ != MAP_FAILED && "mmap failed for ExecutableMemory");
