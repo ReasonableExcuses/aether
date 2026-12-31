@@ -85,8 +85,9 @@ extern "C" uint64_t Aether_JIT_CallMethod(uint64_t callee_raw, uint64_t receiver
 }
 
 extern "C" uint64_t Aether_JIT_CreateObject() {
+    Interpreter* interp = Interpreter::Current();
     Realm* realm = Realm::Current();
-    Shape* root = realm ? realm->GetRootShape() : (Interpreter::Current() ? Interpreter::Current()->GetRootShape() : nullptr);
+    Shape* root = interp ? interp->GetRootShape() : (realm ? realm->GetRootShape() : nullptr);
     auto* obj = AllocateRuntime<JSObject>(root);
     if (realm && realm->GetObjectPrototype()) {
         obj->SetPrototype(realm->GetObjectPrototype());
@@ -95,8 +96,9 @@ extern "C" uint64_t Aether_JIT_CreateObject() {
 }
 
 extern "C" uint64_t Aether_JIT_CreateEmptyArray() {
+    Interpreter* interp = Interpreter::Current();
     Realm* realm = Realm::Current();
-    Shape* root = realm ? realm->GetRootShape() : (Interpreter::Current() ? Interpreter::Current()->GetRootShape() : nullptr);
+    Shape* root = interp ? interp->GetRootShape() : (realm ? realm->GetRootShape() : nullptr);
     auto* arr = AllocateRuntime<JSArray>(root, 0);
     if (realm && realm->GetArrayPrototype()) {
         arr->SetPrototype(realm->GetArrayPrototype());
