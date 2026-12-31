@@ -756,6 +756,15 @@ public:
     bool IsAsync() const noexcept { return is_async_; }
     void SetAsync(bool a) noexcept { is_async_ = a; }
 
+    Expr* ComputedKey() const noexcept { return computed_key_.get(); }
+    void SetComputedKey(std::unique_ptr<Expr> key) { computed_key_ = std::move(key); }
+    bool IsStatic() const noexcept { return is_static_; }
+    void SetStatic(bool s) noexcept { is_static_ = s; }
+    bool IsGetter() const noexcept { return is_getter_; }
+    void SetGetter(bool g) noexcept { is_getter_ = g; }
+    bool IsSetter() const noexcept { return is_setter_; }
+    void SetSetter(bool s) noexcept { is_setter_ = s; }
+
     void Accept(ASTVisitor* visitor) override;
 
 private:
@@ -767,6 +776,10 @@ private:
     std::string rest_param_;
     bool is_generator_{false};
     bool is_async_{false};
+    std::unique_ptr<Expr> computed_key_{nullptr};
+    bool is_static_{false};
+    bool is_getter_{false};
+    bool is_setter_{false};
 };
 
 class FunctionExpr : public Expr {
@@ -856,6 +869,8 @@ public:
     struct Field {
         std::string name;
         std::unique_ptr<Expr> initializer;
+        std::unique_ptr<Expr> computed_key{nullptr};
+        bool is_static{false};
     };
 
     ClassDeclStmt(std::string_view name, std::string_view super_name, std::vector<std::unique_ptr<FunctionDeclStmt>> methods)
@@ -863,17 +878,20 @@ public:
 
     const std::string& Name() const noexcept { return name_; }
     const std::string& SuperName() const noexcept { return super_name_; }
+    Expr* SuperExpr() const noexcept { return super_expr_.get(); }
+    void SetSuperExpr(std::unique_ptr<Expr> expr) { super_expr_ = std::move(expr); }
     const std::vector<std::unique_ptr<FunctionDeclStmt>>& Methods() const noexcept { return methods_; }
     void AddMethod(std::unique_ptr<FunctionDeclStmt> method) { methods_.push_back(std::move(method)); }
     const std::vector<Field>& Fields() const noexcept { return fields_; }
-    void AddField(std::string_view name, std::unique_ptr<Expr> initializer) {
-        fields_.push_back(Field{std::string(name), std::move(initializer)});
+    void AddField(std::string_view name, std::unique_ptr<Expr> initializer, std::unique_ptr<Expr> computed_key = nullptr, bool is_static = false) {
+        fields_.push_back(Field{std::string(name), std::move(initializer), std::move(computed_key), is_static});
     }
     void Accept(ASTVisitor* visitor) override;
 
 private:
     std::string name_;
     std::string super_name_;
+    std::unique_ptr<Expr> super_expr_{nullptr};
     std::vector<std::unique_ptr<FunctionDeclStmt>> methods_;
     std::vector<Field> fields_;
 };
@@ -883,6 +901,8 @@ public:
     struct Field {
         std::string name;
         std::unique_ptr<Expr> initializer;
+        std::unique_ptr<Expr> computed_key{nullptr};
+        bool is_static{false};
     };
 
     ClassExpr(std::string_view name, std::string_view super_name, std::vector<std::unique_ptr<FunctionDeclStmt>> methods)
@@ -900,17 +920,20 @@ public:
         return false;
     }
     const std::string& SuperName() const noexcept { return super_name_; }
+    Expr* SuperExpr() const noexcept { return super_expr_.get(); }
+    void SetSuperExpr(std::unique_ptr<Expr> expr) { super_expr_ = std::move(expr); }
     const std::vector<std::unique_ptr<FunctionDeclStmt>>& Methods() const noexcept { return methods_; }
     void AddMethod(std::unique_ptr<FunctionDeclStmt> method) { methods_.push_back(std::move(method)); }
     const std::vector<Field>& Fields() const noexcept { return fields_; }
-    void AddField(std::string_view name, std::unique_ptr<Expr> initializer) {
-        fields_.push_back(Field{std::string(name), std::move(initializer)});
+    void AddField(std::string_view name, std::unique_ptr<Expr> initializer, std::unique_ptr<Expr> computed_key = nullptr, bool is_static = false) {
+        fields_.push_back(Field{std::string(name), std::move(initializer), std::move(computed_key), is_static});
     }
     void Accept(ASTVisitor* visitor) override;
 
 private:
     std::string name_;
     std::string super_name_;
+    std::unique_ptr<Expr> super_expr_{nullptr};
     std::vector<std::unique_ptr<FunctionDeclStmt>> methods_;
     std::vector<Field> fields_;
 };

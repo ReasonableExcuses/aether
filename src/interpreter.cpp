@@ -4867,7 +4867,9 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
                     }
                 } else if (h_obj->IsJSObject()) {
                     auto* js_obj = static_cast<JSObject*>(h_obj);
-                    if (key_val.IsHeapObject() && key_val.AsHeapObject()->IsString()) {
+                    if (key_val.IsSymbol()) {
+                        acc_ = js_obj->GetNamedProperty(static_cast<JSSymbol*>(key_val.AsHeapObject())->Key());
+                    } else if (key_val.IsHeapObject() && key_val.AsHeapObject()->IsString()) {
                         std::string fallback_k;
                         acc_ = js_obj->GetNamedProperty(GetStringViewOrUtf8(static_cast<JSString*>(key_val.AsHeapObject()), fallback_k));
                     } else if (key_val.IsSmi()) {
@@ -5006,7 +5008,9 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
                         }
                     } else if (h_obj->IsJSObject()) {
                         auto* js_obj = static_cast<JSObject*>(h_obj);
-                        if (key_val.IsHeapObject() && key_val.AsHeapObject()->IsString()) {
+                        if (key_val.IsSymbol()) {
+                            js_obj->SetNamedProperty(static_cast<JSSymbol*>(key_val.AsHeapObject())->Key(), acc_, next_shape_id_);
+                        } else if (key_val.IsHeapObject() && key_val.AsHeapObject()->IsString()) {
                             std::string fallback_k;
                             js_obj->SetNamedProperty(GetStringViewOrUtf8(static_cast<JSString*>(key_val.AsHeapObject()), fallback_k), acc_, next_shape_id_);
                         } else if (key_val.IsSmi()) {

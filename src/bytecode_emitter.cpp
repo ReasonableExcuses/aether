@@ -227,18 +227,34 @@ public:
     }
     void VisitClassDecl(ClassDeclStmt* node) override {
         for (const auto& m : node->Methods()) {
+            if (m->ComputedKey()) m->ComputedKey()->Accept(this);
             m->Accept(this);
         }
+        if (node->SuperExpr()) node->SuperExpr()->Accept(this);
         for (const auto& f : node->Fields()) {
-            if (f.initializer) f.initializer->Accept(this);
+            if (f.computed_key) f.computed_key->Accept(this);
+            if (f.initializer) {
+                bool prev = inside_nested_function;
+                if (!f.is_static) inside_nested_function = true;
+                f.initializer->Accept(this);
+                inside_nested_function = prev;
+            }
         }
     }
     void VisitClassExpr(ClassExpr* node) override {
         for (const auto& m : node->Methods()) {
+            if (m->ComputedKey()) m->ComputedKey()->Accept(this);
             m->Accept(this);
         }
+        if (node->SuperExpr()) node->SuperExpr()->Accept(this);
         for (const auto& f : node->Fields()) {
-            if (f.initializer) f.initializer->Accept(this);
+            if (f.computed_key) f.computed_key->Accept(this);
+            if (f.initializer) {
+                bool prev = inside_nested_function;
+                if (!f.is_static) inside_nested_function = true;
+                f.initializer->Accept(this);
+                inside_nested_function = prev;
+            }
         }
     }
     void VisitLabeled(LabeledStmt* node) override {
@@ -3029,7 +3045,7 @@ void BytecodeEmitter::VisitFunctionExpr(FunctionExpr* node) {
 }
 
 template <typename TClassNode>
-JSFunction* BytecodeEmitter::EmitClassDefinition(TClassNode* node) {
+JSFunction* BytecodeEmitter::EmitClassDefinition(TClassNode* node, ClassRuntimeInfo* out_info) {
     static uint32_t s_next_class_id = 0;
     uint32_t class_id = ++s_next_class_id;
 
@@ -3123,6 +3139,96 @@ JSFunction* BytecodeEmitter::EmitClassDefinition(TClassNode* node) {
         ctor_fn->SetPrototype(Realm::Current()->GetFunctionPrototype());
     }
 
+    std::vector<std::unique_ptr<Stmt>> inst_field_init_stmts;
+    size_t ck_counter = 0;
+    for (size_t fi = 0; fi < node->Fields().size(); ++fi) {
+        const auto& f = node->Fields()[fi];
+        std::string fname = f.name;
+        bool is_static = f.is_static;
+        if (fname.rfind("__static__", 0) == 0) {
+            is_static = true;
+            fname = fname.substr(10);
+        }
+        bool is_literal = (!f.initializer || dynamic_cast<LiteralExpr*>(f.initializer.get()) != nullptr);
+        if (is_static) {
+            if (!f.computed_key && is_literal) {
+                TaggedValue init_val = f.initializer ? static_cast<LiteralExpr*>(f.initializer.get())->Value() : TaggedValue::Undefined();
+                if (!fname.empty() && fname[0] == '#') {
+                    std::string base = fname.substr(1);
+                    std::string mangled = LookupPrivateName(base);
+                    ctor_fn->SetNamedProperty("__private__" + mangled, init_val, dummy_sid);
+                } else {
+                    ctor_fn->SetNamedProperty(fname, init_val, dummy_sid);
+                }
+            } else if (out_info) {
+                out_info->runtime_static_field_indices.push_back(fi);
+            }
+            continue;
+        }
+
+        // Instance field
+        if (!f.computed_key && is_literal) {
+            TaggedValue init_val = f.initializer ? static_cast<LiteralExpr*>(f.initializer.get())->Value() : TaggedValue::Undefined();
+            if (!fname.empty() && fname[0] == '#') {
+                std::string base = fname.substr(1);
+                std::string mangled = LookupPrivateName(base);
+                ctor_fn->AddInstanceField("#" + mangled, init_val);
+            } else {
+                ctor_fn->AddInstanceField(fname, init_val);
+            }
+        } else {
+            std::unique_ptr<Expr> init_expr;
+            if (f.initializer) {
+                init_expr = std::move(const_cast<std::unique_ptr<Expr>&>(f.initializer));
+            } else {
+                init_expr = std::make_unique<LiteralExpr>(TaggedValue::Undefined());
+            }
+
+            if (f.computed_key && out_info) {
+                if (!out_info->ck_bag) {
+                    out_info->ck_bag = AllocateRuntime<JSObject>(proto_shape);
+                }
+                std::string slot_name = "k" + std::to_string(++ck_counter);
+                out_info->computed_inst_keys.push_back({slot_name, f.computed_key.get()});
+                auto bag_lit = std::make_unique<LiteralExpr>(TaggedValue::FromHeapObject(out_info->ck_bag));
+                auto key_acc = std::make_unique<PropertyAccessExpr>(std::move(bag_lit), slot_name);
+                auto assign = std::make_unique<IndexAssignExpr>(
+                    std::make_unique<IdentifierExpr>("this"),
+                    std::move(key_acc),
+                    std::move(init_expr));
+                inst_field_init_stmts.push_back(std::make_unique<ExprStmt>(std::move(assign)));
+            } else {
+                std::string assign_name = (!fname.empty() && fname[0] == '#')
+                    ? ("__private__" + fname.substr(1)) : fname;
+                auto assign = std::make_unique<PropertyAssignExpr>(
+                    std::make_unique<IdentifierExpr>("this"),
+                    assign_name,
+                    std::move(init_expr));
+                inst_field_init_stmts.push_back(std::make_unique<ExprStmt>(std::move(assign)));
+            }
+        }
+    }
+
+    if (!inst_field_init_stmts.empty() && ctor_stmt->Body()) {
+        auto& stmts = ctor_stmt->Body()->Statements();
+        size_t insert_pos = 0;
+        if (!node->SuperName().empty()) {
+            for (size_t si = 0; si < stmts.size(); ++si) {
+                if (auto* es = dynamic_cast<ExprStmt*>(stmts[si].get())) {
+                    if (auto* call = dynamic_cast<CallExpr*>(es->GetExpr())) {
+                        if (auto* id = dynamic_cast<IdentifierExpr*>(call->Callee()); id && id->Name() == "super") {
+                            insert_pos = si + 1;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        stmts.insert(stmts.begin() + static_cast<ptrdiff_t>(insert_pos),
+                     std::make_move_iterator(inst_field_init_stmts.begin()),
+                     std::make_move_iterator(inst_field_init_stmts.end()));
+    }
+
     BytecodeEmitter sub_emitter;
     sub_emitter.parent_emitter_ = this;
     sub_emitter.private_names_map_ = this->private_names_map_;
@@ -3138,36 +3244,6 @@ JSFunction* BytecodeEmitter::EmitClassDefinition(TClassNode* node) {
     ctor_fn->SetBytecode(shared_ctor_bc);
     for (auto& routine : sub_emitter.compiled_routines_) {
         compiled_routines_.push_back(std::move(routine));
-    }
-
-    for (const auto& f : node->Fields()) {
-        TaggedValue init_val = TaggedValue::Undefined();
-        if (f.initializer) {
-            if (auto* lit = dynamic_cast<LiteralExpr*>(f.initializer.get())) {
-                init_val = lit->Value();
-            }
-        }
-        std::string fname = f.name;
-        bool is_static = false;
-        if (fname.rfind("__static__", 0) == 0) {
-            is_static = true;
-            fname = fname.substr(10);
-        }
-        if (!fname.empty() && fname[0] == '#') {
-            std::string base = fname.substr(1);
-            std::string mangled = LookupPrivateName(base);
-            if (is_static) {
-                ctor_fn->SetNamedProperty("__private__" + mangled, init_val, dummy_sid);
-            } else {
-                ctor_fn->AddInstanceField("#" + mangled, init_val);
-            }
-        } else {
-            if (is_static) {
-                ctor_fn->SetNamedProperty(fname, init_val, dummy_sid);
-            } else {
-                ctor_fn->AddInstanceField(fname, init_val);
-            }
-        }
     }
 
     uint32_t dummy_id = 1;
@@ -3190,6 +3266,13 @@ JSFunction* BytecodeEmitter::EmitClassDefinition(TClassNode* node) {
         method_fn->SetBytecode(shared_m_bc);
         for (auto& routine : m_emitter.compiled_routines_) {
             compiled_routines_.push_back(std::move(routine));
+        }
+
+        if (m->ComputedKey()) {
+            if (out_info) {
+                out_info->computed_methods.push_back({m.get(), method_fn});
+            }
+            continue;
         }
 
         std::string m_name = m->Name();
@@ -3245,11 +3328,188 @@ JSFunction* BytecodeEmitter::EmitClassDefinition(TClassNode* node) {
     return ctor_fn;
 }
 
-template JSFunction* BytecodeEmitter::EmitClassDefinition<ClassDeclStmt>(ClassDeclStmt* node);
-template JSFunction* BytecodeEmitter::EmitClassDefinition<ClassExpr>(ClassExpr* node);
+template <typename TClassNode>
+void BytecodeEmitter::EmitClassRuntimeSetup(TClassNode* node, uint8_t ctor_reg, const ClassRuntimeInfo& info) {
+    // 1. Evaluate arbitrary heritage expression if present and link prototypes
+    if (node->SuperExpr()) {
+        node->SuperExpr()->Accept(this);
+        uint8_t super_reg = AllocateRegister();
+        bytecode_->EmitOpcode(Opcode::Star);
+        bytecode_->EmitU8(super_reg);
+
+        // Object.setPrototypeOf(ctor, super_val) & Object.setPrototypeOf(ctor.prototype, super_val.prototype)
+        uint16_t obj_idx = bytecode_->AddConstant(TaggedValue::FromHeapObject(InternString("Object")));
+        uint16_t setp_idx = bytecode_->AddConstant(TaggedValue::FromHeapObject(InternString("setPrototypeOf")));
+        uint16_t proto_idx = bytecode_->AddConstant(TaggedValue::FromHeapObject(InternString("prototype")));
+
+        bytecode_->EmitOpcode(Opcode::LdaGlobal);
+        bytecode_->EmitU16(obj_idx);
+        uint8_t obj_glob = AllocateRegister();
+        bytecode_->EmitOpcode(Opcode::Star);
+        bytecode_->EmitU8(obj_glob);
+
+        bytecode_->EmitOpcode(Opcode::LdaNamed);
+        bytecode_->EmitU8(obj_glob);
+        bytecode_->EmitU16(setp_idx);
+        bytecode_->EmitU16(next_feedback_slot_++);
+        uint8_t setp_fn = AllocateRegister();
+        bytecode_->EmitOpcode(Opcode::Star);
+        bytecode_->EmitU8(setp_fn);
+
+        uint8_t args_c = AllocateRegisterRange(2);
+        bytecode_->EmitOpcode(Opcode::Mov);
+        bytecode_->EmitU8(ctor_reg);
+        bytecode_->EmitU8(args_c);
+        bytecode_->EmitOpcode(Opcode::Mov);
+        bytecode_->EmitU8(super_reg);
+        bytecode_->EmitU8(static_cast<uint8_t>(args_c + 1));
+        bytecode_->EmitOpcode(Opcode::CallMethod);
+        bytecode_->EmitU8(setp_fn);
+        bytecode_->EmitU8(obj_glob);
+        bytecode_->EmitU8(args_c);
+        bytecode_->EmitU8(2);
+        bytecode_->EmitU16(next_feedback_slot_++);
+
+        bytecode_->EmitOpcode(Opcode::LdaNamed);
+        bytecode_->EmitU8(ctor_reg);
+        bytecode_->EmitU16(proto_idx);
+        bytecode_->EmitU16(next_feedback_slot_++);
+        bytecode_->EmitOpcode(Opcode::Star);
+        bytecode_->EmitU8(args_c);
+
+        bytecode_->EmitOpcode(Opcode::LdaNamed);
+        bytecode_->EmitU8(super_reg);
+        bytecode_->EmitU16(proto_idx);
+        bytecode_->EmitU16(next_feedback_slot_++);
+        bytecode_->EmitOpcode(Opcode::Star);
+        bytecode_->EmitU8(static_cast<uint8_t>(args_c + 1));
+
+        bytecode_->EmitOpcode(Opcode::CallMethod);
+        bytecode_->EmitU8(setp_fn);
+        bytecode_->EmitU8(obj_glob);
+        bytecode_->EmitU8(args_c);
+        bytecode_->EmitU8(2);
+        bytecode_->EmitU16(next_feedback_slot_++);
+
+        FreeRegisterRange(args_c, 2);
+        FreeRegister(setp_fn);
+        FreeRegister(obj_glob);
+        FreeRegister(super_reg);
+    }
+
+    // 2. Evaluate computed instance field keys into hidden ck_bag
+    if (info.ck_bag && !info.computed_inst_keys.empty()) {
+        uint8_t bag_reg = AllocateRegister();
+        uint16_t bag_idx = bytecode_->AddConstant(TaggedValue::FromHeapObject(info.ck_bag));
+        bytecode_->EmitOpcode(Opcode::LdaConstant);
+        bytecode_->EmitU16(bag_idx);
+        bytecode_->EmitOpcode(Opcode::Star);
+        bytecode_->EmitU8(bag_reg);
+
+        for (const auto& [slot_name, key_expr] : info.computed_inst_keys) {
+            key_expr->Accept(this);
+            bytecode_->EmitOpcode(Opcode::ToPropertyKey);
+            uint16_t slot_idx = bytecode_->AddConstant(TaggedValue::FromHeapObject(InternString(slot_name)));
+            bytecode_->EmitOpcode(Opcode::StaNamed);
+            bytecode_->EmitU8(bag_reg);
+            bytecode_->EmitU16(slot_idx);
+            bytecode_->EmitU16(next_feedback_slot_++);
+        }
+        FreeRegister(bag_reg);
+    }
+
+    // 3. Evaluate & attach computed methods / getters / setters
+    if (!info.computed_methods.empty()) {
+        uint8_t proto_reg = AllocateRegister();
+        uint16_t proto_idx = bytecode_->AddConstant(TaggedValue::FromHeapObject(InternString("prototype")));
+        bytecode_->EmitOpcode(Opcode::LdaNamed);
+        bytecode_->EmitU8(ctor_reg);
+        bytecode_->EmitU16(proto_idx);
+        bytecode_->EmitU16(next_feedback_slot_++);
+        bytecode_->EmitOpcode(Opcode::Star);
+        bytecode_->EmitU8(proto_reg);
+
+        for (const auto& [m_node, m_fn] : info.computed_methods) {
+            m_node->ComputedKey()->Accept(this);
+            bytecode_->EmitOpcode(Opcode::ToPropertyKey);
+            uint8_t key_reg = AllocateRegister();
+            bytecode_->EmitOpcode(Opcode::Star);
+            bytecode_->EmitU8(key_reg);
+
+            uint8_t target_reg = m_node->IsStatic() ? ctor_reg : proto_reg;
+            uint16_t fn_idx = bytecode_->AddConstant(TaggedValue::FromHeapObject(m_fn));
+            bytecode_->EmitOpcode(Opcode::LdaConstant);
+            bytecode_->EmitU16(fn_idx);
+
+            if (m_node->IsGetter()) {
+                bytecode_->EmitOpcode(Opcode::DefineGetterKeyed);
+                bytecode_->EmitU8(target_reg);
+                bytecode_->EmitU8(key_reg);
+            } else if (m_node->IsSetter()) {
+                bytecode_->EmitOpcode(Opcode::DefineSetterKeyed);
+                bytecode_->EmitU8(target_reg);
+                bytecode_->EmitU8(key_reg);
+            } else {
+                bytecode_->EmitOpcode(Opcode::StaKeyed);
+                bytecode_->EmitU8(target_reg);
+                bytecode_->EmitU8(key_reg);
+                bytecode_->EmitU16(next_feedback_slot_++);
+            }
+            FreeRegister(key_reg);
+        }
+        FreeRegister(proto_reg);
+    }
+
+    // 4. Evaluate & attach computed / non-literal static fields
+    for (size_t fi : info.runtime_static_field_indices) {
+        const auto& f = node->Fields()[fi];
+        std::string fname = f.name;
+        if (fname.rfind("__static__", 0) == 0) fname = fname.substr(10);
+
+        if (f.computed_key) {
+            f.computed_key->Accept(this);
+            bytecode_->EmitOpcode(Opcode::ToPropertyKey);
+            uint8_t key_reg = AllocateRegister();
+            bytecode_->EmitOpcode(Opcode::Star);
+            bytecode_->EmitU8(key_reg);
+
+            if (f.initializer) f.initializer->Accept(this);
+            else bytecode_->EmitOpcode(Opcode::LdaUndefined);
+
+            bytecode_->EmitOpcode(Opcode::StaKeyed);
+            bytecode_->EmitU8(ctor_reg);
+            bytecode_->EmitU8(key_reg);
+            bytecode_->EmitU16(next_feedback_slot_++);
+            FreeRegister(key_reg);
+        } else {
+            if (f.initializer) f.initializer->Accept(this);
+            else bytecode_->EmitOpcode(Opcode::LdaUndefined);
+
+            if (!fname.empty() && fname[0] == '#') {
+                std::string mangled = LookupPrivateName(fname.substr(1));
+                uint16_t name_idx = bytecode_->AddConstant(TaggedValue::FromHeapObject(InternString(mangled)));
+                bytecode_->EmitOpcode(Opcode::StaPrivate);
+                bytecode_->EmitU8(ctor_reg);
+                bytecode_->EmitU16(name_idx);
+            } else {
+                uint16_t name_idx = bytecode_->AddConstant(TaggedValue::FromHeapObject(InternString(fname)));
+                bytecode_->EmitOpcode(Opcode::StaNamed);
+                bytecode_->EmitU8(ctor_reg);
+                bytecode_->EmitU16(name_idx);
+                bytecode_->EmitU16(next_feedback_slot_++);
+            }
+        }
+    }
+}
+
+template JSFunction* BytecodeEmitter::EmitClassDefinition<ClassDeclStmt>(ClassDeclStmt* node, ClassRuntimeInfo* out_info);
+template JSFunction* BytecodeEmitter::EmitClassDefinition<ClassExpr>(ClassExpr* node, ClassRuntimeInfo* out_info);
+template void BytecodeEmitter::EmitClassRuntimeSetup<ClassDeclStmt>(ClassDeclStmt* node, uint8_t ctor_reg, const ClassRuntimeInfo& info);
+template void BytecodeEmitter::EmitClassRuntimeSetup<ClassExpr>(ClassExpr* node, uint8_t ctor_reg, const ClassRuntimeInfo& info);
 
 void BytecodeEmitter::VisitClassDecl(ClassDeclStmt* node) {
-    JSFunction* ctor_fn = EmitClassDefinition(node);
+    ClassRuntimeInfo info;
+    JSFunction* ctor_fn = EmitClassDefinition(node, &info);
     uint16_t const_idx = bytecode_->AddConstant(TaggedValue::FromHeapObject(ctor_fn));
     uint8_t fn_reg = AllocateRegister();
     scope_[node->Name()] = fn_reg;
@@ -3258,13 +3518,22 @@ void BytecodeEmitter::VisitClassDecl(ClassDeclStmt* node) {
     bytecode_->EmitU16(const_idx);
     bytecode_->EmitOpcode(Opcode::Star);
     bytecode_->EmitU8(fn_reg);
+    EmitClassRuntimeSetup(node, fn_reg, info);
 }
 
 void BytecodeEmitter::VisitClassExpr(ClassExpr* node) {
-    JSFunction* ctor_fn = EmitClassDefinition(node);
+    ClassRuntimeInfo info;
+    JSFunction* ctor_fn = EmitClassDefinition(node, &info);
     uint16_t const_idx = bytecode_->AddConstant(TaggedValue::FromHeapObject(ctor_fn));
+    uint8_t fn_reg = AllocateRegister();
     bytecode_->EmitOpcode(Opcode::LdaConstant);
     bytecode_->EmitU16(const_idx);
+    bytecode_->EmitOpcode(Opcode::Star);
+    bytecode_->EmitU8(fn_reg);
+    EmitClassRuntimeSetup(node, fn_reg, info);
+    bytecode_->EmitOpcode(Opcode::Ldar);
+    bytecode_->EmitU8(fn_reg);
+    FreeRegister(fn_reg);
 }
 
 void BytecodeEmitter::VisitPrivateIdentifier(PrivateIdentifierExpr* node) {

@@ -88,6 +88,8 @@ private:
         struct Field {
             std::string name;
             std::unique_ptr<Expr> initializer;
+            std::unique_ptr<Expr> computed_key{nullptr};
+            bool is_static{false};
         };
         std::vector<std::unique_ptr<FunctionDeclStmt>> methods;
         std::vector<Field> fields;

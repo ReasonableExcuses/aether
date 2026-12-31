@@ -1953,36 +1953,45 @@ Parser::ParsedClassBody Parser::ParseClassElements(std::string_view super_name) 
         }
 
         std::string method_name_text;
-        Token first = Advance();
-        if (first.kind == TokenKind::Hash) {
-            Token private_name = ConsumeIdentifierName("Expected private name after '#'");
-            method_name_text = "#" + private_name.text;
+        std::unique_ptr<Expr> computed_key;
+        if (Match(TokenKind::OpenBracket)) {
+            computed_key = ParseExpression(Precedence::Comma);
+            Consume(TokenKind::CloseBracket, "Expected ']' after computed class element name");
+            method_name_text = "__computed__";
         } else {
-            method_name_text = first.text;
+            Token first = Advance();
+            if (first.kind == TokenKind::Hash) {
+                Token private_name = ConsumeIdentifierName("Expected private name after '#'");
+                method_name_text = "#" + private_name.text;
+            } else {
+                method_name_text = first.text;
+            }
         }
 
-        if (is_getter) {
-            method_name_text = (method_name_text.front() == '#' ? "__get__#" + method_name_text.substr(1) : "__get__" + method_name_text);
-        } else if (is_setter) {
-            method_name_text = (method_name_text.front() == '#' ? "__set__#" + method_name_text.substr(1) : "__set__" + method_name_text);
-        }
+        if (!computed_key) {
+            if (is_getter) {
+                method_name_text = (method_name_text.front() == '#' ? "__get__#" + method_name_text.substr(1) : "__get__" + method_name_text);
+            } else if (is_setter) {
+                method_name_text = (method_name_text.front() == '#' ? "__set__#" + method_name_text.substr(1) : "__set__" + method_name_text);
+            }
 
-        if (is_static) {
-            method_name_text = "__static__" + method_name_text;
+            if (is_static) {
+                method_name_text = "__static__" + method_name_text;
+            }
         }
 
         if (Check(TokenKind::Semicolon) || Check(TokenKind::Equal) || !Check(TokenKind::OpenParen)) {
             std::unique_ptr<Expr> initializer;
             if (Match(TokenKind::Equal)) initializer = ParseExpression(Precedence::Comma);
             Match(TokenKind::Semicolon);
-            body.fields.push_back({method_name_text, std::move(initializer)});
+            body.fields.push_back({method_name_text, std::move(initializer), std::move(computed_key), is_static});
             continue;
         }
 
         auto parsed = ParseParameterList(is_async, is_generator);
 
         bool prev_in_derived = in_derived_constructor_;
-        if (method_name_text == "constructor") {
+        if (!computed_key && method_name_text == "constructor") {
             in_derived_constructor_ = !super_name.empty();
         } else {
             in_derived_constructor_ = false;
@@ -2008,6 +2017,12 @@ Parser::ParsedClassBody Parser::ParseClassElements(std::string_view super_name) 
         }
         method_decl->SetAsync(is_async);
         method_decl->SetGenerator(is_generator);
+        method_decl->SetStatic(is_static);
+        method_decl->SetGetter(is_getter);
+        method_decl->SetSetter(is_setter);
+        if (computed_key) {
+            method_decl->SetComputedKey(std::move(computed_key));
+        }
         body.methods.push_back(std::move(method_decl));
     }
 
@@ -2020,18 +2035,25 @@ Parser::ParsedClassBody Parser::ParseClassElements(std::string_view super_name) 
 std::unique_ptr<Stmt> Parser::ParseClassDecl() {
     Token name_tok = Consume(TokenKind::Identifier, "Expected class name");
     std::string super_name = "";
+    std::unique_ptr<Expr> super_expr;
     if (Match(TokenKind::Extends)) {
         if (Match(TokenKind::Null)) {
             super_name = "null";
         } else {
-            Token super_tok = Consume(TokenKind::Identifier, "Expected super class name after 'extends'");
-            super_name = super_tok.text;
+            super_expr = ParseExpression(Precedence::Call);
+            if (auto* id = dynamic_cast<IdentifierExpr*>(super_expr.get())) {
+                super_name = id->Name();
+                super_expr.reset();
+            } else {
+                super_name = "__expr__";
+            }
         }
     }
     auto body = ParseClassElements(super_name);
     auto class_node = std::make_unique<ClassDeclStmt>(name_tok.text, super_name, std::move(body.methods));
+    if (super_expr) class_node->SetSuperExpr(std::move(super_expr));
     for (auto& f : body.fields) {
-        class_node->AddField(f.name, std::move(f.initializer));
+        class_node->AddField(f.name, std::move(f.initializer), std::move(f.computed_key), f.is_static);
     }
     return class_node;
 }
@@ -3404,18 +3426,24 @@ std::unique_ptr<Expr> Parser::ParsePrefix(Precedence precedence) {
                 name = Advance().text;
             }
             std::string super_name = "";
+            std::unique_ptr<Expr> super_expr;
             if (Match(TokenKind::Extends)) {
                 if (Match(TokenKind::Null)) {
                     super_name = "null";
                 } else {
-                    Token super_tok = Consume(TokenKind::Identifier, "Expected super class name after 'extends'");
-                    super_name = super_tok.text;
+                    super_expr = ParseExpression(Precedence::Call);
+                    if (auto* id = dynamic_cast<IdentifierExpr*>(super_expr.get())) {
+                        super_name = id->Name();
+                    } else {
+                        super_name = "__expr__";
+                    }
                 }
             }
             auto body = ParseClassElements(super_name);
             auto class_expr = std::make_unique<ClassExpr>(name, super_name, std::move(body.methods));
+            if (super_expr) class_expr->SetSuperExpr(std::move(super_expr));
             for (auto& f : body.fields) {
-                class_expr->AddField(f.name, std::move(f.initializer));
+                class_expr->AddField(f.name, std::move(f.initializer), std::move(f.computed_key), f.is_static);
             }
             return class_expr;
         }

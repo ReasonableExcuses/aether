@@ -19,8 +19,17 @@ CMakeCache.txt
 CMakeFiles/
 Testing/
 cmake_install.cmake
+
+# AI / Agent Planning, Handover & Notes (never push to git)
 AETHER_AGENT_PLAN.md
 enterprise_hardening_plan.md
+PASSOVER.md
+passover.md
+FUTURE_ROADMAP.md
+AGENTS.md
+CLAUDE.md
+GEMINI.md
+docs/agent_notes.md
 
 # Visual Studio / IDE
 .vs/

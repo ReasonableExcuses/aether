@@ -219,8 +219,16 @@ private:
         if (parent_emitter_) return parent_emitter_->LookupPrivateName(name);
         return std::string(name);
     }
+    struct ClassRuntimeInfo {
+        JSObject* ck_bag{nullptr};
+        std::vector<std::pair<std::string, Expr*>> computed_inst_keys;
+        std::vector<std::pair<FunctionDeclStmt*, JSFunction*>> computed_methods;
+        std::vector<size_t> runtime_static_field_indices;
+    };
     template <typename TClassNode>
-    JSFunction* EmitClassDefinition(TClassNode* node);
+    JSFunction* EmitClassDefinition(TClassNode* node, ClassRuntimeInfo* out_info = nullptr);
+    template <typename TClassNode>
+    void EmitClassRuntimeSetup(TClassNode* node, uint8_t ctor_reg, const ClassRuntimeInfo& info);
 
     // Keep nested function bytecode arrays alive
     std::vector<std::unique_ptr<BytecodeArray>> compiled_routines_;
