@@ -390,9 +390,17 @@ extern "C" uint64_t Aether_JIT_LdaNamed(const BytecodeArray* bc, uint64_t obj_ra
     FeedbackSlot& ic_slot = const_cast<BytecodeArray*>(bc)->GetFeedbackVector().GetSlotFast(slot_id);
     Shape* obj_shape = js_obj->GetShape();
     if (obj_shape && ic_slot.state == FeedbackSlot::State::Monomorphic &&
-        ic_slot.cached_shape == obj_shape && !ic_slot.is_proto_load && !js_obj->HasAnyAccessorsOrDeleted()) {
-        TaggedValue v = js_obj->GetFastSlot(ic_slot.cached_slot, ic_slot.cached_in_object);
-        if (!v.IsEmpty()) return v.RawBits();
+        ic_slot.cached_shape == obj_shape && !js_obj->HasAnyAccessorsOrDeleted()) {
+        if (!ic_slot.is_proto_load) {
+            TaggedValue v = js_obj->GetFastSlot(ic_slot.cached_slot, ic_slot.cached_in_object);
+            if (!v.IsEmpty()) return v.RawBits();
+        } else if (ic_slot.target_shape) {
+            JSObject* proto = js_obj->GetPrototype();
+            if (proto && proto->GetShape() == ic_slot.target_shape && !proto->HasAnyAccessorsOrDeleted()) {
+                TaggedValue v = proto->GetFastSlot(ic_slot.cached_slot, ic_slot.cached_in_object);
+                if (!v.IsEmpty()) return v.RawBits();
+            }
+        }
     }
     TaggedValue res = js_obj->GetNamedPropertyWithReceiver(prop_key, obj_val);
     if (interp->HasPendingException()) return TaggedValue::Empty().RawBits();
@@ -400,6 +408,16 @@ extern "C" uint64_t Aether_JIT_LdaNamed(const BytecodeArray* bc, uint64_t obj_ra
         if (const PropertyDescriptor* desc = obj_shape->LookupProperty(prop_key)) {
             if (!js_obj->GetFastSlot(desc->slot_index, desc->is_in_object).IsEmpty()) {
                 ic_slot.RecordLoadIC(obj_shape, desc->slot_index, desc->is_in_object, nullptr);
+            }
+        } else if (JSObject* proto = js_obj->GetPrototype()) {
+            if (!proto->IsProxy() && !proto->HasAnyAccessorsOrDeleted()) {
+                if (Shape* pshape = proto->GetShape()) {
+                    if (const PropertyDescriptor* pdesc = pshape->LookupProperty(prop_key)) {
+                        if (!proto->GetFastSlot(pdesc->slot_index, pdesc->is_in_object).IsEmpty()) {
+                            ic_slot.RecordLoadIC(obj_shape, pdesc->slot_index, pdesc->is_in_object, pshape);
+                        }
+                    }
+                }
             }
         }
     }
