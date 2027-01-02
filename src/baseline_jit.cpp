@@ -12,6 +12,7 @@ extern "C" uint64_t Aether_JIT_CallMethod(uint64_t callee_raw, uint64_t receiver
 extern "C" uint64_t Aether_JIT_Construct(uint64_t ctor_raw, const uint64_t* args_ptr, uint32_t count);
 extern "C" uint64_t Aether_JIT_AddString(uint64_t lhs_raw, uint64_t rhs_raw);
 extern "C" void* Aether_JIT_CurrentEnv();
+extern "C" void* Aether_JIT_CurrentEnvPtr();
 extern "C" uint64_t Aether_JIT_CurrentThis();
 extern "C" uint64_t Aether_JIT_TryPromoteTier2(const aether::BytecodeArray* bc);
 extern "C" void* Aether_JIT_GetProtoCleanTable();
@@ -1611,33 +1612,34 @@ static std::unique_ptr<ExecutableMemory> CompileBaselineImpl(const BytecodeArray
             case Opcode::LdaCurrentContextSlot: {
                 uint16_t slot = code[pc] | (code[pc + 1] << 8);
                 pc += 2;
+                JITLabel slow_ctx, ctx_done;
                 if (inline_cur_ctx_env) {
-                    JITLabel slow_ctx, ctx_done;
                     masm.TestRegReg(X86Reg::R13, X86Reg::R13);
                     masm.Jcc(Condition::Equal, slow_ctx);
                     masm.MovMemToReg(X86Reg::RCX, X86Reg::R13, kEnvSlotsOffset);
-                    masm.TestRegReg(X86Reg::RCX, X86Reg::RCX);
-                    masm.Jcc(Condition::Equal, slow_ctx);
-                    masm.MovMemToReg(X86Reg::R8, X86Reg::RCX, static_cast<int32_t>(sizeof(HeapObject)));
-                    masm.AndRegImm32(X86Reg::R8, 0x7FFFFFFF);
-                    masm.CmpRegImm32(X86Reg::R8, static_cast<int32_t>(slot));
-                    masm.Jcc(Condition::BelowOrEqual, slow_ctx);
-                    masm.MovMemToReg(X86Reg::RAX, X86Reg::RCX, static_cast<int32_t>(FixedArray::kHeaderSize + slot * 8));
-                    masm.Jmp(ctx_done);
-                    masm.Bind(slow_ctx);
-                    masm.MovRegImm32(kJITArg0Reg, static_cast<uint32_t>(slot));
-                    masm.SubRspImm32(40);
-                    masm.MovRegImm64(X86Reg::R10, reinterpret_cast<uint64_t>(&Aether_JIT_LdaCurrentContextSlot));
-                    masm.CallReg(X86Reg::R10);
-                    masm.AddRspImm32(40);
-                    masm.Bind(ctx_done);
                 } else {
-                    masm.MovRegImm32(kJITArg0Reg, static_cast<uint32_t>(slot));
-                    masm.SubRspImm32(40);
-                    masm.MovRegImm64(X86Reg::R10, reinterpret_cast<uint64_t>(&Aether_JIT_LdaCurrentContextSlot));
-                    masm.CallReg(X86Reg::R10);
-                    masm.AddRspImm32(40);
+                    // Direct GC-rooted TLS load: zero C++ call even in LoopOSR or allocating functions!
+                    masm.MovRegImm64(X86Reg::R10, reinterpret_cast<uint64_t>(Aether_JIT_CurrentEnvPtr()));
+                    masm.MovMemToReg(X86Reg::R10, X86Reg::R10, 0);
+                    masm.TestRegReg(X86Reg::R10, X86Reg::R10);
+                    masm.Jcc(Condition::Equal, slow_ctx);
+                    masm.MovMemToReg(X86Reg::RCX, X86Reg::R10, kEnvSlotsOffset);
                 }
+                masm.TestRegReg(X86Reg::RCX, X86Reg::RCX);
+                masm.Jcc(Condition::Equal, slow_ctx);
+                masm.MovMemToReg(X86Reg::R8, X86Reg::RCX, static_cast<int32_t>(sizeof(HeapObject)));
+                masm.AndRegImm32(X86Reg::R8, 0x7FFFFFFF);
+                masm.CmpRegImm32(X86Reg::R8, static_cast<int32_t>(slot));
+                masm.Jcc(Condition::BelowOrEqual, slow_ctx);
+                masm.MovMemToReg(X86Reg::RAX, X86Reg::RCX, static_cast<int32_t>(FixedArray::kHeaderSize + slot * 8));
+                masm.Jmp(ctx_done);
+                masm.Bind(slow_ctx);
+                masm.MovRegImm32(kJITArg0Reg, static_cast<uint32_t>(slot));
+                masm.SubRspImm32(40);
+                masm.MovRegImm64(X86Reg::R10, reinterpret_cast<uint64_t>(&Aether_JIT_LdaCurrentContextSlot));
+                masm.CallReg(X86Reg::R10);
+                masm.AddRspImm32(40);
+                masm.Bind(ctx_done);
                 masm.MovRegImm64(X86Reg::RCX, TaggedValue::Empty().RawBits());
                 masm.CmpRegReg(X86Reg::RAX, X86Reg::RCX);
                 masm.Jcc(Condition::Equal, cur_deopt);

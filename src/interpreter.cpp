@@ -79,6 +79,10 @@ extern "C" void* Aether_JIT_CurrentEnv() {
     return g_jit_current_env;
 }
 
+extern "C" void* Aether_JIT_CurrentEnvPtr() {
+    return &g_jit_current_env;
+}
+
 extern "C" uint64_t Aether_JIT_CurrentThis() {
     return g_jit_current_this;
 }
@@ -832,6 +836,11 @@ void Interpreter::IterateRoots(SlotVisitor* visitor) {
     visitor->Visit(&resource_exception_);
     visitor->Visit(&stack_exception_);
     visitor->Visit(&last_result_);
+    if (g_jit_current_env) {
+        TaggedValue env_val = TaggedValue::FromHeapObject(g_jit_current_env);
+        visitor->Visit(&env_val);
+        if (env_val.IsHeapObject()) g_jit_current_env = static_cast<LexicalEnvironment*>(env_val.AsHeapObject());
+    }
     if (last_lookup_base_) {
         TaggedValue base_val = TaggedValue::FromHeapObject(last_lookup_base_);
         visitor->Visit(&base_val);
@@ -2173,8 +2182,12 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
     const uint8_t* pc = start_pc;
     const uint8_t* code_end = code_start + bytecode.Code().size();
     uint32_t osr_backedge_count = 0;
-    const uint8_t* osr_targets[8]{};
-    uint32_t osr_hits[8]{};
+    static constexpr size_t kOSRSlots = 16;
+    const uint8_t* osr_targets[kOSRSlots]{};
+    uint32_t osr_hits[kOSRSlots]{};
+    std::shared_ptr<ExecutableMemory> osr_codes[kOSRSlots]{};
+    uint8_t osr_deopts[kOSRSlots]{};
+    size_t osr_next_evict = 0;
 
     if (Realm::Current() && Realm::Current()->GetGlobalObject() &&
         frame.GetThis().IsHeapObject() && frame.GetThis().AsHeapObject() == Realm::Current()->GetGlobalObject()) {
@@ -4123,23 +4136,36 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
                     if (++osr_backedge_count == 4096) {
                         Aether_JIT_TryPromoteTier2(&bytecode);
                     }
-                    const size_t osr_idx = (static_cast<size_t>(pc - code_start) ^ (static_cast<size_t>(pc - code_start) >> 3)) & 7U;
-                    if (osr_targets[osr_idx] != pc) {
+                    size_t osr_idx = kOSRSlots;
+                    size_t osr_free = kOSRSlots;
+                    for (size_t k = 0; k < kOSRSlots; ++k) {
+                        if (osr_targets[k] == pc) { osr_idx = k; break; }
+                        if (!osr_targets[k] && osr_free == kOSRSlots) osr_free = k;
+                    }
+                    if (osr_idx == kOSRSlots) {
+                        osr_idx = (osr_free < kOSRSlots) ? osr_free : osr_next_evict;
+                        if (osr_free == kOSRSlots) osr_next_evict = (osr_next_evict + 1) & (kOSRSlots - 1);
                         osr_targets[osr_idx] = pc;
                         osr_hits[osr_idx] = 0;
+                        osr_codes[osr_idx].reset();
+                        osr_deopts[osr_idx] = 0;
                     }
-                    if (++osr_hits[osr_idx] == 64 && !Options::Get().interpreter_only) {
+                    if (++osr_hits[osr_idx] == 64 && osr_deopts[osr_idx] < 4 && !Options::Get().interpreter_only) {
                         const size_t lstart = static_cast<size_t>(pc - code_start);
                         const size_t lend = jump_op_off + 5;
                         if (TryOSRScalarObjLoop(bytecode, frame, lstart, jump_op_off, lend)) {
-                            // Scalar object loop handled.
-                        } else if (auto osr_code = bytecode.GetLoopOSRCode(lstart, lend);
-                                   osr_code || BaselineJIT::CanCompileLoopOSR(bytecode, lstart, lend)) {
+                            osr_hits[osr_idx] = 63;
+                        } else {
+                            std::shared_ptr<ExecutableMemory> osr_code = osr_codes[osr_idx];
                             if (!osr_code) {
-                                if (auto compiled = BaselineJIT::CompileLoopOSR(bytecode, lstart, lend)) {
-                                    osr_code = std::shared_ptr<ExecutableMemory>(std::move(compiled));
-                                    bytecode.SetLoopOSRCode(lstart, lend, osr_code);
+                                osr_code = bytecode.GetLoopOSRCode(lstart, lend);
+                                if (!osr_code && BaselineJIT::CanCompileLoopOSR(bytecode, lstart, lend)) {
+                                    if (auto compiled = BaselineJIT::CompileLoopOSR(bytecode, lstart, lend)) {
+                                        osr_code = std::shared_ptr<ExecutableMemory>(std::move(compiled));
+                                        bytecode.SetLoopOSRCode(lstart, lend, osr_code);
+                                    }
                                 }
+                                if (osr_code) osr_codes[osr_idx] = osr_code;
                             }
                             if (osr_code) {
                                 ActiveJITCallGuard jit_guard;
@@ -4157,7 +4183,8 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
                                 g_jit_current_this = prev_this;
                                 if (exited) {
                                     pc = code_start + lend;
-                                    osr_hits[osr_idx] = 0;
+                                    // Keep compiled OSR code hot: re-enter immediately on the next outer iteration!
+                                    osr_hits[osr_idx] = 63;
                                 } else if (has_pending_exception_) {
                                     if (frame.HasExceptionHandler()) {
                                         auto h = frame.PopExceptionHandler();
@@ -4170,6 +4197,8 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
                                     }
                                 } else {
                                     pc = code_start + deopt_pc;
+                                    osr_hits[osr_idx] = 0;
+                                    ++osr_deopts[osr_idx];
                                 }
                             }
                         }
