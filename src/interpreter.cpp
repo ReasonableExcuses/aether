@@ -48,7 +48,34 @@ struct ProtoCleanEntry {
     uint64_t epoch{0};              // offset 32
 };
 thread_local ProtoCleanEntry g_proto_clean_table[512];
+
+struct GlobalICEntry {
+    const uint64_t* name_cell{nullptr}; // offset 0
+    const void* g_shape{nullptr};       // offset 8
+    uint32_t slot{0};                   // offset 16
+    uint8_t in_obj{0};                  // offset 20
+    uint8_t pad[3]{0, 0, 0};            // offset 21
+    const void* realm_ptr{nullptr};     // offset 24
+};
+thread_local GlobalICEntry g_global_ic_table[256];
 } // namespace
+
+extern "C" void* Aether_JIT_GetGlobalICTable() {
+    return g_global_ic_table;
+}
+
+extern "C" void Aether_JIT_ClearGlobalICTable() noexcept {
+    std::memset(g_global_ic_table, 0, sizeof(g_global_ic_table));
+}
+
+extern "C" const void* Aether_JIT_GetGlobalObjectSlot() {
+    Realm* realm = Realm::Current();
+    return realm ? realm->GetGlobalObjectSlot() : nullptr;
+}
+
+extern "C" const void* Aether_JIT_GetCurrentRealmPtr() {
+    return Realm::Current();
+}
 
 extern "C" void* Aether_JIT_GetProtoCleanTable() {
     return g_proto_clean_table;
@@ -151,14 +178,28 @@ extern "C" uint64_t Aether_JIT_LdaContextSlot(uint32_t depth, uint32_t slot) {
 }
 
 extern "C" uint64_t Aether_JIT_LdaGlobal(const uint64_t* name_cell) {
-    if (!name_cell || !Realm::Current() || !Realm::Current()->GetGlobalObject()) {
+    Realm* realm = Realm::Current();
+    if (!name_cell || !realm || !realm->GetGlobalObject()) {
         return TaggedValue::Empty().RawBits();
     }
     TaggedValue name_val(*name_cell);
     if (!name_val.IsHeapObject() || !name_val.AsHeapObject()->IsString()) return TaggedValue::Empty().RawBits();
     std::string fallback;
     std::string_view name = GetStringViewOrUtf8(static_cast<JSString*>(name_val.AsHeapObject()), fallback);
-    auto* g = Realm::Current()->GetGlobalObject();
+    auto* g = realm->GetGlobalObject();
+    Shape* gs = g->GetShape();
+    if (gs && !g->HasAnyAccessorsOrDeleted()) {
+        if (const PropertyDescriptor* desc = gs->LookupProperty(name)) {
+            TaggedValue v = g->GetFastSlot(desc->slot_index, desc->is_in_object);
+            if (!v.IsEmpty()) {
+                const size_t ic_idx = (reinterpret_cast<uintptr_t>(name_cell) >> 4) & 255U;
+                g_global_ic_table[ic_idx] = GlobalICEntry{
+                    name_cell, gs, desc->slot_index, static_cast<uint8_t>(desc->is_in_object ? 1 : 0), {0, 0, 0}, realm
+                };
+                return v.RawBits();
+            }
+        }
+    }
     if (g->HasNamedProperty(name)) {
         return g->GetNamedProperty(name).RawBits();
     }

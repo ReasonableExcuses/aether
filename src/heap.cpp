@@ -1,6 +1,7 @@
 #include "aether/heap.h"
 #include "aether/interpreter.h"
 extern "C" uint32_t Aether_GetActiveJITCallDepth() noexcept;
+extern "C" void Aether_JIT_ClearGlobalICTable() noexcept;
 #include "aether/concurrent_marker.h"
 #include <algorithm>
 #include <setjmp.h>
@@ -1172,6 +1173,7 @@ void IsolateHeap::Shrink() {
 }
 
 void IsolateHeap::PruneDeadMetadata(const std::vector<HeapObject*>& live) {
+    Aether_JIT_ClearGlobalICTable();
     std::unordered_set<Shape*> live_shapes;
     if (Realm* realm = Realm::Current()) {
         if (Shape* root = realm->GetRootShape()) {

@@ -189,6 +189,7 @@ public:
     static void SetCurrent(Realm* realm) noexcept { s_current_realm_ = realm; }
 
     JSObject* GetGlobalObject() noexcept { return global_object_; }
+    JSObject* const* GetGlobalObjectSlot() const noexcept { return &global_object_; }
     Heap& GetHeap() noexcept { return *heap_; }
     TaggedValue GetGlobalProperty(std::string_view name);
     void SetGlobalProperty(std::string_view name, TaggedValue value);
