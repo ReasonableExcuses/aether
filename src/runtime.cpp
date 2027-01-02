@@ -10294,6 +10294,12 @@ void Realm::UpdatePointers(const std::function<HeapObject*(HeapObject*)>& resolv
     fix_val(symbol_species_); fix_val(symbol_match_); fix_val(symbol_replace_);
     fix_val(symbol_search_); fix_val(symbol_split_); fix_val(symbol_dispose_); fix_val(symbol_asyncDispose_);
     if (root_shape_) root_shape_->UpdatePointers(resolve);
+    if (heap_) {
+        auto& fa = heap_->GetFastAllocState();
+        fa.root_shape = root_shape_.get();
+        fa.obj_proto = object_prototype_;
+        fa.arr_proto = array_prototype_;
+    }
 }
 
 } // namespace aether

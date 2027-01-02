@@ -257,6 +257,29 @@ public:
     void VerifyBarrierInvariant();
     ConcurrentMarker* GetConcurrentMarker() noexcept;
 
+    struct FastAllocState {
+        uint8_t* cursor{nullptr};         // offset 0
+        uint8_t* limit{nullptr};          // offset 8
+        uint64_t jsobj_vptr{0};           // offset 16
+        uint64_t jsarr_vptr{0};           // offset 24
+        uint64_t jsobj_meta_packed{0};    // offset 32
+        uint64_t jsarr_meta_packed{0};    // offset 40
+        Shape* root_shape{nullptr};       // offset 48
+        JSObject* obj_proto{nullptr};     // offset 56
+        JSObject* arr_proto{nullptr};     // offset 64
+        HeapObject** young_buf{nullptr};  // offset 72
+        uint32_t young_count{0};          // offset 80
+        uint32_t young_cap{0};            // offset 84
+        uint8_t* lab_base{nullptr};       // offset 88 (C++ only)
+        uint64_t lab_reserved_bytes{0};   // offset 96 (C++ only)
+    };
+
+    FastAllocState& GetFastAllocState() noexcept { return fast_alloc_; }
+    void FlushFastAlloc() noexcept;
+    void RefillFastAlloc(Shape* root_shape, JSObject* obj_proto, JSObject* arr_proto);
+    void InvalidateFastAlloc() noexcept;
+    JSObject* TryFastAllocJSObject(Shape* root_shape, JSObject* proto) noexcept;
+
     size_t MinorGCCount() const noexcept { return minor_gc_count_; }
     size_t MajorGCCount() const noexcept { return major_gc_count_; }
 
@@ -516,6 +539,8 @@ private:
     HandleScope* top_scope_{nullptr};
     std::vector<TaggedValue*> extra_roots_;
     std::vector<HeapObject*> young_objects_;
+    std::vector<HeapObject*> fast_young_buf_;
+    FastAllocState fast_alloc_{};
     std::vector<HeapObject*> weak_containers_;
     std::vector<HeapObject*> mark_stack_;
     struct Finalization { TaggedValue callback; TaggedValue held_value; };

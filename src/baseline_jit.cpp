@@ -1,5 +1,7 @@
 #include "aether/baseline_jit.h"
 #include "aether/heap_object.h"
+#include "aether/gc.h"
+#include <cstddef>
 
 extern "C" uint64_t Aether_ToBoolean(uint64_t raw_bits) {
     return aether::TaggedValue(raw_bits).ToBoolean() ? 1ULL : 0ULL;
@@ -16,6 +18,7 @@ extern "C" void* Aether_JIT_GetProtoCleanTable();
 extern "C" const void* Aether_JIT_GetProtoAttrEpochPtr();
 extern "C" const uint64_t* Aether_JIT_GetMathSqrtSlot();
 extern "C" const uint64_t* Aether_JIT_GetArrayPushSlot();
+extern "C" void* Aether_JIT_GetFastAllocState();
 extern "C" uint64_t Aether_JIT_LdaCurrentContextSlot(uint32_t slot);
 extern "C" uint64_t Aether_JIT_LdaContextSlot(uint32_t depth, uint32_t slot);
 extern "C" uint64_t Aether_JIT_CreateObject();
@@ -612,18 +615,75 @@ static std::unique_ptr<ExecutableMemory> CompileBaselineImpl(const BytecodeArray
             case Opcode::LdaThis:
                 masm.MovMemToReg(X86Reg::RAX, X86Reg::RBP, kThisSlotOffset);
                 break;
-            case Opcode::CreateObject: {
-                masm.SubRspImm32(40);
-                masm.MovRegImm64(X86Reg::R10, reinterpret_cast<uint64_t>(&Aether_JIT_CreateObject));
-                masm.CallReg(X86Reg::R10);
-                masm.AddRspImm32(40);
-                break;
-            }
+            case Opcode::CreateObject:
             case Opcode::CreateEmptyArrayLiteral: {
+                const bool is_arr = (op == Opcode::CreateEmptyArrayLiteral);
+                const uint32_t alloc_size = static_cast<uint32_t>(is_arr ? sizeof(JSArray) : sizeof(JSObject));
+                JITLabel slow_alloc, alloc_done;
+                if (void* fa_ptr = Aether_JIT_GetFastAllocState()) {
+                    masm.MovRegImm64(X86Reg::R10, reinterpret_cast<uint64_t>(fa_ptr));
+                    masm.MovMemToReg(X86Reg::RCX, X86Reg::R10, 0); // cursor
+                    masm.TestRegReg(X86Reg::RCX, X86Reg::RCX);
+                    masm.Jcc(Condition::Equal, slow_alloc);
+                    masm.LeaMemToReg(X86Reg::RDX, X86Reg::RCX, static_cast<int32_t>(alloc_size)); // next
+                    masm.MovMemToReg(X86Reg::R8, X86Reg::R10, 8); // limit
+                    masm.CmpRegReg(X86Reg::RDX, X86Reg::R8);
+                    masm.Jcc(Condition::Above, slow_alloc);
+                    // mov r8d, [r10 + 80] (young_count); cmp r8d, [r10 + 84] (young_cap)
+                    masm.Emit8(0x45); masm.Emit8(0x8B); masm.Emit8(0x42); masm.Emit8(80);
+                    masm.Emit8(0x45); masm.Emit8(0x3B); masm.Emit8(0x42); masm.Emit8(84);
+                    masm.Jcc(Condition::AboveOrEqual, slow_alloc);
+                    // Commit cursor
+                    masm.MovRegToMem(X86Reg::R10, 0, X86Reg::RDX);
+                    // Write vptr, root_shape, meta_packed, prototype_, in_object_slots_[0..1], extra_bits_
+                    masm.MovMemToReg(X86Reg::R9, X86Reg::R10, is_arr ? 24 : 16);
+                    masm.MovRegToMem(X86Reg::RCX, 0, X86Reg::R9);
+                    masm.MovMemToReg(X86Reg::R9, X86Reg::R10, 48);
+                    masm.MovRegToMem(X86Reg::RCX, 8, X86Reg::R9);
+                    masm.MovMemToReg(X86Reg::R9, X86Reg::R10, is_arr ? 40 : 32);
+                    masm.MovRegToMem(X86Reg::RCX, 16, X86Reg::R9);
+                    masm.MovMemToReg(X86Reg::R9, X86Reg::R10, is_arr ? 64 : 56);
+                    masm.MovRegToMem(X86Reg::RCX, 24, X86Reg::R9);
+                    masm.MovRegImm64(X86Reg::R9, TaggedValue::Empty().RawBits());
+                    masm.MovRegToMem(X86Reg::RCX, 32, X86Reg::R9);
+                    masm.MovRegToMem(X86Reg::RCX, 40, X86Reg::R9);
+                    masm.XorRegReg(X86Reg::R9, X86Reg::R9);
+                    masm.MovRegToMem(X86Reg::RCX, 48, X86Reg::R9);
+                    if (is_arr) {
+                        masm.MovRegToMem(X86Reg::RCX, 56, X86Reg::R9); // elements_ = nullptr
+                    }
+                    // Set ImmixBlock::object_starts bit: block = rcx & ~0x7FFF, bit_idx = (rcx & 0x7FFF) >> 3
+                    masm.MovRegImm64(X86Reg::RDX, ~static_cast<uint64_t>(kImmixBlockSize - 1));
+                    masm.MovRegReg(X86Reg::R9, X86Reg::RCX);
+                    masm.AndRegReg(X86Reg::R9, X86Reg::RDX);
+                    // add r9, 256 (offsetof(ImmixBlock, object_starts))
+                    masm.Emit8(0x49); masm.Emit8(0x81); masm.Emit8(0xC1);
+                    masm.Emit32(static_cast<uint32_t>(offsetof(ImmixBlock, object_starts)));
+                    masm.MovRegReg(X86Reg::R11, X86Reg::RCX);
+                    masm.AndRegImm32(X86Reg::R11, static_cast<uint32_t>(kImmixBlockSize - 1));
+                    masm.ShrRegImm8(X86Reg::R11, 3);
+                    // bts qword ptr [r9], r11
+                    masm.Emit8(0x4D); masm.Emit8(0x0F); masm.Emit8(0xAB); masm.Emit8(0x19);
+                    // fast_young_buf_[young_count++] = rcx
+                    masm.MovMemToReg(X86Reg::R9, X86Reg::R10, 72);
+                    masm.MovRegReg32(X86Reg::R11, X86Reg::R8);
+                    masm.ShlRegImm8(X86Reg::R11, 3);
+                    masm.AddRegReg(X86Reg::R9, X86Reg::R11);
+                    masm.MovRegToMem(X86Reg::R9, 0, X86Reg::RCX);
+                    masm.AddRegImm32(X86Reg::R8, 1);
+                    // mov dword ptr [r10 + 80], r8d
+                    masm.Emit8(0x45); masm.Emit8(0x89); masm.Emit8(0x42); masm.Emit8(80);
+                    // Tag as HeapObject in RAX
+                    masm.MovRegImm64(X86Reg::RAX, TaggedValue::kTagHeapObject);
+                    masm.OrRegReg(X86Reg::RAX, X86Reg::RCX);
+                    masm.Jmp(alloc_done);
+                }
+                masm.Bind(slow_alloc);
                 masm.SubRspImm32(40);
-                masm.MovRegImm64(X86Reg::R10, reinterpret_cast<uint64_t>(&Aether_JIT_CreateEmptyArray));
+                masm.MovRegImm64(X86Reg::R10, reinterpret_cast<uint64_t>(is_arr ? &Aether_JIT_CreateEmptyArray : &Aether_JIT_CreateObject));
                 masm.CallReg(X86Reg::R10);
                 masm.AddRspImm32(40);
+                masm.Bind(alloc_done);
                 break;
             }
             case Opcode::LdaNamed: {

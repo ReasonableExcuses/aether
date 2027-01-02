@@ -53,6 +53,13 @@ extern "C" const uint64_t* Aether_JIT_GetArrayPushSlot() {
     return realm ? realm->GetArrayPushTaggedSlot() : nullptr;
 }
 
+extern "C" void* Aether_JIT_GetFastAllocState() {
+    if (IsolateHeap* h = IsolateHeap::Current()) {
+        return &h->GetFastAllocState();
+    }
+    return nullptr;
+}
+
 extern "C" void* Aether_JIT_CurrentEnv() {
     return g_jit_current_env;
 }
@@ -188,12 +195,22 @@ extern "C" uint64_t Aether_JIT_Construct(uint64_t ctor_raw, const uint64_t* args
     }
     if (count > 8) return TaggedValue::Empty().RawBits();
     JSObject* proto = ctor_fn->GetOrCreateConstructorPrototype();
-    auto* instance = AllocateRuntime<JSObject>(interp->GetRootShape());
-    if (proto != nullptr) {
-        instance->SetInitialPrototype(proto);
-    } else if (Realm* realm = Realm::Current()) {
-        if (JSObject* obj_proto = realm->GetObjectPrototype()) {
-            instance->SetInitialPrototype(obj_proto);
+    JSObject* target_proto = proto;
+    if (!target_proto) {
+        if (Realm* realm = Realm::Current()) target_proto = realm->GetObjectPrototype();
+    }
+    IsolateHeap* heap_ptr = IsolateHeap::Current();
+    Shape* root_shape = interp->GetRootShape();
+    JSObject* instance = heap_ptr ? heap_ptr->TryFastAllocJSObject(root_shape, target_proto) : nullptr;
+    if (AETHER_UNLIKELY(!instance)) {
+        instance = AllocateRuntime<JSObject>(root_shape);
+        if (target_proto != nullptr) {
+            instance->SetInitialPrototype(target_proto);
+        }
+        if (heap_ptr) {
+            if (Realm* realm = Realm::Current()) {
+                heap_ptr->RefillFastAlloc(root_shape, realm->GetObjectPrototype(), realm->GetArrayPrototype());
+            }
         }
     }
     TaggedValue instance_val = TaggedValue::FromHeapObject(instance);
@@ -355,9 +372,13 @@ extern "C" uint64_t Aether_JIT_CreateObject() {
     Interpreter* interp = Interpreter::Current();
     Realm* realm = Realm::Current();
     Shape* root = interp ? interp->GetRootShape() : (realm ? realm->GetRootShape() : nullptr);
+    JSObject* obj_proto = realm ? realm->GetObjectPrototype() : nullptr;
     auto* obj = AllocateRuntime<JSObject>(root);
-    if (realm && realm->GetObjectPrototype()) {
-        obj->SetInitialPrototype(realm->GetObjectPrototype());
+    if (obj_proto) {
+        obj->SetInitialPrototype(obj_proto);
+    }
+    if (IsolateHeap* h = IsolateHeap::Current(); h && realm) {
+        h->RefillFastAlloc(root, obj_proto, realm->GetArrayPrototype());
     }
     return TaggedValue::FromHeapObject(obj).RawBits();
 }
@@ -366,9 +387,13 @@ extern "C" uint64_t Aether_JIT_CreateEmptyArray() {
     Interpreter* interp = Interpreter::Current();
     Realm* realm = Realm::Current();
     Shape* root = interp ? interp->GetRootShape() : (realm ? realm->GetRootShape() : nullptr);
+    JSObject* arr_proto = realm ? realm->GetArrayPrototype() : nullptr;
     auto* arr = AllocateRuntime<JSArray>(root, 0);
-    if (realm && realm->GetArrayPrototype()) {
-        arr->SetInitialPrototype(realm->GetArrayPrototype());
+    if (arr_proto) {
+        arr->SetInitialPrototype(arr_proto);
+    }
+    if (IsolateHeap* h = IsolateHeap::Current(); h && realm) {
+        h->RefillFastAlloc(root, realm->GetObjectPrototype(), arr_proto);
     }
     return TaggedValue::FromHeapObject(arr).RawBits();
 }

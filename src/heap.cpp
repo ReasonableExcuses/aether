@@ -175,6 +175,7 @@ IsolateHeap::~IsolateHeap() {
         concurrent_marker_->Stop();
     }
     collecting_ = true;
+    FlushFastAlloc();
     young_objects_.clear();
     remembered_set_.clear();
     weak_containers_.clear();
@@ -364,9 +365,115 @@ void IsolateHeap::ProcessWeak(const std::vector<HeapObject*>& live,
     }
 }
 
+void IsolateHeap::InvalidateFastAlloc() noexcept {
+    FlushFastAlloc();
+}
+
+void IsolateHeap::FlushFastAlloc() noexcept {
+    if (fast_alloc_.young_count > 0) {
+        young_objects_.insert(young_objects_.end(),
+                              fast_young_buf_.begin(),
+                              fast_young_buf_.begin() + fast_alloc_.young_count);
+        fast_alloc_.young_count = 0;
+    }
+    if (fast_alloc_.cursor != nullptr) {
+        if (fast_alloc_.limit >= fast_alloc_.cursor) {
+            const size_t unused = static_cast<size_t>(fast_alloc_.limit - fast_alloc_.cursor);
+            if (unused > 0) {
+                budget_->ReleaseManaged(unused);
+                if (unused <= young_bytes_allocated_) young_bytes_allocated_ -= unused;
+                else young_bytes_allocated_ = 0;
+                if (fast_alloc_.lab_base) {
+                    ImmixBlock* blk = ImmixBlock::BlockFor(fast_alloc_.lab_base);
+                    const uint32_t limit_off = static_cast<uint32_t>(fast_alloc_.limit - reinterpret_cast<uint8_t*>(blk));
+                    if (blk->cursor_offset == limit_off) {
+                        blk->cursor_offset = static_cast<uint32_t>(fast_alloc_.cursor - reinterpret_cast<uint8_t*>(blk));
+                    }
+                }
+            }
+        }
+        fast_alloc_.cursor = nullptr;
+        fast_alloc_.limit = nullptr;
+        fast_alloc_.lab_base = nullptr;
+        fast_alloc_.lab_reserved_bytes = 0;
+    }
+}
+
+void IsolateHeap::RefillFastAlloc(Shape* root_shape, JSObject* obj_proto, JSObject* arr_proto) {
+    if (Options::Get().gc_stress > 0 || Options::Get().gc_verify || !GCAllowed() || collecting_ || safepoint_requested_) {
+        return;
+    }
+    const size_t heap_budget = HeapBudget();
+    const bool budget_pressure = (heap_budget > 0 && TotalAllocatedBytes() >= heap_budget * 75 / 100);
+    if (budget_pressure || old_bytes_allocated_ >= old_gen_growth_threshold_) return;
+    static constexpr size_t kLabSliceBytes = 8192;
+    if (young_bytes_allocated_ + kLabSliceBytes > young_budget_) return;
+
+    FlushFastAlloc();
+    if (fast_young_buf_.empty()) {
+        fast_young_buf_.resize(256, nullptr);
+        fast_alloc_.young_buf = fast_young_buf_.data();
+        fast_alloc_.young_cap = static_cast<uint32_t>(fast_young_buf_.size());
+    }
+    if (fast_alloc_.jsobj_vptr == 0) {
+        JSObject dummy_obj(nullptr);
+        JSArray dummy_arr(nullptr);
+        dummy_obj.SetCharged(true);
+        dummy_arr.SetCharged(true);
+        dummy_obj.SetAllocatedSize(static_cast<uint32_t>(sizeof(JSObject)));
+        dummy_arr.SetAllocatedSize(static_cast<uint32_t>(sizeof(JSArray)));
+        std::memcpy(&fast_alloc_.jsobj_vptr, &dummy_obj, sizeof(uint64_t));
+        std::memcpy(&fast_alloc_.jsarr_vptr, &dummy_arr, sizeof(uint64_t));
+        std::memcpy(&fast_alloc_.jsobj_meta_packed, reinterpret_cast<const uint8_t*>(&dummy_obj) + 16, sizeof(uint64_t));
+        std::memcpy(&fast_alloc_.jsarr_meta_packed, reinterpret_cast<const uint8_t*>(&dummy_arr) + 16, sizeof(uint64_t));
+    }
+    if (!budget_->TryReserveManaged(kLabSliceBytes)) return;
+    void* mem = nullptr;
+    try { mem = old_gen_.Allocate(kLabSliceBytes); } catch (const std::bad_alloc&) { mem = nullptr; }
+    if (!mem) {
+        budget_->ReleaseManaged(kLabSliceBytes);
+        return;
+    }
+    old_gen_.last_allocation_ptr_ = nullptr;
+    old_gen_.last_allocation_bytes_ = 0;
+    young_bytes_allocated_ += kLabSliceBytes;
+    fast_alloc_.lab_base = static_cast<uint8_t*>(mem);
+    fast_alloc_.cursor = static_cast<uint8_t*>(mem);
+    fast_alloc_.limit = static_cast<uint8_t*>(mem) + kLabSliceBytes;
+    fast_alloc_.lab_reserved_bytes = kLabSliceBytes;
+    fast_alloc_.root_shape = root_shape;
+    fast_alloc_.obj_proto = obj_proto;
+    fast_alloc_.arr_proto = arr_proto;
+}
+
+JSObject* IsolateHeap::TryFastAllocJSObject(Shape* root_shape, JSObject* proto) noexcept {
+    if (AETHER_UNLIKELY(Options::Get().gc_stress > 0 || Options::Get().gc_verify)) return nullptr;
+    uint8_t* cur = fast_alloc_.cursor;
+    uint8_t* next = cur + sizeof(JSObject);
+    if (AETHER_UNLIKELY(!cur || next > fast_alloc_.limit || fast_alloc_.young_count >= fast_alloc_.young_cap)) {
+        return nullptr;
+    }
+    fast_alloc_.cursor = next;
+    std::memcpy(cur, &fast_alloc_.jsobj_vptr, sizeof(uint64_t));
+    *reinterpret_cast<Shape**>(cur + 8) = root_shape;
+    std::memcpy(cur + 16, &fast_alloc_.jsobj_meta_packed, sizeof(uint64_t));
+    *reinterpret_cast<JSObject**>(cur + 24) = proto;
+    const uint64_t empty_raw = TaggedValue::Empty().RawBits();
+    std::memcpy(cur + 32, &empty_raw, sizeof(uint64_t));
+    std::memcpy(cur + 40, &empty_raw, sizeof(uint64_t));
+    *reinterpret_cast<uintptr_t*>(cur + 48) = 0;
+    ImmixBlock* blk = ImmixBlock::BlockFor(cur);
+    blk->state = BlockState::Recyclable;
+    blk->SetObjectStart(cur);
+    auto* obj = reinterpret_cast<JSObject*>(cur);
+    fast_alloc_.young_buf[fast_alloc_.young_count++] = obj;
+    return obj;
+}
+
 void IsolateHeap::MinorGC() {
     AssertOwnerThread();
     if (!GCAllowed()) return;
+    FlushFastAlloc();
     HeapVerifier::VerifyBeforeGC(*this);
     CollectionScope collecting(collecting_);
     auto gc_start = std::chrono::steady_clock::now();
@@ -885,6 +992,7 @@ void IsolateHeap::Defragment(const std::vector<ImmixBlock*>& candidates, std::ve
 void IsolateHeap::MajorGC() {
     AssertOwnerThread();
     if (!GCAllowed()) return;
+    FlushFastAlloc();
     HeapVerifier::VerifyBeforeGC(*this);
     CollectionScope collecting(collecting_);
     auto live = Trace({});
