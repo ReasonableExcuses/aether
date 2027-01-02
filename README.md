@@ -53,10 +53,11 @@ Aether implements core parts of the ECMAScript specification:
 - **Iterators & Generators**: Iteration protocols, `Symbol.iterator`, `Symbol.asyncIterator`, and generator coroutines (`function*` / `yield`).
 - **Meta-Programming**: Complete `Proxy` (all 13 traps) and `Reflect` APIs.
 - **Binary Data**: `ArrayBuffer`, `DataView`, and typed array views (`Int8Array` through `Float64Array`, `BigInt64Array`, `BigUint64Array`).
-- **Collections & Intrinsics**: `Map`, `Set`, `WeakMap`, `WeakSet`, `WeakRef`, and `FinalizationRegistry`.
+- **Collections & Intrinsics**: `Map`, `Set` (incl. ES2025 set methods), `WeakMap` (incl. `getOrInsert`/`getOrInsertComputed`), `WeakSet`, `WeakRef`, `FinalizationRegistry`, `JSON.rawJSON`/`isRawJSON`, `Error.isError`, and `BigInt.asIntN`/`asUintN`.
+- **Temporal (ES2025)**: `Temporal.{Now,PlainTime,PlainDate,PlainDateTime,PlainYearMonth,PlainMonthDay,Duration,Instant,ZonedDateTime}` with nanosecond precision and 12 exact calendars (`iso8601`, `gregory`, `buddhist`, `roc`, `coptic`, `ethiopic`, `ethioaa`, `islamic-civil`, `islamic-tbla`, `persian`, `indian`, `hebrew`).
 - **Modules**: Both CommonJS (`require` / `module.exports`) and ECMAScript Modules (`import` / `export`, dynamic `import()`, top-level `await`).
-- **Internationalization**: Core ECMA-402 `Intl` APIs (`NumberFormat`, `DateTimeFormat`, `Collator`).
-- **Conformance**: Tested against curated subsets of the official TC39 Test262 suite.
+- **Internationalization**: Core ECMA-402 `Intl` APIs (`Locale`, `NumberFormat`, `DateTimeFormat`, `Collator`, `PluralRules`, `ListFormat`, `RelativeTimeFormat`, `Segmenter`).
+- **Conformance**: **~35,060 / 52,280 (67.1%)** on the official TC39 Test262 suite (up from 29,554 baseline).
 
 ---
 
@@ -151,6 +152,7 @@ Aether includes a test suite covering each subsystem and regression scenarios:
 │   ├── interpreter.h             # Tier 0 Bytecode interpreter
 │   ├── optimizing_jit.h          # Tier 2 Sea-of-Nodes optimizing JIT
 │   ├── runtime.h                 # Agent, Realm, and runtime intrinsics
+│   ├── temporal.h                # ES2025 Temporal API and calendar engine
 │   ├── typed_array.h             # ArrayBuffer, DataView, and TypedArray views
 │   ├── value.h                   # 64-bit NaN-boxed TaggedValue
 │   └── wasm.h                    # WebAssembly MVP engine and validator
