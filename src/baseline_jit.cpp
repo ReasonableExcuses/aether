@@ -1872,15 +1872,15 @@ static std::unique_ptr<ExecutableMemory> CompileBaselineImpl(const BytecodeArray
                 break;
             }
             case Opcode::TestEqual:
-            case Opcode::TestStrictEqual: {
+            case Opcode::TestNotEqual: {
+                const bool is_not_eq = (op == Opcode::TestNotEqual);
                 uint8_t reg = code[pc++];
                 masm.MovMemToReg(X86Reg::RCX, reg_base, reg_disp(reg));
                 masm.TestSmiAndBranchIfNot(X86Reg::RAX, cur_deopt);
                 masm.TestSmiAndBranchIfNot(X86Reg::RCX, cur_deopt);
                 masm.CmpRegReg(X86Reg::RAX, X86Reg::RCX);
-                JITLabel is_true;
-                JITLabel done;
-                masm.Jcc(Condition::Equal, is_true);
+                JITLabel is_true, done;
+                masm.Jcc(is_not_eq ? Condition::NotEqual : Condition::Equal, is_true);
                 masm.MovRegImm64(X86Reg::RAX, TaggedValue::False().RawBits());
                 masm.Jmp(done);
                 masm.Bind(is_true);
@@ -1888,20 +1888,91 @@ static std::unique_ptr<ExecutableMemory> CompileBaselineImpl(const BytecodeArray
                 masm.Bind(done);
                 break;
             }
-            case Opcode::TestNotEqual:
+            case Opcode::TestStrictEqual:
             case Opcode::TestStrictNotEqual: {
+                const bool is_not_eq = (op == Opcode::TestStrictNotEqual);
                 uint8_t reg = code[pc++];
+                JITLabel not_same, res_eq, res_ne, done, eq_check_ho, ne_check_both_ho;
                 masm.MovMemToReg(X86Reg::RCX, reg_base, reg_disp(reg));
-                masm.TestSmiAndBranchIfNot(X86Reg::RAX, cur_deopt);
-                masm.TestSmiAndBranchIfNot(X86Reg::RCX, cur_deopt);
                 masm.CmpRegReg(X86Reg::RAX, X86Reg::RCX);
-                JITLabel is_true;
-                JITLabel done;
-                masm.Jcc(Condition::NotEqual, is_true);
-                masm.MovRegImm64(X86Reg::RAX, TaggedValue::False().RawBits());
+                masm.Jcc(Condition::NotEqual, not_same);
+                // Equal bits: true for Smi/Bool/Undefined/Null or non-String/non-BigInt HeapObject (avoid NaN/double!)
+                masm.MovRegReg(X86Reg::R8, X86Reg::RAX);
+                masm.ShrRegImm8(X86Reg::R8, 48);
+                masm.CmpRegImm32(X86Reg::R8, 0x7FF9); // Smi
+                masm.Jcc(Condition::Equal, res_eq);
+                masm.CmpRegImm32(X86Reg::R8, 0x7FFA); // HeapObject
+                masm.Jcc(Condition::Equal, eq_check_ho);
+                masm.CmpRegImm32(X86Reg::R8, 0x7FFB); // Bool
+                masm.Jcc(Condition::Equal, res_eq);
+                masm.CmpRegImm32(X86Reg::R8, 0x7FFC); // Undefined
+                masm.Jcc(Condition::Equal, res_eq);
+                masm.CmpRegImm32(X86Reg::R8, 0x7FFD); // Null
+                masm.Jcc(Condition::Equal, res_eq);
+                masm.Jmp(cur_deopt);
+                masm.Bind(eq_check_ho);
+                masm.MovRegReg(X86Reg::RDX, X86Reg::RAX);
+                masm.MovRegImm64(X86Reg::R8, TaggedValue::kPayloadMask);
+                masm.AndRegReg(X86Reg::RDX, X86Reg::R8);
+                masm.MovzxByteMemToReg(X86Reg::R8, X86Reg::RDX, kTypeOffset);
+                masm.CmpRegImm32(X86Reg::R8, static_cast<int32_t>(HeapObjectType::String));
+                masm.Jcc(Condition::Equal, cur_deopt);
+                masm.CmpRegImm32(X86Reg::R8, static_cast<int32_t>(HeapObjectType::JSBigInt));
+                masm.Jcc(Condition::Equal, cur_deopt);
+                masm.Jmp(res_eq);
+
+                // Different bits: false if either is Null/Undefined/Bool, or both Smi, or both non-String/non-BigInt HeapObject
+                masm.Bind(not_same);
+                masm.MovRegReg(X86Reg::R8, X86Reg::RAX);
+                masm.ShrRegImm8(X86Reg::R8, 48);
+                masm.MovRegReg(X86Reg::R9, X86Reg::RCX);
+                masm.ShrRegImm8(X86Reg::R9, 48);
+                masm.CmpRegImm32(X86Reg::R8, 0x7FFB);
+                masm.Jcc(Condition::Equal, res_ne);
+                masm.CmpRegImm32(X86Reg::R8, 0x7FFC);
+                masm.Jcc(Condition::Equal, res_ne);
+                masm.CmpRegImm32(X86Reg::R8, 0x7FFD);
+                masm.Jcc(Condition::Equal, res_ne);
+                masm.CmpRegImm32(X86Reg::R9, 0x7FFB);
+                masm.Jcc(Condition::Equal, res_ne);
+                masm.CmpRegImm32(X86Reg::R9, 0x7FFC);
+                masm.Jcc(Condition::Equal, res_ne);
+                masm.CmpRegImm32(X86Reg::R9, 0x7FFD);
+                masm.Jcc(Condition::Equal, res_ne);
+                masm.CmpRegImm32(X86Reg::R8, 0x7FF9);
+                JITLabel not_both_smi_eq;
+                masm.Jcc(Condition::NotEqual, not_both_smi_eq);
+                masm.CmpRegImm32(X86Reg::R9, 0x7FF9);
+                masm.Jcc(Condition::Equal, res_ne);
+                masm.Bind(not_both_smi_eq);
+                masm.CmpRegImm32(X86Reg::R8, 0x7FFA);
+                masm.Jcc(Condition::NotEqual, cur_deopt);
+                masm.CmpRegImm32(X86Reg::R9, 0x7FFA);
+                masm.Jcc(Condition::Equal, ne_check_both_ho);
+                masm.Jmp(cur_deopt);
+                masm.Bind(ne_check_both_ho);
+                masm.MovRegImm64(X86Reg::R10, TaggedValue::kPayloadMask);
+                masm.MovRegReg(X86Reg::RDX, X86Reg::RAX);
+                masm.AndRegReg(X86Reg::RDX, X86Reg::R10);
+                masm.MovzxByteMemToReg(X86Reg::R8, X86Reg::RDX, kTypeOffset);
+                masm.CmpRegImm32(X86Reg::R8, static_cast<int32_t>(HeapObjectType::String));
+                masm.Jcc(Condition::Equal, cur_deopt);
+                masm.CmpRegImm32(X86Reg::R8, static_cast<int32_t>(HeapObjectType::JSBigInt));
+                masm.Jcc(Condition::Equal, cur_deopt);
+                masm.MovRegReg(X86Reg::RDX, X86Reg::RCX);
+                masm.AndRegReg(X86Reg::RDX, X86Reg::R10);
+                masm.MovzxByteMemToReg(X86Reg::R8, X86Reg::RDX, kTypeOffset);
+                masm.CmpRegImm32(X86Reg::R8, static_cast<int32_t>(HeapObjectType::String));
+                masm.Jcc(Condition::Equal, cur_deopt);
+                masm.CmpRegImm32(X86Reg::R8, static_cast<int32_t>(HeapObjectType::JSBigInt));
+                masm.Jcc(Condition::Equal, cur_deopt);
+                masm.Jmp(res_ne);
+
+                masm.Bind(res_eq);
+                masm.MovRegImm64(X86Reg::RAX, (is_not_eq ? TaggedValue::False() : TaggedValue::True()).RawBits());
                 masm.Jmp(done);
-                masm.Bind(is_true);
-                masm.MovRegImm64(X86Reg::RAX, TaggedValue::True().RawBits());
+                masm.Bind(res_ne);
+                masm.MovRegImm64(X86Reg::RAX, (is_not_eq ? TaggedValue::True() : TaggedValue::False()).RawBits());
                 masm.Bind(done);
                 break;
             }
@@ -1973,6 +2044,22 @@ static std::unique_ptr<ExecutableMemory> CompileBaselineImpl(const BytecodeArray
                 masm.MovRegImm64(X86Reg::RCX, TaggedValue::Null().RawBits());
                 masm.CmpRegReg(X86Reg::RAX, X86Reg::RCX);
                 masm.Jcc(Condition::Equal, tb_fall);
+                // Any HeapObject other than String/BigInt is always truthy in ECMAScript
+                masm.MovRegReg(X86Reg::R8, X86Reg::RAX);
+                masm.ShrRegImm8(X86Reg::R8, 48);
+                masm.CmpRegImm32(X86Reg::R8, 0x7FFA);
+                JITLabel jt_not_ho;
+                masm.Jcc(Condition::NotEqual, jt_not_ho);
+                masm.MovRegReg(X86Reg::RDX, X86Reg::RAX);
+                masm.MovRegImm64(X86Reg::R8, TaggedValue::kPayloadMask);
+                masm.AndRegReg(X86Reg::RDX, X86Reg::R8);
+                masm.MovzxByteMemToReg(X86Reg::R8, X86Reg::RDX, kTypeOffset);
+                masm.CmpRegImm32(X86Reg::R8, static_cast<int32_t>(HeapObjectType::String));
+                masm.Jcc(Condition::Equal, tb_slow);
+                masm.CmpRegImm32(X86Reg::R8, static_cast<int32_t>(HeapObjectType::JSBigInt));
+                masm.Jcc(Condition::Equal, tb_slow);
+                masm.Jmp(tb_taken);
+                masm.Bind(jt_not_ho);
                 masm.TestSmiAndBranchIfNot(X86Reg::RAX, tb_slow);
                 masm.MovRegReg32(X86Reg::RCX, X86Reg::RAX);
                 masm.TestRegReg(X86Reg::RCX, X86Reg::RCX);
@@ -2011,6 +2098,22 @@ static std::unique_ptr<ExecutableMemory> CompileBaselineImpl(const BytecodeArray
                 masm.MovRegImm64(X86Reg::RCX, TaggedValue::Null().RawBits());
                 masm.CmpRegReg(X86Reg::RAX, X86Reg::RCX);
                 masm.Jcc(Condition::Equal, tb_taken);
+                // Any HeapObject other than String/BigInt is always truthy in ECMAScript
+                masm.MovRegReg(X86Reg::R8, X86Reg::RAX);
+                masm.ShrRegImm8(X86Reg::R8, 48);
+                masm.CmpRegImm32(X86Reg::R8, 0x7FFA);
+                JITLabel jf_not_ho;
+                masm.Jcc(Condition::NotEqual, jf_not_ho);
+                masm.MovRegReg(X86Reg::RDX, X86Reg::RAX);
+                masm.MovRegImm64(X86Reg::R8, TaggedValue::kPayloadMask);
+                masm.AndRegReg(X86Reg::RDX, X86Reg::R8);
+                masm.MovzxByteMemToReg(X86Reg::R8, X86Reg::RDX, kTypeOffset);
+                masm.CmpRegImm32(X86Reg::R8, static_cast<int32_t>(HeapObjectType::String));
+                masm.Jcc(Condition::Equal, tb_slow);
+                masm.CmpRegImm32(X86Reg::R8, static_cast<int32_t>(HeapObjectType::JSBigInt));
+                masm.Jcc(Condition::Equal, tb_slow);
+                masm.Jmp(tb_fall);
+                masm.Bind(jf_not_ho);
                 masm.TestSmiAndBranchIfNot(X86Reg::RAX, tb_slow);
                 masm.MovRegReg32(X86Reg::RCX, X86Reg::RAX);
                 masm.TestRegReg(X86Reg::RCX, X86Reg::RCX);
@@ -2106,6 +2209,20 @@ static std::unique_ptr<ExecutableMemory> CompileBaselineImpl(const BytecodeArray
                 masm.MovRegImm64(X86Reg::RCX, TaggedValue::Null().RawBits());
                 masm.CmpRegReg(X86Reg::RAX, X86Reg::RCX);
                 masm.Jcc(Condition::Equal, was_falsy);
+                // Any HeapObject other than String/BigInt is always truthy in ECMAScript
+                masm.MovRegReg(X86Reg::R8, X86Reg::RAX);
+                masm.ShrRegImm8(X86Reg::R8, 48);
+                masm.CmpRegImm32(X86Reg::R8, 0x7FFA);
+                masm.Jcc(Condition::NotEqual, not_slow);
+                masm.MovRegReg(X86Reg::RDX, X86Reg::RAX);
+                masm.MovRegImm64(X86Reg::R8, TaggedValue::kPayloadMask);
+                masm.AndRegReg(X86Reg::RDX, X86Reg::R8);
+                masm.MovzxByteMemToReg(X86Reg::R8, X86Reg::RDX, kTypeOffset);
+                masm.CmpRegImm32(X86Reg::R8, static_cast<int32_t>(HeapObjectType::String));
+                masm.Jcc(Condition::Equal, not_slow);
+                masm.CmpRegImm32(X86Reg::R8, static_cast<int32_t>(HeapObjectType::JSBigInt));
+                masm.Jcc(Condition::Equal, not_slow);
+                masm.Jmp(was_truthy);
                 masm.Bind(not_slow);
                 masm.MovRegReg(kJITArg0Reg, X86Reg::RAX);
                 masm.SubRspImm32(40);
