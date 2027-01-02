@@ -7,6 +7,7 @@ extern "C" uint64_t Aether_ToBoolean(uint64_t raw_bits) {
 extern "C" uint64_t Aether_JIT_LdaGlobal(const uint64_t* name_cell);
 extern "C" uint64_t Aether_JIT_Call(uint64_t callee_raw, const uint64_t* args_ptr, uint32_t count);
 extern "C" uint64_t Aether_JIT_CallMethod(uint64_t callee_raw, uint64_t receiver_raw, const uint64_t* args_ptr, uint32_t count);
+extern "C" uint64_t Aether_JIT_Construct(uint64_t ctor_raw, const uint64_t* args_ptr, uint32_t count);
 extern "C" void* Aether_JIT_CurrentEnv();
 extern "C" uint64_t Aether_JIT_CurrentThis();
 extern "C" uint64_t Aether_JIT_TryPromoteTier2(const aether::BytecodeArray* bc);
@@ -112,6 +113,13 @@ bool BaselineJIT::CanCompile(const BytecodeArray& bytecode) {
                 break;
             case Opcode::Call: {
                 // [Op, callee: u8, args_start: u8, count: u8, slot: u16]
+                uint8_t count = code[pc + 2];
+                if (count > 8) return false;
+                pc += 5;
+                break;
+            }
+            case Opcode::Construct: {
+                // [Op, ctor: u8, args_start: u8, count: u8, slot: u16]
                 uint8_t count = code[pc + 2];
                 if (count > 8) return false;
                 pc += 5;
@@ -236,6 +244,7 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
                     if (sop == Opcode::StaKeyed) has_alloc_for_env = true;
                     s += 4; break;
                 case Opcode::Call: s += 5; break;
+                case Opcode::Construct: has_alloc_for_env = true; s += 5; break;
                 case Opcode::CallMethod: has_alloc_for_env = true; s += 6; break;
                 case Opcode::LdaSmi: case Opcode::BitwiseAndSmi: case Opcode::BitwiseOrSmi: case Opcode::BitwiseXorSmi: s += 4; break;
                 case Opcode::LdaConstant: case Opcode::LdaGlobal: case Opcode::Mov: s += 2; break;
@@ -374,6 +383,7 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
                 case Opcode::LdaKeyed: case Opcode::StaKeyed:
                     scan += 4; break;
                 case Opcode::Call:
+                case Opcode::Construct:
                     scan += 5; break;
                 case Opcode::CallMethod:
                     scan += 6; break;
@@ -866,6 +876,37 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
                 masm.CallReg(X86Reg::R10);
                 masm.AddRspImm32(40);
                 masm.TestRegReg(X86Reg::RAX, X86Reg::RAX);
+                masm.Jcc(Condition::Equal, deopt_bailout_label);
+                break;
+            }
+            case Opcode::Construct: {
+                uint8_t ctor_reg = code[pc++];
+                uint8_t args_start = code[pc++];
+                uint8_t arg_count = code[pc++];
+                pc += 2; // slot
+                const int32_t args_base_disp = GetRegisterOffset(static_cast<uint8_t>(bytecode.RegisterCount())) - static_cast<int32_t>(arg_count * 8);
+                for (uint8_t i = 0; i < arg_count; ++i) {
+                    masm.MovMemToReg(X86Reg::RCX, X86Reg::RBP, GetRegisterOffset(static_cast<uint8_t>(args_start + i)));
+                    masm.MovRegToMem(X86Reg::RBP, args_base_disp + static_cast<int32_t>(i * 8), X86Reg::RCX);
+                }
+                masm.MovMemToReg(kJITArg0Reg, X86Reg::RBP, GetRegisterOffset(ctor_reg));
+                masm.LeaMemToReg(kJITArg1Reg, X86Reg::RBP, args_base_disp);
+                masm.MovRegImm32(kJITArg2Reg, static_cast<uint32_t>(arg_count));
+                masm.SubRspImm32(40);
+                masm.MovRegImm64(X86Reg::R10, reinterpret_cast<uint64_t>(&Aether_JIT_Construct));
+                masm.CallReg(X86Reg::R10);
+                masm.AddRspImm32(40);
+                if (inline_cur_ctx_env) {
+                    masm.MovRegToMem(X86Reg::RBP, args_base_disp, X86Reg::RAX);
+                    masm.SubRspImm32(40);
+                    masm.MovRegImm64(X86Reg::R10, reinterpret_cast<uint64_t>(&Aether_JIT_CurrentEnv));
+                    masm.CallReg(X86Reg::R10);
+                    masm.AddRspImm32(40);
+                    masm.MovRegReg(X86Reg::R13, X86Reg::RAX);
+                    masm.MovMemToReg(X86Reg::RAX, X86Reg::RBP, args_base_disp);
+                }
+                masm.MovRegImm64(X86Reg::RCX, TaggedValue::Empty().RawBits());
+                masm.CmpRegReg(X86Reg::RAX, X86Reg::RCX);
                 masm.Jcc(Condition::Equal, deopt_bailout_label);
                 break;
             }

@@ -133,6 +133,24 @@ extern "C" uint64_t Aether_JIT_Call(uint64_t callee_raw, const uint64_t* args_pt
     auto* fn = static_cast<JSFunction*>(ho);
     const BytecodeArray* bc = fn->GetBytecode();
     if (!bc) return TaggedValue::Empty().RawBits();
+    // Fast path: direct Tier 2 / Tier 1 native invoke with caller's stack args (zero vector malloc / Execute() frame).
+    if (!Options::Get().interpreter_only && count <= 8 && !fn->IsArrow() && !fn->IsAsync() && !fn->IsGenerator()) {
+        auto code_obj = bc->GetTier2SharedCode();
+        if (!code_obj) code_obj = bc->GetTier1SharedCode();
+        if (code_obj) {
+            TaggedValue stack_args[8];
+            for (uint32_t i = 0; i < count; ++i) stack_args[i] = TaggedValue(args_ptr[i]);
+            LexicalEnvironment* prev_env = g_jit_current_env;
+            uint64_t prev_this = g_jit_current_this;
+            if (fn->GetEnvironment()) g_jit_current_env = fn->GetEnvironment();
+            g_jit_current_this = TaggedValue::Undefined().RawBits();
+            TaggedValue ret = BaselineJIT::Invoke(*code_obj, count ? stack_args : nullptr, count);
+            g_jit_current_env = prev_env;
+            g_jit_current_this = prev_this;
+            if (!ret.IsEmpty() && !interp->HasPendingException()) return ret.RawBits();
+            if (interp->HasPendingException()) return TaggedValue::Empty().RawBits();
+        }
+    }
     std::vector<TaggedValue> args;
     args.reserve(count);
     for (uint32_t i = 0; i < count; ++i) args.emplace_back(args_ptr[i]);
@@ -141,12 +159,81 @@ extern "C" uint64_t Aether_JIT_Call(uint64_t callee_raw, const uint64_t* args_pt
     return res.RawBits();
 }
 
+extern "C" uint64_t Aether_JIT_Construct(uint64_t ctor_raw, const uint64_t* args_ptr, uint32_t count) {
+    Interpreter* interp = Interpreter::Current();
+    if (!interp) return TaggedValue::Empty().RawBits();
+    TaggedValue ctor_val(ctor_raw);
+    if (!ctor_val.IsHeapObject() || !ctor_val.AsHeapObject()->IsUserFunction()) return TaggedValue::Empty().RawBits();
+    auto* ctor_fn = static_cast<JSFunction*>(ctor_val.AsHeapObject());
+    const BytecodeArray* ctor_bc = ctor_fn->GetBytecode();
+    if (!ctor_bc || ctor_fn->IsArrow() || ctor_fn->IsAsync() || ctor_fn->IsGenerator() || ctor_fn->HasInstanceFields()) {
+        return TaggedValue::Empty().RawBits();
+    }
+    if (count > 8) return TaggedValue::Empty().RawBits();
+    JSObject* proto = ctor_fn->GetOrCreateConstructorPrototype();
+    auto* instance = AllocateRuntime<JSObject>(interp->GetRootShape());
+    if (proto != nullptr) {
+        instance->SetPrototype(proto);
+    } else if (Realm* realm = Realm::Current()) {
+        if (JSObject* obj_proto = realm->GetObjectPrototype()) {
+            instance->SetPrototype(obj_proto);
+        }
+    }
+    TaggedValue instance_val = TaggedValue::FromHeapObject(instance);
+    if (!Options::Get().interpreter_only) {
+        if (auto t1 = ctor_bc->GetTier1SharedCode()) {
+            TaggedValue stack_args[8];
+            for (uint32_t i = 0; i < count; ++i) stack_args[i] = TaggedValue(args_ptr[i]);
+            LexicalEnvironment* prev_env = g_jit_current_env;
+            uint64_t prev_this = g_jit_current_this;
+            if (ctor_fn->GetEnvironment()) g_jit_current_env = ctor_fn->GetEnvironment();
+            g_jit_current_this = instance_val.RawBits();
+            TaggedValue ret = BaselineJIT::Invoke(*t1, count ? stack_args : nullptr, count);
+            g_jit_current_env = prev_env;
+            g_jit_current_this = prev_this;
+            if (!ret.IsEmpty() && !interp->HasPendingException()) {
+                return (ret.IsHeapObject() && ret.AsHeapObject()->IsJSObject()) ? ret.RawBits() : instance_val.RawBits();
+            }
+            if (interp->HasPendingException()) return TaggedValue::Empty().RawBits();
+        }
+    }
+    std::vector<TaggedValue> args;
+    args.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) args.emplace_back(args_ptr[i]);
+    TaggedValue ret = interp->Execute(*ctor_bc, args, instance_val, ctor_fn->GetEnvironment());
+    if (interp->HasPendingException()) return TaggedValue::Empty().RawBits();
+    return (ret.IsHeapObject() && ret.AsHeapObject()->IsJSObject()) ? ret.RawBits() : instance_val.RawBits();
+}
+
 extern "C" uint64_t Aether_JIT_CallMethod(uint64_t callee_raw, uint64_t receiver_raw, const uint64_t* args_ptr, uint32_t count) {
     Interpreter* interp = Interpreter::Current();
     if (!interp) return TaggedValue::Empty().RawBits();
     TaggedValue callee(callee_raw);
     TaggedValue receiver(receiver_raw);
     if (!callee.IsHeapObject() || !callee.AsHeapObject()->IsFunction()) return TaggedValue::Empty().RawBits();
+    // Fast path: direct Tier 2 / Tier 1 native invoke for user methods (zero vector malloc / Execute() frame).
+    if (!Options::Get().interpreter_only && count <= 8 && callee.AsHeapObject()->IsUserFunction() &&
+        receiver.IsHeapObject() && receiver.AsHeapObject()->IsJSObject()) {
+        auto* fn = static_cast<JSFunction*>(callee.AsHeapObject());
+        const BytecodeArray* bc = fn->GetBytecode();
+        if (bc && !fn->IsArrow() && !fn->IsAsync() && !fn->IsGenerator()) {
+            auto code_obj = bc->GetTier2SharedCode();
+            if (!code_obj) code_obj = bc->GetTier1SharedCode();
+            if (code_obj) {
+                TaggedValue stack_args[8];
+                for (uint32_t i = 0; i < count; ++i) stack_args[i] = TaggedValue(args_ptr[i]);
+                LexicalEnvironment* prev_env = g_jit_current_env;
+                uint64_t prev_this = g_jit_current_this;
+                if (fn->GetEnvironment()) g_jit_current_env = fn->GetEnvironment();
+                g_jit_current_this = receiver.RawBits();
+                TaggedValue ret = BaselineJIT::Invoke(*code_obj, count ? stack_args : nullptr, count);
+                g_jit_current_env = prev_env;
+                g_jit_current_this = prev_this;
+                if (!ret.IsEmpty() && !interp->HasPendingException()) return ret.RawBits();
+                if (interp->HasPendingException()) return TaggedValue::Empty().RawBits();
+            }
+        }
+    }
     std::vector<TaggedValue> args;
     args.reserve(count);
     for (uint32_t i = 0; i < count; ++i) args.emplace_back(args_ptr[i]);
@@ -1974,6 +2061,7 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
 
     while (pc < code_end) {
         try {
+            while (pc < code_end) {
         Opcode op = static_cast<Opcode>(*pc++);
 
         switch (op) {
@@ -2158,6 +2246,34 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
                     }
                     if ((lval.IsHeapObject() && lval.AsHeapObject()->IsString()) ||
                         (rval.IsHeapObject() && rval.AsHeapObject()->IsString())) {
+                        // Fast path: flat ASCII Latin1 string + Smi (zero temporary JSString/ByteArray for the integer!)
+                        if (lval.IsHeapObject() && lval.AsHeapObject()->IsString() && rval.IsSmi()) {
+                            JSString* s1 = static_cast<JSString*>(lval.AsHeapObject());
+                            if (s1->IsLatin1() && s1->Kind() == StringKind::FlatLatin1 && s1->Length() <= 48) {
+                                char num_buf[16];
+                                int32_t v = rval.AsSmi();
+                                uint32_t uv = (v < 0) ? (0U - static_cast<uint32_t>(v)) : static_cast<uint32_t>(v);
+                                char* p = num_buf + sizeof(num_buf);
+                                do { *--p = static_cast<char>('0' + (uv % 10)); uv /= 10; } while (uv != 0);
+                                if (v < 0) *--p = '-';
+                                uint32_t nlen = static_cast<uint32_t>((num_buf + sizeof(num_buf)) - p);
+                                uint32_t l1 = static_cast<uint32_t>(s1->Length());
+                                std::string_view lv = s1->View();
+                                if (lv.size() == l1) {
+                                    bool all_ascii = true;
+                                    char out_buf[64];
+                                    for (uint32_t i = 0; i < l1; ++i) {
+                                        if (static_cast<unsigned char>(lv[i]) >= 0x80) { all_ascii = false; break; }
+                                        out_buf[i] = lv[i];
+                                    }
+                                    if (all_ascii) {
+                                        std::memcpy(out_buf + l1, p, nlen);
+                                        acc_ = TaggedValue::FromHeapObject(AllocateRuntime<JSString>(std::string_view(out_buf, l1 + nlen)));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                         // String concatenation
                         TaggedValue s1_val = ToStringOp(lval);
                         if (has_pending_exception_) {
@@ -6805,12 +6921,21 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
                 assert(false && "Unhandled bytecode opcode");
                 return TaggedValue::Undefined();
         }
+        if (AETHER_UNLIKELY(has_pending_exception_)) {
+            if (!frame.HasExceptionHandler()) return pending_exception_;
+            auto handler = frame.PopExceptionHandler();
+            pc = handler.target_pc;
+            frame.SetEnvironment(handler.env);
+            acc_ = pending_exception_;
+            ClearPendingException();
+        }
+            } // inner while (pc < code_end)
         } catch (const std::length_error& e) {
             ReportResourceError(e.what());
         } catch (const std::bad_alloc&) {
             ReportResourceError();
         }
-        if (has_pending_exception_) {
+        if (AETHER_UNLIKELY(has_pending_exception_)) {
             if (!frame.HasExceptionHandler()) return pending_exception_;
             auto handler = frame.PopExceptionHandler();
             pc = handler.target_pc;
