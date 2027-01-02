@@ -418,14 +418,19 @@ void IsolateHeap::RefillFastAlloc(Shape* root_shape, JSObject* obj_proto, JSObje
     if (fast_alloc_.jsobj_vptr == 0) {
         JSObject dummy_obj(nullptr);
         JSArray dummy_arr(nullptr);
+        FixedArray dummy_fa(0, 0);
         dummy_obj.SetCharged(true);
         dummy_arr.SetCharged(true);
+        dummy_fa.SetCharged(true);
         dummy_obj.SetAllocatedSize(static_cast<uint32_t>(sizeof(JSObject)));
         dummy_arr.SetAllocatedSize(static_cast<uint32_t>(sizeof(JSArray)));
+        dummy_fa.SetAllocatedSize(static_cast<uint32_t>(FixedArray::ComputeAllocationSize(4)));
         std::memcpy(&fast_alloc_.jsobj_vptr, &dummy_obj, sizeof(uint64_t));
         std::memcpy(&fast_alloc_.jsarr_vptr, &dummy_arr, sizeof(uint64_t));
+        std::memcpy(&fast_alloc_.fixed_arr_vptr, &dummy_fa, sizeof(uint64_t));
         std::memcpy(&fast_alloc_.jsobj_meta_packed, reinterpret_cast<const uint8_t*>(&dummy_obj) + 16, sizeof(uint64_t));
         std::memcpy(&fast_alloc_.jsarr_meta_packed, reinterpret_cast<const uint8_t*>(&dummy_arr) + 16, sizeof(uint64_t));
+        std::memcpy(&fast_alloc_.fixed_arr_meta4, reinterpret_cast<const uint8_t*>(&dummy_fa) + 16, sizeof(uint64_t));
     }
     if (!budget_->TryReserveManaged(kLabSliceBytes)) return;
     void* mem = nullptr;
@@ -468,6 +473,33 @@ JSObject* IsolateHeap::TryFastAllocJSObject(Shape* root_shape, JSObject* proto) 
     auto* obj = reinterpret_cast<JSObject*>(cur);
     fast_alloc_.young_buf[fast_alloc_.young_count++] = obj;
     return obj;
+}
+
+FixedArray* IsolateHeap::TryFastAllocFixedArray(uint32_t length, uint32_t capacity, TaggedValue init) noexcept {
+    if (AETHER_UNLIKELY(capacity != 4 || length > capacity ||
+                        Options::Get().gc_stress > 0 || Options::Get().gc_verify)) {
+        return nullptr;
+    }
+    constexpr size_t bytes = FixedArray::ComputeAllocationSize(4);
+    uint8_t* cur = fast_alloc_.cursor;
+    uint8_t* next = cur + bytes;
+    if (AETHER_UNLIKELY(!cur || next > fast_alloc_.limit || fast_alloc_.young_count >= fast_alloc_.young_cap)) {
+        return nullptr;
+    }
+    fast_alloc_.cursor = next;
+    std::memcpy(cur, &fast_alloc_.fixed_arr_vptr, sizeof(uint64_t));
+    *reinterpret_cast<Shape**>(cur + 8) = nullptr;
+    std::memcpy(cur + 16, &fast_alloc_.fixed_arr_meta4, sizeof(uint64_t));
+    uint64_t lc = (static_cast<uint64_t>(capacity) << 32) | static_cast<uint64_t>(length);
+    std::memcpy(cur + sizeof(HeapObject), &lc, sizeof(uint64_t));
+    auto* elems = reinterpret_cast<TaggedValue*>(cur + FixedArray::kHeaderSize);
+    for (uint32_t i = 0; i < capacity; ++i) elems[i] = init;
+    ImmixBlock* blk = ImmixBlock::BlockFor(cur);
+    blk->state = BlockState::Recyclable;
+    blk->SetObjectStart(cur);
+    auto* fa = reinterpret_cast<FixedArray*>(cur);
+    fast_alloc_.young_buf[fast_alloc_.young_count++] = fa;
+    return fa;
 }
 
 void IsolateHeap::MinorGC() {

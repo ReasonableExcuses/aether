@@ -524,6 +524,19 @@ extern "C" uint64_t Aether_JIT_StaNamed(const BytecodeArray* bc, uint64_t obj_ra
                 js_obj->SetShape(ic_slot.target_shape);
                 return 1;
             }
+            if (!ool && ool_idx < 4 && !js_obj->IsOld()) {
+                if (IsolateHeap* h = IsolateHeap::Current()) {
+                    if (FixedArray* new_ool = h->TryFastAllocFixedArray(needed_len, 4, TaggedValue::Empty())) {
+                        new_ool->Set(ool_idx, val);
+                        js_obj->SetOutOfLineSlots(new_ool);
+                        js_obj->SetShape(ic_slot.target_shape);
+                        return 1;
+                    }
+                    if (Realm* realm = Realm::Current()) {
+                        h->RefillFastAlloc(interp->GetRootShape(), realm->GetObjectPrototype(), realm->GetArrayPrototype());
+                    }
+                }
+            }
             js_obj->PrepareFastSlot(ic_slot.cached_slot, false);
             js_obj->GetOutOfLineSlots()->Set(ool_idx, val);
             if (AETHER_UNLIKELY(js_obj->IsOld() && val.IsHeapObject())) RecordWriteBarrier(js_obj, val);

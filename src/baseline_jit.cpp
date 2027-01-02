@@ -934,10 +934,86 @@ static std::unique_ptr<ExecutableMemory> CompileBaselineImpl(const BytecodeArray
                 masm.Jmp(do_inobj_write);
 
                 masm.Bind(do_ool_trans_write);
-                // Inline OOL transition write when FixedArray* is already allocated with enough capacity!
+                // Inline OOL transition write; if extra_bits_ == 0 and ool_idx < 4, allocate FixedArray(cap=4) from FastAllocState LAB!
                 masm.MovMemToReg(X86Reg::R10, X86Reg::RCX, kExtraBitsOffset);
                 masm.TestRegReg(X86Reg::R10, X86Reg::R10);
-                masm.Jcc(Condition::Equal, slow_store);
+                JITLabel has_ool_array;
+                masm.Jcc(Condition::NotEqual, has_ool_array);
+                if (void* fa_ptr = Aether_JIT_GetFastAllocState()) {
+                    masm.MovMemToReg(X86Reg::R8, X86Reg::R9, kFbSlotOff);
+                    masm.SubRegImm32(X86Reg::R8, static_cast<int32_t>(Shape::kDefaultInObjectProperties));
+                    masm.CmpRegImm32(X86Reg::R8, 4);
+                    masm.Jcc(Condition::AboveOrEqual, slow_store);
+                    masm.MovRegImm64(X86Reg::R10, reinterpret_cast<uint64_t>(fa_ptr));
+                    masm.MovMemToReg(X86Reg::R11, X86Reg::R10, 0); // cursor
+                    masm.TestRegReg(X86Reg::R11, X86Reg::R11);
+                    masm.Jcc(Condition::Equal, slow_store);
+                    masm.LeaMemToReg(X86Reg::R9, X86Reg::R11, static_cast<int32_t>(FixedArray::ComputeAllocationSize(4)));
+                    masm.MovMemToReg(X86Reg::RDX, X86Reg::R10, 8); // limit (target_shape reloaded from fb_ptr below)
+                    masm.CmpRegReg(X86Reg::R9, X86Reg::RDX);
+                    masm.Jcc(Condition::Above, slow_store);
+                    // mov edx, [r10 + 80] (young_count); cmp edx, [r10 + 84] (young_cap)
+                    masm.Emit8(0x41); masm.Emit8(0x8B); masm.Emit8(0x52); masm.Emit8(80);
+                    masm.Emit8(0x41); masm.Emit8(0x3B); masm.Emit8(0x52); masm.Emit8(84);
+                    masm.Jcc(Condition::AboveOrEqual, slow_store);
+                    // Commit cursor
+                    masm.MovRegToMem(X86Reg::R10, 0, X86Reg::R9);
+                    // Push R11 into fast_young_buf_[edx++]
+                    masm.MovMemToReg(X86Reg::R9, X86Reg::R10, 72);
+                    masm.MovRegReg32(X86Reg::RDX, X86Reg::RDX);
+                    masm.Emit8(0x52); // push rdx
+                    masm.ShlRegImm8(X86Reg::RDX, 3);
+                    masm.AddRegReg(X86Reg::R9, X86Reg::RDX);
+                    masm.MovRegToMem(X86Reg::R9, 0, X86Reg::R11);
+                    masm.Emit8(0x5A); // pop rdx
+                    masm.AddRegImm32(X86Reg::RDX, 1);
+                    // mov dword ptr [r10 + 80], edx
+                    masm.Emit8(0x41); masm.Emit8(0x89); masm.Emit8(0x52); masm.Emit8(80);
+                    // Initialize FixedArray header (64 bytes, cap=4, len=ool_idx+1)
+                    masm.MovMemToReg(X86Reg::R9, X86Reg::R10, 88);
+                    masm.MovRegToMem(X86Reg::R11, 0, X86Reg::R9);
+                    masm.XorRegReg(X86Reg::R9, X86Reg::R9);
+                    masm.MovRegToMem(X86Reg::R11, 8, X86Reg::R9);
+                    masm.MovMemToReg(X86Reg::R9, X86Reg::R10, 96);
+                    masm.MovRegToMem(X86Reg::R11, 16, X86Reg::R9);
+                    masm.MovRegImm64(X86Reg::R9, 4ULL << 32);
+                    masm.MovRegReg32(X86Reg::RDX, X86Reg::R8);
+                    masm.AddRegImm32(X86Reg::RDX, 1);
+                    masm.OrRegReg(X86Reg::R9, X86Reg::RDX);
+                    masm.MovRegToMem(X86Reg::R11, static_cast<int32_t>(sizeof(HeapObject)), X86Reg::R9);
+                    // Fill 4 slots with Empty, then write RAX at elements_[ool_idx]
+                    masm.MovRegImm64(X86Reg::R9, TaggedValue::Empty().RawBits());
+                    masm.MovRegToMem(X86Reg::R11, static_cast<int32_t>(FixedArray::kHeaderSize), X86Reg::R9);
+                    masm.MovRegToMem(X86Reg::R11, static_cast<int32_t>(FixedArray::kHeaderSize + 8), X86Reg::R9);
+                    masm.MovRegToMem(X86Reg::R11, static_cast<int32_t>(FixedArray::kHeaderSize + 16), X86Reg::R9);
+                    masm.MovRegToMem(X86Reg::R11, static_cast<int32_t>(FixedArray::kHeaderSize + 24), X86Reg::R9);
+                    masm.MovRegReg32(X86Reg::RDX, X86Reg::R8);
+                    masm.ShlRegImm8(X86Reg::RDX, 3);
+                    masm.AddRegReg(X86Reg::RDX, X86Reg::R11);
+                    masm.MovRegToMem(X86Reg::RDX, static_cast<int32_t>(FixedArray::kHeaderSize), X86Reg::RAX);
+                    // Set ImmixBlock::object_starts bit for R11
+                    masm.MovRegImm64(X86Reg::RDX, ~static_cast<uint64_t>(kImmixBlockSize - 1));
+                    masm.MovRegReg(X86Reg::R9, X86Reg::R11);
+                    masm.AndRegReg(X86Reg::R9, X86Reg::RDX);
+                    masm.Emit8(0x49); masm.Emit8(0x81); masm.Emit8(0xC1);
+                    masm.Emit32(static_cast<uint32_t>(offsetof(ImmixBlock, object_starts)));
+                    masm.MovRegReg(X86Reg::R8, X86Reg::R11);
+                    masm.AndRegImm32(X86Reg::R8, static_cast<uint32_t>(kImmixBlockSize - 1));
+                    masm.ShrRegImm8(X86Reg::R8, 3);
+                    // bts qword ptr [r9], r8  (4D 0F AB 01)
+                    masm.Emit8(0x4D); masm.Emit8(0x0F); masm.Emit8(0xAB); masm.Emit8(0x01);
+                    // Store tagged FixedArray* (R11 | 1) in obj->extra_bits_ and publish target_shape last
+                    masm.MovRegImm64(X86Reg::R8, 1);
+                    masm.OrRegReg(X86Reg::R11, X86Reg::R8);
+                    masm.MovRegToMem(X86Reg::RCX, kExtraBitsOffset, X86Reg::R11);
+                    masm.MovRegImm64(X86Reg::R9, reinterpret_cast<uint64_t>(fb_ptr));
+                    masm.MovMemToReg(X86Reg::RDX, X86Reg::R9, kFbTargetShapeOff);
+                    masm.MovRegToMem(X86Reg::RCX, kShapeOffset, X86Reg::RDX);
+                    masm.Jmp(store_done);
+                } else {
+                    masm.Jmp(slow_store);
+                }
+                masm.Bind(has_ool_array);
                 masm.MovRegImm64(X86Reg::R8, ~1ULL);
                 masm.AndRegReg(X86Reg::R10, X86Reg::R8); // R10 = FixedArray*
                 masm.MovMemToReg(X86Reg::R8, X86Reg::R9, kFbSlotOff);

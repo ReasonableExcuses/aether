@@ -270,8 +270,10 @@ public:
         HeapObject** young_buf{nullptr};  // offset 72
         uint32_t young_count{0};          // offset 80
         uint32_t young_cap{0};            // offset 84
-        uint8_t* lab_base{nullptr};       // offset 88 (C++ only)
-        uint64_t lab_reserved_bytes{0};   // offset 96 (C++ only)
+        uint64_t fixed_arr_vptr{0};       // offset 88
+        uint64_t fixed_arr_meta4{0};      // offset 96
+        uint8_t* lab_base{nullptr};       // offset 104 (C++ only)
+        uint64_t lab_reserved_bytes{0};   // offset 112 (C++ only)
     };
 
     FastAllocState& GetFastAllocState() noexcept { return fast_alloc_; }
@@ -279,6 +281,7 @@ public:
     void RefillFastAlloc(Shape* root_shape, JSObject* obj_proto, JSObject* arr_proto);
     void InvalidateFastAlloc() noexcept;
     JSObject* TryFastAllocJSObject(Shape* root_shape, JSObject* proto) noexcept;
+    FixedArray* TryFastAllocFixedArray(uint32_t length, uint32_t capacity, TaggedValue init) noexcept;
 
     size_t MinorGCCount() const noexcept { return minor_gc_count_; }
     size_t MajorGCCount() const noexcept { return major_gc_count_; }
