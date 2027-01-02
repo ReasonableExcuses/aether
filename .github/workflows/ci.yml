@@ -86,7 +86,12 @@ jobs:
           ${{ matrix.cmake_flags }}
 
       - name: Build
-        run: cmake --build build --config ${{ matrix.config }} -j
+        run: |
+          if [ "${{ matrix.name }}" = "ubuntu-gcc-sanitize" ]; then
+            cmake --build build --config ${{ matrix.config }} -j 2
+          else
+            cmake --build build --config ${{ matrix.config }} -j
+          fi
 
       - name: Run Tests (CTest)
         run: ctest --test-dir build -C ${{ matrix.config }} --output-on-failure --timeout 60

@@ -1819,7 +1819,7 @@ bool ParseMonthDayIsoString(std::string_view raw, ParsedIso& out) {
                (s.size() == 4 || s[4] == '[')) {
         s = "1972-" + s.substr(0, 2) + "-" + s.substr(2);
     }
-    return ParseIsoString(s, out) && out.has_date && !out.has_z && !out.has_offset;
+    return ParseIsoString(s, out) && out.has_date && !out.has_z && (!out.has_offset || out.has_time);
 }
 
 bool ToTimeZoneIdChecked(TaggedValue v, std::string& out_tz) {
@@ -2294,7 +2294,7 @@ bool ToPlainTime(TaggedValue v, TaggedValue opts, IsoTime& out) {
     if (v.IsString()) {
         std::string raw = v.ToString();
         ParsedIso p;
-        if (!ParseIsoString(raw, p) || !p.has_time || p.has_z || (p.has_offset && !p.has_date)) {
+        if (!ParseIsoString(raw, p) || !p.has_time || p.has_z) {
             ThrowRange("Invalid PlainTime ISO string");
             return false;
         }
@@ -2600,6 +2600,17 @@ bool ToZonedDateTime(TaggedValue v, TaggedValue opts, EpochNs& out_e, std::strin
         if (p.has_z || p.has_offset) {
             int64_t z = DaysFromCivil(p.date.year, p.date.month, p.date.day);
             out_e = EpochNs::FromDaysAndNs(z, p.time.TotalNs() - p.offset_ns);
+            if (p.has_offset && !p.has_z) {
+                int64_t expected_off = GetTimeZoneOffsetNs(out_tz, out_e);
+                if (expected_off != p.offset_ns) {
+                    // Reject offset mismatch (Temporal spec default offset: "reject")
+                    int64_t diff = std::llabs(expected_off - p.offset_ns);
+                    if (diff >= kNsPerMin) {
+                        ThrowRange("UTC offset does not match time zone");
+                        return false;
+                    }
+                }
+            }
         } else {
             out_e = GetEpochNsForDateTime(out_tz, dt, disamb);
             if (HasExc()) return false;
@@ -3789,10 +3800,35 @@ void InitializeTemporal(Realm& realm) {
     };
     DefMethod(dur_proto, "add", 1, [dur_add](TaggedValue s, const std::vector<TaggedValue>& a) { return dur_add(s, a, 1); }, sid);
     DefMethod(dur_proto, "subtract", 1, [dur_add](TaggedValue s, const std::vector<TaggedValue>& a) { return dur_add(s, a, -1); }, sid);
-    auto dur_diff_inc_ok = [](TaggedValue riv, int64_t& inc) -> bool {
-        return ToRoundingIncrementChecked(riv, 0, true, inc);
+    auto parse_relative_to = [](TaggedValue rlv, IsoDate& rel_date, std::string& rel_cal) -> bool {
+        if (IsTemporalOfKind(rlv, "ZonedDateTime")) {
+            auto* o = static_cast<JSObject*>(rlv.AsHeapObject());
+            rel_date = EpochToLocalDateTime(ExtractEpochNs(o), GetHiddenStr(o, "__t_tz__")).date;
+            rel_cal = GetHiddenStr(o, "__t_cal__");
+            return true;
+        }
+        if (rlv.IsString()) {
+            ParsedIso p;
+            if (ParseIsoString(rlv.ToString(), p) && p.has_tz_annotation) {
+                EpochNs ze; std::string tz;
+                if (!ToZonedDateTime(rlv, TaggedValue::Undefined(), ze, tz, rel_cal)) return false;
+                rel_date = EpochToLocalDateTime(ze, tz).date;
+                return true;
+            }
+        }
+        if (rlv.IsHeapObject() && rlv.AsHeapObject()->IsJSObject()) {
+            auto* ro = static_cast<JSObject*>(rlv.AsHeapObject());
+            TaggedValue tzv = ro->GetNamedProperty("timeZone"); if (HasExc()) return false;
+            if (!tzv.IsUndefined()) {
+                EpochNs ze; std::string tz;
+                if (!ToZonedDateTime(rlv, TaggedValue::Undefined(), ze, tz, rel_cal)) return false;
+                rel_date = EpochToLocalDateTime(ze, tz).date;
+                return true;
+            }
+        }
+        return ToPlainDate(rlv, TaggedValue::Undefined(), rel_date, rel_cal);
     };
-    DefMethod(dur_proto, "round", 1, [dur_diff_inc_ok](TaggedValue self, const std::vector<TaggedValue>& args) -> TaggedValue {
+    DefMethod(dur_proto, "round", 1, [parse_relative_to](TaggedValue self, const std::vector<TaggedValue>& args) -> TaggedValue {
         auto* o = RequireTemporal(self, "Duration", "round"); if (!o) return TaggedValue::Undefined();
         if (args.empty() || args[0].IsUndefined()) { ThrowType("Duration.round requires unit or options"); return TaggedValue::Undefined(); }
         std::string su, lu = "auto", mode = "halfExpand";
@@ -3809,7 +3845,7 @@ void InitializeTemporal(Realm& realm) {
             if (!luv.IsUndefined()) { if (!ToStringStrict(luv, lu)) return TaggedValue::Undefined(); has_lu = true; }
             TaggedValue rlv = opt->GetNamedProperty("relativeTo"); if (HasExc()) return TaggedValue::Undefined();
             if (!rlv.IsUndefined()) {
-                if (!ToPlainDate(rlv, TaggedValue::Undefined(), rel_date, rel_cal)) return TaggedValue::Undefined();
+                if (!parse_relative_to(rlv, rel_date, rel_cal)) return TaggedValue::Undefined();
                 has_rel = true;
             }
             riv = opt->GetNamedProperty("roundingIncrement"); if (HasExc()) return TaggedValue::Undefined();
@@ -3835,7 +3871,8 @@ void InitializeTemporal(Realm& realm) {
         if (has_su && has_lu && clu != "auto" && UnitRank(csu) > UnitRank(clu)) {
             ThrowRange("smallestUnit cannot be larger than largestUnit"); return TaggedValue::Undefined();
         }
-        if (!dur_diff_inc_ok(riv, inc)) return TaggedValue::Undefined();
+        int64_t inc_max = has_su ? MaxRoundingIncrementForUnit(csu, false) : 0;
+        if (!ToRoundingIncrementChecked(riv, inc_max, false, inc)) return TaggedValue::Undefined();
         DurationRec a = ExtractDuration(o);
         bool cal_dur = (a.years != 0 || a.months != 0 || a.weeks != 0);
         bool cal_opt = (has_su && UnitRank(csu) >= 7) || (has_lu && clu != "auto" && UnitRank(clu) >= 7);
@@ -3909,7 +3946,7 @@ void InitializeTemporal(Realm& realm) {
         return TaggedValue::FromHeapObject(MakeDuration(r));
     }, sid);
 
-    DefMethod(dur_proto, "total", 1, [](TaggedValue self, const std::vector<TaggedValue>& args) -> TaggedValue {
+    DefMethod(dur_proto, "total", 1, [parse_relative_to](TaggedValue self, const std::vector<TaggedValue>& args) -> TaggedValue {
         auto* o = RequireTemporal(self, "Duration", "total"); if (!o) return TaggedValue::Undefined();
         std::string unit;
         bool has_rel = false;
@@ -3921,7 +3958,7 @@ void InitializeTemporal(Realm& realm) {
             auto* opt = static_cast<JSObject*>(args[0].AsHeapObject());
             TaggedValue rlv = opt->GetNamedProperty("relativeTo"); if (HasExc()) return TaggedValue::Undefined();
             if (!rlv.IsUndefined()) {
-                if (!ToPlainDate(rlv, TaggedValue::Undefined(), rel_date, rel_cal)) return TaggedValue::Undefined();
+                if (!parse_relative_to(rlv, rel_date, rel_cal)) return TaggedValue::Undefined();
                 has_rel = true;
             }
             TaggedValue uv = opt->GetNamedProperty("unit"); if (HasExc()) return TaggedValue::Undefined();
@@ -3934,11 +3971,19 @@ void InitializeTemporal(Realm& realm) {
         if ((cal_dur || UnitRank(cu) >= 7) && !has_rel) { ThrowRange("Calendar units require relativeTo"); return TaggedValue::Undefined(); }
         int64_t uns = UnitToNs(cu);
         double ns_a = a.days * 86400e9 + a.hours * 3600e9 + a.minutes * 60e9 + a.seconds * 1e9 + a.ms * 1e6 + a.us * 1e3 + a.ns;
-        if (has_rel && cal_dur) {
+        if (has_rel) {
             IsoDate end_date;
-            if (!AddDurationToDate(rel_date, a, "constrain", end_date)) return TaggedValue::Undefined();
-            int64_t ddiff = DaysFromCivil(end_date.year, end_date.month, end_date.day) - DaysFromCivil(rel_date.year, rel_date.month, rel_date.day);
-            ns_a = static_cast<double>(ddiff) * 86400e9 + a.hours * 3600e9 + a.minutes * 60e9 + a.seconds * 1e9 + a.ms * 1e6 + a.us * 1e3 + a.ns;
+            if (!AddDurationToCalDate(rel_cal, rel_date, a, "constrain", end_date)) return TaggedValue::Undefined();
+            int64_t rel_days = DaysFromCivil(rel_date.year, rel_date.month, rel_date.day);
+            int64_t end_days = DaysFromCivil(end_date.year, end_date.month, end_date.day);
+            int64_t extra_time_days = static_cast<int64_t>(std::trunc((a.hours * 3600e9 + a.minutes * 60e9 + a.seconds * 1e9 + a.ms * 1e6 + a.us * 1e3 + a.ns) / 86400e9));
+            if (end_days + extra_time_days < kMinPlainDateDays || end_days + extra_time_days > kMaxPlainDateDays) {
+                ThrowRange("Duration added to relativeTo exceeds Temporal limits");
+                return TaggedValue::Undefined();
+            }
+            if (cal_dur) {
+                ns_a = static_cast<double>(end_days - rel_days) * 86400e9 + a.hours * 3600e9 + a.minutes * 60e9 + a.seconds * 1e9 + a.ms * 1e6 + a.us * 1e3 + a.ns;
+            }
         }
         if (uns > 0) return TaggedValue::FromDouble(ns_a / static_cast<double>(uns));
         if (cu == "week") return TaggedValue::FromDouble(ns_a / (7.0 * 86400e9));
