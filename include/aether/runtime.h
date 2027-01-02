@@ -196,6 +196,7 @@ public:
     Shape* GetRootShape() noexcept { return root_shape_.get(); }
 
     JSObject* GetArrayPrototype() const noexcept { return array_prototype_; }
+    HeapObject* GetArrayPushFunction() const noexcept { return array_push_fn_; }
     JSObject* GetStringPrototype() const noexcept { return string_prototype_; }
     JSObject* GetMapPrototype() const noexcept { return map_prototype_; }
     JSObject* GetSetPrototype() const noexcept { return set_prototype_; }
@@ -258,6 +259,7 @@ private:
     JSObject* console_object_{nullptr};
     JSObject* json_object_{nullptr};
     JSObject* array_prototype_{nullptr};
+    HeapObject* array_push_fn_{nullptr};
     JSObject* string_prototype_{nullptr};
     JSObject* number_prototype_{nullptr};
     JSObject* boolean_prototype_{nullptr};

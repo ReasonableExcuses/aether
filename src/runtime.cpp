@@ -7982,7 +7982,8 @@ void Realm::InitializeIntrinsics(Heap& heap) {
     console_object_->SetNamedProperty("log", TaggedValue::FromHeapObject(make_native("log", &Console_log)), next_shape_id_);
 
     // Array Prototype Methods
-    array_prototype_->SetNamedProperty("push", TaggedValue::FromHeapObject(make_native("push", &Array_push, 1)), next_shape_id_);
+    array_push_fn_ = make_native("push", &Array_push, 1);
+    array_prototype_->SetNamedProperty("push", TaggedValue::FromHeapObject(array_push_fn_), next_shape_id_);
     array_prototype_->SetNamedProperty("pop", TaggedValue::FromHeapObject(make_native("pop", &Array_pop, 0)), next_shape_id_);
     array_prototype_->SetNamedProperty("shift", TaggedValue::FromHeapObject(make_native("shift", &Array_shift, 0)), next_shape_id_);
     array_prototype_->SetNamedProperty("unshift", TaggedValue::FromHeapObject(make_native("unshift", &Array_unshift, 1)), next_shape_id_);
@@ -10270,6 +10271,7 @@ void Realm::UpdatePointers(const std::function<HeapObject*(HeapObject*)>& resolv
     auto fix = [&](JSObject*& ptr) { if (ptr) if (auto* f = resolve(ptr)) ptr = static_cast<JSObject*>(f); };
     fix(global_object_); fix(math_object_); fix(console_object_); fix(json_object_);
     fix(object_prototype_); fix(function_prototype_); fix(array_prototype_); fix(string_prototype_);
+    if (array_push_fn_) array_push_fn_ = resolve(array_push_fn_);
     fix(map_prototype_); fix(set_prototype_); fix(promise_prototype_); fix(regexp_prototype_);
     fix(array_buffer_prototype_); fix(typed_array_prototype_); fix(data_view_prototype_);
     fix(generator_prototype_); fix(async_generator_prototype_); fix(iterator_prototype_); fix(number_prototype_);

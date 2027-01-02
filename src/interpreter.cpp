@@ -205,12 +205,79 @@ extern "C" uint64_t Aether_JIT_Construct(uint64_t ctor_raw, const uint64_t* args
     return (ret.IsHeapObject() && ret.AsHeapObject()->IsJSObject()) ? ret.RawBits() : instance_val.RawBits();
 }
 
+extern "C" uint64_t Aether_JIT_AddString(uint64_t lhs_raw, uint64_t rhs_raw) {
+    TaggedValue lval(lhs_raw);
+    TaggedValue rval(rhs_raw);
+    const bool l_str = lval.IsHeapObject() && lval.AsHeapObject()->IsString();
+    const bool r_str = rval.IsHeapObject() && rval.AsHeapObject()->IsString();
+    if (!l_str && !r_str) return TaggedValue::Empty().RawBits();
+    if (l_str && r_str) {
+        JSString* s1 = static_cast<JSString*>(lval.AsHeapObject());
+        JSString* s2 = static_cast<JSString*>(rval.AsHeapObject());
+        if (AETHER_UNLIKELY(static_cast<uint64_t>(s1->Length()) + s2->Length() > kMaxStringLength)) {
+            return TaggedValue::Empty().RawBits();
+        }
+        return TaggedValue::FromHeapObject(JSString::Concat(s1, s2)).RawBits();
+    }
+    if (l_str && rval.IsSmi()) {
+        JSString* s1 = static_cast<JSString*>(lval.AsHeapObject());
+        if (s1->IsLatin1() && s1->Kind() == StringKind::FlatLatin1 && s1->Length() <= 48) {
+            char num_buf[16];
+            int32_t v = rval.AsSmi();
+            uint32_t uv = (v < 0) ? (0U - static_cast<uint32_t>(v)) : static_cast<uint32_t>(v);
+            char* p = num_buf + sizeof(num_buf);
+            do { *--p = static_cast<char>('0' + (uv % 10)); uv /= 10; } while (uv != 0);
+            if (v < 0) *--p = '-';
+            uint32_t nlen = static_cast<uint32_t>((num_buf + sizeof(num_buf)) - p);
+            uint32_t l1 = static_cast<uint32_t>(s1->Length());
+            std::string_view lv = s1->View();
+            if (lv.size() == l1) {
+                bool all_ascii = true;
+                char out_buf[64];
+                for (uint32_t i = 0; i < l1; ++i) {
+                    if (static_cast<unsigned char>(lv[i]) >= 0x80) { all_ascii = false; break; }
+                    out_buf[i] = lv[i];
+                }
+                if (all_ascii) {
+                    std::memcpy(out_buf + l1, p, nlen);
+                    return TaggedValue::FromHeapObject(AllocateRuntime<JSString>(std::string_view(out_buf, l1 + nlen))).RawBits();
+                }
+            }
+        }
+        if (AETHER_UNLIKELY(static_cast<uint64_t>(s1->Length()) + 16 > kMaxStringLength)) return TaggedValue::Empty().RawBits();
+        char num_buf[16];
+        int32_t v = rval.AsSmi();
+        uint32_t uv = (v < 0) ? (0U - static_cast<uint32_t>(v)) : static_cast<uint32_t>(v);
+        char* p = num_buf + sizeof(num_buf);
+        do { *--p = static_cast<char>('0' + (uv % 10)); uv /= 10; } while (uv != 0);
+        if (v < 0) *--p = '-';
+        JSString* s2 = AllocateRuntime<JSString>(std::string_view(p, static_cast<size_t>((num_buf + sizeof(num_buf)) - p)));
+        return TaggedValue::FromHeapObject(JSString::Concat(s1, s2)).RawBits();
+    }
+    return TaggedValue::Empty().RawBits();
+}
+
 extern "C" uint64_t Aether_JIT_CallMethod(uint64_t callee_raw, uint64_t receiver_raw, const uint64_t* args_ptr, uint32_t count) {
     Interpreter* interp = Interpreter::Current();
     if (!interp) return TaggedValue::Empty().RawBits();
     TaggedValue callee(callee_raw);
     TaggedValue receiver(receiver_raw);
     if (!callee.IsHeapObject() || !callee.AsHeapObject()->IsFunction()) return TaggedValue::Empty().RawBits();
+    // Fast path: canonical Array.prototype.push on a plain writable JSArray (zero vector malloc / CallFunction / HandleScope).
+    if (AETHER_LIKELY(count == 1 && receiver.IsHeapObject() && receiver.AsHeapObject()->IsArray())) {
+        if (Realm* realm = Realm::Current()) {
+            if (callee.AsHeapObject() == realm->GetArrayPushFunction()) {
+                auto* arr = static_cast<JSArray*>(receiver.AsHeapObject());
+                if (AETHER_LIKELY(!arr->IsFrozen() && arr->IsExtensible() && !arr->GetExtraData() && arr->Length() < kMaxArrayLength)) {
+                    arr->Push(TaggedValue(args_ptr[0]));
+                    uint64_t new_len = arr->Length();
+                    return (new_len <= 0x7FFFFFFFU)
+                        ? TaggedValue::FromSmi(static_cast<int32_t>(new_len)).RawBits()
+                        : TaggedValue::FromDouble(static_cast<double>(new_len)).RawBits();
+                }
+            }
+        }
+    }
     // Fast path: direct Tier 2 / Tier 1 native invoke for user methods (zero vector malloc / Execute() frame).
     if (!Options::Get().interpreter_only && count <= 8 && callee.AsHeapObject()->IsUserFunction() &&
         receiver.IsHeapObject() && receiver.AsHeapObject()->IsJSObject()) {
@@ -6477,6 +6544,22 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
 
                 TaggedValue callee_val = frame.GetRegister(callee_reg);
                 TaggedValue rec_this = frame.GetRegister(this_reg);
+                // Fast path: canonical Array.prototype.push on a plain writable JSArray.
+                if (AETHER_LIKELY(arg_count == 1 && callee_val.IsHeapObject() && rec_this.IsHeapObject() && rec_this.AsHeapObject()->IsArray())) {
+                    if (Realm* realm = Realm::Current()) {
+                        if (callee_val.AsHeapObject() == realm->GetArrayPushFunction()) {
+                            auto* arr = static_cast<JSArray*>(rec_this.AsHeapObject());
+                            if (AETHER_LIKELY(!arr->IsFrozen() && arr->IsExtensible() && !arr->GetExtraData() && arr->Length() < kMaxArrayLength)) {
+                                arr->Push(frame.GetRegister(args_start));
+                                uint64_t new_len = arr->Length();
+                                acc_ = (new_len <= 0x7FFFFFFFU)
+                                    ? TaggedValue::FromSmi(static_cast<int32_t>(new_len))
+                                    : TaggedValue::FromDouble(static_cast<double>(new_len));
+                                break;
+                            }
+                        }
+                    }
+                }
                 // Fast path: invoke already-JIT-compiled user method directly with stack args (zero vector malloc / Execute() frame).
                 if (!Options::Get().interpreter_only && arg_count <= 8 &&
                     callee_val.IsHeapObject() && callee_val.AsHeapObject()->IsUserFunction() &&

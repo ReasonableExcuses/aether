@@ -8,6 +8,7 @@ extern "C" uint64_t Aether_JIT_LdaGlobal(const uint64_t* name_cell);
 extern "C" uint64_t Aether_JIT_Call(uint64_t callee_raw, const uint64_t* args_ptr, uint32_t count);
 extern "C" uint64_t Aether_JIT_CallMethod(uint64_t callee_raw, uint64_t receiver_raw, const uint64_t* args_ptr, uint32_t count);
 extern "C" uint64_t Aether_JIT_Construct(uint64_t ctor_raw, const uint64_t* args_ptr, uint32_t count);
+extern "C" uint64_t Aether_JIT_AddString(uint64_t lhs_raw, uint64_t rhs_raw);
 extern "C" void* Aether_JIT_CurrentEnv();
 extern "C" uint64_t Aether_JIT_CurrentThis();
 extern "C" uint64_t Aether_JIT_TryPromoteTier2(const aether::BytecodeArray* bc);
@@ -1090,6 +1091,53 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
                 masm.Jmp(done_add);
                 masm.Bind(not_both_smi);
                 if (wrap_i32) masm.Jmp(deopt_bailout_label);
+                {
+                    JITLabel try_double_add;
+                    // If either operand is a JSString, handle via Aether_JIT_AddString without deopting to interpreter!
+                    JITLabel check_rhs_str, call_str_add;
+                    masm.MovRegReg(X86Reg::RDX, X86Reg::RAX);
+                    masm.ShrRegImm8(X86Reg::RDX, 48);
+                    masm.CmpRegImm32(X86Reg::RDX, 0x7FFA);
+                    masm.Jcc(Condition::NotEqual, check_rhs_str);
+                    masm.MovRegReg(X86Reg::RDX, X86Reg::RAX);
+                    masm.MovRegImm64(X86Reg::R8, TaggedValue::kPayloadMask);
+                    masm.AndRegReg(X86Reg::RDX, X86Reg::R8);
+                    masm.MovzxByteMemToReg(X86Reg::R8, X86Reg::RDX, kTypeOffset);
+                    masm.CmpRegImm32(X86Reg::R8, static_cast<int32_t>(HeapObjectType::String));
+                    masm.Jcc(Condition::Equal, call_str_add);
+                    masm.Bind(check_rhs_str);
+                    masm.MovRegReg(X86Reg::RDX, X86Reg::RCX);
+                    masm.ShrRegImm8(X86Reg::RDX, 48);
+                    masm.CmpRegImm32(X86Reg::RDX, 0x7FFA);
+                    masm.Jcc(Condition::NotEqual, try_double_add);
+                    masm.MovRegReg(X86Reg::RDX, X86Reg::RCX);
+                    masm.MovRegImm64(X86Reg::R8, TaggedValue::kPayloadMask);
+                    masm.AndRegReg(X86Reg::RDX, X86Reg::R8);
+                    masm.MovzxByteMemToReg(X86Reg::R8, X86Reg::RDX, kTypeOffset);
+                    masm.CmpRegImm32(X86Reg::R8, static_cast<int32_t>(HeapObjectType::String));
+                    masm.Jcc(Condition::NotEqual, try_double_add);
+                    masm.Bind(call_str_add);
+                    masm.MovRegReg(kJITArg0Reg, X86Reg::RAX);
+                    masm.MovRegReg(kJITArg1Reg, X86Reg::RCX);
+                    masm.SubRspImm32(40);
+                    masm.MovRegImm64(X86Reg::R10, reinterpret_cast<uint64_t>(&Aether_JIT_AddString));
+                    masm.CallReg(X86Reg::R10);
+                    masm.AddRspImm32(40);
+                    if (inline_cur_ctx_env) {
+                        masm.MovRegReg(X86Reg::RBX, X86Reg::RAX);
+                        masm.SubRspImm32(40);
+                        masm.MovRegImm64(X86Reg::R10, reinterpret_cast<uint64_t>(&Aether_JIT_CurrentEnv));
+                        masm.CallReg(X86Reg::R10);
+                        masm.AddRspImm32(40);
+                        masm.MovRegReg(X86Reg::R13, X86Reg::RAX);
+                        masm.MovRegReg(X86Reg::RAX, X86Reg::RBX);
+                    }
+                    masm.MovRegImm64(X86Reg::RCX, TaggedValue::Empty().RawBits());
+                    masm.CmpRegReg(X86Reg::RAX, X86Reg::RCX);
+                    masm.Jcc(Condition::Equal, deopt_bailout_label);
+                    masm.Jmp(done_add);
+                    masm.Bind(try_double_add);
+                }
                 EmitLoadAsDouble(masm, 0, X86Reg::RAX, deopt_bailout_label);
                 EmitLoadAsDouble(masm, 1, X86Reg::RCX, deopt_bailout_label);
                 masm.Addsd(0, 1);
