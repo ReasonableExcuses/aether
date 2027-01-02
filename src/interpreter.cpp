@@ -19,11 +19,26 @@
 extern "C" std::atomic<uint64_t> g_proto_attr_epoch;
 extern "C" void Aether_BumpProtoAttrEpoch() noexcept;
 
+extern "C" uint32_t Aether_GetActiveJITCallDepth() noexcept;
+
 namespace aether {
 
 namespace {
 thread_local LexicalEnvironment* g_jit_current_env = nullptr;
 thread_local uint64_t g_jit_current_this = 0;
+thread_local uint32_t g_active_jit_call_depth = 0;
+
+struct ActiveJITCallGuard {
+    ActiveJITCallGuard() noexcept { ++g_active_jit_call_depth; }
+    ~ActiveJITCallGuard() noexcept { --g_active_jit_call_depth; }
+};
+} // namespace
+
+extern "C" uint32_t Aether_GetActiveJITCallDepth() noexcept {
+    return aether::g_active_jit_call_depth;
+}
+
+namespace {
 
 struct ProtoCleanEntry {
     const void* slot{nullptr};      // offset 0
@@ -150,26 +165,29 @@ extern "C" uint64_t Aether_JIT_Call(uint64_t callee_raw, const uint64_t* args_pt
     auto* fn = static_cast<JSFunction*>(ho);
     const BytecodeArray* bc = fn->GetBytecode();
     if (!bc) return TaggedValue::Empty().RawBits();
-    // Fast path: direct Tier 2 / Tier 1 native invoke with caller's stack args (zero vector malloc / Execute() frame).
+    // Fast path: direct Tier 2 / Tier 1 native invoke with caller's stack args (zero mutex / refcount / vector malloc / Execute() frame).
     if (!Options::Get().interpreter_only && count <= 8 && !fn->IsArrow() && !fn->IsAsync() && !fn->IsGenerator()) {
-        TaggedValue stack_args[8];
-        for (uint32_t i = 0; i < count; ++i) stack_args[i] = TaggedValue(args_ptr[i]);
-        auto invoke_code = [&](const std::shared_ptr<ExecutableMemory>& code_obj) -> TaggedValue {
+        const auto* call_args = count ? reinterpret_cast<const TaggedValue*>(args_ptr) : nullptr;
+        uint64_t eff_this = (!bc->IsStrict() && Realm::Current() && Realm::Current()->GetGlobalObject())
+            ? TaggedValue::FromHeapObject(Realm::Current()->GetGlobalObject()).RawBits()
+            : TaggedValue::Undefined().RawBits();
+        auto invoke_code = [&](const ExecutableMemory* code_obj) -> TaggedValue {
+            ActiveJITCallGuard jit_guard;
             LexicalEnvironment* prev_env = g_jit_current_env;
             uint64_t prev_this = g_jit_current_this;
             if (fn->GetEnvironment()) g_jit_current_env = fn->GetEnvironment();
-            g_jit_current_this = TaggedValue::Undefined().RawBits();
-            TaggedValue ret = BaselineJIT::Invoke(*code_obj, count ? stack_args : nullptr, count);
+            g_jit_current_this = eff_this;
+            TaggedValue ret = BaselineJIT::InvokeWithThis(*code_obj, call_args, count, eff_this);
             g_jit_current_env = prev_env;
             g_jit_current_this = prev_this;
             return ret;
         };
-        if (auto t2 = bc->GetTier2SharedCode()) {
+        if (const ExecutableMemory* t2 = bc->GetTier2RawCode()) {
             TaggedValue ret = invoke_code(t2);
             if (!ret.IsEmpty() && !interp->HasPendingException()) return ret.RawBits();
             if (interp->HasPendingException()) return TaggedValue::Empty().RawBits();
         }
-        if (auto t1 = bc->GetTier1SharedCode()) {
+        if (const ExecutableMemory* t1 = bc->GetTier1RawCode()) {
             TaggedValue ret = invoke_code(t1);
             if (!ret.IsEmpty() && !interp->HasPendingException()) return ret.RawBits();
             if (interp->HasPendingException()) return TaggedValue::Empty().RawBits();
@@ -215,26 +233,26 @@ extern "C" uint64_t Aether_JIT_Construct(uint64_t ctor_raw, const uint64_t* args
     }
     TaggedValue instance_val = TaggedValue::FromHeapObject(instance);
     if (!Options::Get().interpreter_only) {
-        TaggedValue stack_args[8];
-        for (uint32_t i = 0; i < count; ++i) stack_args[i] = TaggedValue(args_ptr[i]);
-        auto invoke_ctor = [&](const std::shared_ptr<ExecutableMemory>& code_obj) -> TaggedValue {
+        const auto* call_args = count ? reinterpret_cast<const TaggedValue*>(args_ptr) : nullptr;
+        auto invoke_ctor = [&](const ExecutableMemory* code_obj) -> TaggedValue {
+            ActiveJITCallGuard jit_guard;
             LexicalEnvironment* prev_env = g_jit_current_env;
             uint64_t prev_this = g_jit_current_this;
             if (ctor_fn->GetEnvironment()) g_jit_current_env = ctor_fn->GetEnvironment();
             g_jit_current_this = instance_val.RawBits();
-            TaggedValue ret = BaselineJIT::Invoke(*code_obj, count ? stack_args : nullptr, count);
+            TaggedValue ret = BaselineJIT::InvokeWithThis(*code_obj, call_args, count, instance_val.RawBits());
             g_jit_current_env = prev_env;
             g_jit_current_this = prev_this;
             return ret;
         };
-        if (auto t2 = ctor_bc->GetTier2SharedCode()) {
+        if (const ExecutableMemory* t2 = ctor_bc->GetTier2RawCode()) {
             TaggedValue ret = invoke_ctor(t2);
             if (!ret.IsEmpty() && !interp->HasPendingException()) {
                 return (ret.IsHeapObject() && ret.AsHeapObject()->IsJSObject()) ? ret.RawBits() : instance_val.RawBits();
             }
             if (interp->HasPendingException()) return TaggedValue::Empty().RawBits();
         }
-        if (auto t1 = ctor_bc->GetTier1SharedCode()) {
+        if (const ExecutableMemory* t1 = ctor_bc->GetTier1RawCode()) {
             TaggedValue ret = invoke_ctor(t1);
             if (!ret.IsEmpty() && !interp->HasPendingException()) {
                 return (ret.IsHeapObject() && ret.AsHeapObject()->IsJSObject()) ? ret.RawBits() : instance_val.RawBits();
@@ -259,8 +277,19 @@ extern "C" uint64_t Aether_JIT_AddString(uint64_t lhs_raw, uint64_t rhs_raw) {
     if (l_str && r_str) {
         JSString* s1 = static_cast<JSString*>(lval.AsHeapObject());
         JSString* s2 = static_cast<JSString*>(rval.AsHeapObject());
-        if (AETHER_UNLIKELY(static_cast<uint64_t>(s1->Length()) + s2->Length() > kMaxStringLength)) {
+        const uint64_t total = static_cast<uint64_t>(s1->Length()) + s2->Length();
+        if (AETHER_UNLIKELY(total > kMaxStringLength)) {
             return TaggedValue::Empty().RawBits();
+        }
+        if (total > 14 && s1->Length() > 0 && s2->Length() > 0) {
+            if (IsolateHeap* h = IsolateHeap::Current()) {
+                if (JSString* cons = h->TryFastAllocJSStringCons(s1, s2)) {
+                    return TaggedValue::FromHeapObject(cons).RawBits();
+                }
+                if (Realm* realm = Realm::Current()) {
+                    h->RefillFastAlloc(realm->GetRootShape(), realm->GetObjectPrototype(), realm->GetArrayPrototype());
+                }
+            }
         }
         return TaggedValue::FromHeapObject(JSString::Concat(s1, s2)).RawBits();
     }
@@ -285,7 +314,16 @@ extern "C" uint64_t Aether_JIT_AddString(uint64_t lhs_raw, uint64_t rhs_raw) {
                 }
                 if (all_ascii) {
                     std::memcpy(out_buf + l1, p, nlen);
-                    return TaggedValue::FromHeapObject(AllocateRuntime<JSString>(std::string_view(out_buf, l1 + nlen))).RawBits();
+                    const uint32_t total_len = l1 + nlen;
+                    if (IsolateHeap* h = IsolateHeap::Current()) {
+                        if (JSString* fast_s = h->TryFastAllocJSStringAscii(out_buf, total_len)) {
+                            return TaggedValue::FromHeapObject(fast_s).RawBits();
+                        }
+                        if (Realm* realm = Realm::Current()) {
+                            h->RefillFastAlloc(realm->GetRootShape(), realm->GetObjectPrototype(), realm->GetArrayPrototype());
+                        }
+                    }
+                    return TaggedValue::FromHeapObject(AllocateRuntime<JSString>(std::string_view(out_buf, total_len))).RawBits();
                 }
             }
         }
@@ -330,30 +368,30 @@ extern "C" uint64_t Aether_JIT_CallMethod(uint64_t callee_raw, uint64_t receiver
             }
         }
     }
-    // Fast path: direct Tier 2 / Tier 1 native invoke for user methods (zero vector malloc / Execute() frame).
+    // Fast path: direct Tier 2 / Tier 1 native invoke for user methods (zero mutex / refcount / vector malloc / Execute() frame).
     if (!Options::Get().interpreter_only && count <= 8 && callee.AsHeapObject()->IsUserFunction() &&
         receiver.IsHeapObject() && receiver.AsHeapObject()->IsJSObject()) {
         auto* fn = static_cast<JSFunction*>(callee.AsHeapObject());
         const BytecodeArray* bc = fn->GetBytecode();
         if (bc && !fn->IsArrow() && !fn->IsAsync() && !fn->IsGenerator()) {
-            TaggedValue stack_args[8];
-            for (uint32_t i = 0; i < count; ++i) stack_args[i] = TaggedValue(args_ptr[i]);
-            auto invoke_method = [&](const std::shared_ptr<ExecutableMemory>& code_obj) -> TaggedValue {
+            const auto* call_args = count ? reinterpret_cast<const TaggedValue*>(args_ptr) : nullptr;
+            auto invoke_method = [&](const ExecutableMemory* code_obj) -> TaggedValue {
+                ActiveJITCallGuard jit_guard;
                 LexicalEnvironment* prev_env = g_jit_current_env;
                 uint64_t prev_this = g_jit_current_this;
                 if (fn->GetEnvironment()) g_jit_current_env = fn->GetEnvironment();
                 g_jit_current_this = receiver.RawBits();
-                TaggedValue ret = BaselineJIT::Invoke(*code_obj, count ? stack_args : nullptr, count);
+                TaggedValue ret = BaselineJIT::InvokeWithThis(*code_obj, call_args, count, receiver.RawBits());
                 g_jit_current_env = prev_env;
                 g_jit_current_this = prev_this;
                 return ret;
             };
-            if (auto t2 = bc->GetTier2SharedCode()) {
+            if (const ExecutableMemory* t2 = bc->GetTier2RawCode()) {
                 TaggedValue ret = invoke_method(t2);
                 if (!ret.IsEmpty() && !interp->HasPendingException()) return ret.RawBits();
                 if (interp->HasPendingException()) return TaggedValue::Empty().RawBits();
             }
-            if (auto t1 = bc->GetTier1SharedCode()) {
+            if (const ExecutableMemory* t1 = bc->GetTier1RawCode()) {
                 TaggedValue ret = invoke_method(t1);
                 if (!ret.IsEmpty() && !interp->HasPendingException()) return ret.RawBits();
                 if (interp->HasPendingException()) return TaggedValue::Empty().RawBits();
@@ -1647,12 +1685,15 @@ TaggedValue Interpreter::ExecuteImpl(const BytecodeArray& bytecode, const std::v
                 g_jit_current_env = prev;
                 g_jit_current_this = prev_this;
             }
-        } jit_env_guard(env, (!bytecode.IsStrict() && (this_val.IsUndefined() || this_val.IsNull()) && Realm::Current() && Realm::Current()->GetGlobalObject())
+        };
+        const uint64_t eff_this_raw = (!bytecode.IsStrict() && (this_val.IsUndefined() || this_val.IsNull()) && Realm::Current() && Realm::Current()->GetGlobalObject())
             ? TaggedValue::FromHeapObject(Realm::Current()->GetGlobalObject()).RawBits()
-            : this_val.RawBits());
+            : this_val.RawBits();
+        JITEnvGuard jit_env_guard(env, eff_this_raw);
         // 1. Direct dispatch to Tier 2 Optimizing JIT if already compiled
         if (auto t2 = bytecode.GetTier2SharedCode()) {
-            TaggedValue res = BaselineJIT::Invoke(*t2, args.empty() ? nullptr : args.data(), static_cast<uint32_t>(args.size()));
+            ActiveJITCallGuard jit_guard;
+            TaggedValue res = BaselineJIT::InvokeWithThis(*t2, args.empty() ? nullptr : args.data(), static_cast<uint32_t>(args.size()), eff_this_raw);
             if (!res.IsEmpty()) return res;
             // Tier 2 deoptimized — fall through to Tier 1 Baseline JIT before interpreter!
         }
@@ -1673,12 +1714,14 @@ TaggedValue Interpreter::ExecuteImpl(const BytecodeArray& bytecode, const std::v
                     if (opt_code) {
                         std::shared_ptr<ExecutableMemory> opt_shared = std::move(opt_code);
                         bytecode.SetTier2Code(opt_shared);
-                        TaggedValue res = BaselineJIT::Invoke(*opt_shared, args.empty() ? nullptr : args.data(), static_cast<uint32_t>(args.size()));
+                        ActiveJITCallGuard jit_guard;
+                        TaggedValue res = BaselineJIT::InvokeWithThis(*opt_shared, args.empty() ? nullptr : args.data(), static_cast<uint32_t>(args.size()), eff_this_raw);
                         if (!res.IsEmpty()) return res;
                     }
                 }
             }
-            TaggedValue res = BaselineJIT::Invoke(*t1, args.empty() ? nullptr : args.data(), static_cast<uint32_t>(args.size()));
+            ActiveJITCallGuard jit_guard;
+            TaggedValue res = BaselineJIT::InvokeWithThis(*t1, args.empty() ? nullptr : args.data(), static_cast<uint32_t>(args.size()), eff_this_raw);
             if (!res.IsEmpty()) return res;
         }
 
@@ -1697,7 +1740,8 @@ TaggedValue Interpreter::ExecuteImpl(const BytecodeArray& bytecode, const std::v
                 if (opt_code) {
                     std::shared_ptr<ExecutableMemory> opt_shared = std::move(opt_code);
                     bytecode.SetTier2Code(opt_shared);
-                    TaggedValue res = BaselineJIT::Invoke(*opt_shared, args.empty() ? nullptr : args.data(), static_cast<uint32_t>(args.size()));
+                    ActiveJITCallGuard jit_guard;
+                    TaggedValue res = BaselineJIT::InvokeWithThis(*opt_shared, args.empty() ? nullptr : args.data(), static_cast<uint32_t>(args.size()), eff_this_raw);
                     if (!res.IsEmpty()) return res;
                 }
             }
@@ -1711,7 +1755,8 @@ TaggedValue Interpreter::ExecuteImpl(const BytecodeArray& bytecode, const std::v
                 // cannot unmap ExecutableMemory while RIP is still executing inside it.
                 std::shared_ptr<ExecutableMemory> jit_shared = std::move(jit_code);
                 bytecode.SetTier1Code(jit_shared);
-                TaggedValue res = BaselineJIT::Invoke(*jit_shared, args.empty() ? nullptr : args.data(), static_cast<uint32_t>(args.size()));
+                ActiveJITCallGuard jit_guard;
+                TaggedValue res = BaselineJIT::InvokeWithThis(*jit_shared, args.empty() ? nullptr : args.data(), static_cast<uint32_t>(args.size()), eff_this_raw);
                 if (!res.IsEmpty()) return res;
             }
         }
@@ -6512,7 +6557,8 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
                             if (ctor_fn->GetEnvironment()) g_jit_current_env = ctor_fn->GetEnvironment();
                             g_jit_current_this = instance_val.RawBits();
                             ++call_depth_;
-                            TaggedValue ret = BaselineJIT::Invoke(*code_obj, arg_count ? stack_args : nullptr, arg_count);
+                            ActiveJITCallGuard jit_guard;
+                            TaggedValue ret = BaselineJIT::InvokeWithThis(*code_obj, arg_count ? stack_args : nullptr, arg_count, instance_val.RawBits());
                             --call_depth_;
                             g_jit_current_env = prev_env;
                             g_jit_current_this = prev_this;
@@ -6526,7 +6572,8 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
                                     if (ctor_fn->GetEnvironment()) g_jit_current_env = ctor_fn->GetEnvironment();
                                     g_jit_current_this = instance_val.RawBits();
                                     ++call_depth_;
-                                    ret = BaselineJIT::Invoke(*t1, arg_count ? stack_args : nullptr, arg_count);
+                                    ActiveJITCallGuard jit_guard1;
+                                    ret = BaselineJIT::InvokeWithThis(*t1, arg_count ? stack_args : nullptr, arg_count, instance_val.RawBits());
                                     --call_depth_;
                                     g_jit_current_env = prev_env;
                                     g_jit_current_this = prev_this;
@@ -6738,7 +6785,8 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
                             if (fn->GetEnvironment()) g_jit_current_env = fn->GetEnvironment();
                             g_jit_current_this = rec_this.RawBits();
                             ++call_depth_;
-                            TaggedValue ret = BaselineJIT::Invoke(*code_obj, arg_count ? stack_args : nullptr, arg_count);
+                            ActiveJITCallGuard jit_guard;
+                            TaggedValue ret = BaselineJIT::InvokeWithThis(*code_obj, arg_count ? stack_args : nullptr, arg_count, rec_this.RawBits());
                             --call_depth_;
                             g_jit_current_env = prev_env;
                             g_jit_current_this = prev_this;
@@ -6981,7 +7029,8 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
                                 if (fn->GetEnvironment()) g_jit_current_env = fn->GetEnvironment();
                                 g_jit_current_this = eff_this;
                                 ++call_depth_;
-                                TaggedValue r = BaselineJIT::Invoke(*code_obj, arg_count ? stack_args : nullptr, arg_count);
+                                ActiveJITCallGuard jit_guard;
+                                TaggedValue r = BaselineJIT::InvokeWithThis(*code_obj, arg_count ? stack_args : nullptr, arg_count, eff_this);
                                 --call_depth_;
                                 g_jit_current_env = prev_env;
                                 g_jit_current_this = prev_this;

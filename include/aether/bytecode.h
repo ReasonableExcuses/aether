@@ -544,10 +544,15 @@ public:
         std::shared_ptr<ExecutableMemory> code;
     };
 
+    const ExecutableMemory* GetTier1RawCode() const noexcept {
+        return tier1_raw_.load(std::memory_order_acquire);
+    }
+    const ExecutableMemory* GetTier2RawCode() const noexcept {
+        return tier2_raw_.load(std::memory_order_acquire);
+    }
+
     const ExecutableMemory* GetTier1Code() const noexcept {
-        if (!has_tier1_.load(std::memory_order_acquire)) return nullptr;
-        std::lock_guard<std::mutex> lock(tier_mutex_);
-        return tier1_code_.get();
+        return tier1_raw_.load(std::memory_order_acquire);
     }
     std::shared_ptr<ExecutableMemory> GetTier1SharedCode() const noexcept {
         if (!has_tier1_.load(std::memory_order_acquire)) return nullptr;
@@ -556,14 +561,16 @@ public:
     }
     void SetTier1Code(std::shared_ptr<ExecutableMemory> code) const noexcept {
         std::lock_guard<std::mutex> lock(tier_mutex_);
-        has_tier1_.store(code != nullptr, std::memory_order_release);
+        if (tier1_code_ && tier1_code_ != code) {
+            retired_code_.push_back(std::move(tier1_code_));
+        }
         tier1_code_ = std::move(code);
+        tier1_raw_.store(tier1_code_.get(), std::memory_order_release);
+        has_tier1_.store(tier1_code_ != nullptr, std::memory_order_release);
     }
 
     const ExecutableMemory* GetTier2Code() const noexcept {
-        if (!has_tier2_.load(std::memory_order_acquire)) return nullptr;
-        std::lock_guard<std::mutex> lock(tier_mutex_);
-        return tier2_code_.get();
+        return tier2_raw_.load(std::memory_order_acquire);
     }
     std::shared_ptr<ExecutableMemory> GetTier2SharedCode() const noexcept {
         if (!has_tier2_.load(std::memory_order_acquire)) return nullptr;
@@ -572,8 +579,12 @@ public:
     }
     void SetTier2Code(std::shared_ptr<ExecutableMemory> code) const noexcept {
         std::lock_guard<std::mutex> lock(tier_mutex_);
-        has_tier2_.store(code != nullptr, std::memory_order_release);
+        if (tier2_code_ && tier2_code_ != code) {
+            retired_code_.push_back(std::move(tier2_code_));
+        }
         tier2_code_ = std::move(code);
+        tier2_raw_.store(tier2_code_.get(), std::memory_order_release);
+        has_tier2_.store(tier2_code_ != nullptr, std::memory_order_release);
         is_compiling_tier2_.store(false, std::memory_order_release);
     }
 
@@ -613,11 +624,14 @@ public:
 
     void FlushJITCode() const noexcept {
         std::lock_guard<std::mutex> lock(tier_mutex_);
+        tier1_raw_.store(nullptr, std::memory_order_release);
+        tier2_raw_.store(nullptr, std::memory_order_release);
         has_tier1_.store(false, std::memory_order_release);
         has_tier2_.store(false, std::memory_order_release);
         has_loop_osr_.store(false, std::memory_order_release);
         tier1_code_.reset();
         tier2_code_.reset();
+        retired_code_.clear();
         loop_osr_entries_.clear();
     }
 
@@ -632,12 +646,15 @@ private:
     bool is_strict_{false};
     mutable std::atomic<uint32_t> invocation_count_{0};
     mutable std::atomic<bool> is_compiling_tier2_{false};
+    mutable std::atomic<const ExecutableMemory*> tier1_raw_{nullptr};
+    mutable std::atomic<const ExecutableMemory*> tier2_raw_{nullptr};
     mutable std::atomic<bool> has_tier1_{false};
     mutable std::atomic<bool> has_tier2_{false};
     mutable std::atomic<bool> has_loop_osr_{false};
     mutable std::mutex tier_mutex_;
     mutable std::shared_ptr<ExecutableMemory> tier1_code_{nullptr};
     mutable std::shared_ptr<ExecutableMemory> tier2_code_{nullptr};
+    mutable std::vector<std::shared_ptr<ExecutableMemory>> retired_code_;
     mutable std::vector<LoopOSREntry> loop_osr_entries_;
     mutable TypeFeedbackVector feedback_;
     std::unordered_map<std::string, uint8_t> register_scope_;

@@ -508,6 +508,17 @@ public:
     JSString(const uint16_t* utf16_data, uint32_t length, Shape* shape = nullptr);
     JSString(JSString* left, JSString* right, Shape* shape = nullptr);
     JSString(JSString* parent, uint32_t offset, uint32_t length, Shape* shape = nullptr);
+    JSString(ByteArray* prealloc_latin1, uint32_t length, uint32_t hash) noexcept
+        : HeapObject(HeapObjectType::String, nullptr),
+          length_(length),
+          hash_(hash),
+          kind_(StringKind::FlatLatin1),
+          str_flags_(kFlagIsLatin1),
+          depth_(0),
+          reserved_(0),
+          slice_offset_(0),
+          payload_(prealloc_latin1),
+          right_(nullptr) {}
 
     JSString(JSString&& other) noexcept = default;
     ~JSString() override = default;
@@ -519,6 +530,7 @@ public:
     }
 
     StringKind Kind() const noexcept { return kind_; }
+    uint8_t ConsDepth() const noexcept { return depth_; }
     bool IsOneByte() const noexcept { return kind_ == StringKind::FlatLatin1; }
     bool IsCons() const noexcept { return kind_ == StringKind::Cons; }
     bool IsSliced() const noexcept { return kind_ == StringKind::Sliced; }

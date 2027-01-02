@@ -22,7 +22,7 @@ public:
 #endif
     static TaggedValue Invoke(const ExecutableMemory& exec, const TaggedValue* args = nullptr, uint32_t count = 0) {
         auto fn = exec.AsFunction<JITEntrypoint>();
-        uint64_t raw = fn(reinterpret_cast<const uint64_t*>(args), count);
+        uint64_t raw = fn(reinterpret_cast<const uint64_t*>(args), count, 0);
         return TaggedValue(raw);
     }
 

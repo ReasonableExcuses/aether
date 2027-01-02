@@ -1,5 +1,6 @@
 #include "aether/heap.h"
 #include "aether/interpreter.h"
+extern "C" uint32_t Aether_GetActiveJITCallDepth() noexcept;
 #include "aether/concurrent_marker.h"
 #include <algorithm>
 #include <setjmp.h>
@@ -500,6 +501,67 @@ FixedArray* IsolateHeap::TryFastAllocFixedArray(uint32_t length, uint32_t capaci
     auto* fa = reinterpret_cast<FixedArray*>(cur);
     fast_alloc_.young_buf[fast_alloc_.young_count++] = fa;
     return fa;
+}
+
+JSString* IsolateHeap::TryFastAllocJSStringAscii(const char* ascii, uint32_t length) noexcept {
+    if (AETHER_UNLIKELY(!ascii || length == 0 || length > 63 ||
+                        Options::Get().gc_stress > 0 || Options::Get().gc_verify)) {
+        return nullptr;
+    }
+    const size_t ba_bytes = ByteArray::ComputeAllocationSize(length + 1);
+    constexpr size_t str_bytes = (sizeof(JSString) + kObjectAlignment - 1) & ~(kObjectAlignment - 1);
+    const size_t total_bytes = ba_bytes + str_bytes;
+    uint8_t* cur = fast_alloc_.cursor;
+    uint8_t* next = cur + total_bytes;
+    if (AETHER_UNLIKELY(!cur || next > fast_alloc_.limit || fast_alloc_.young_count + 2 > fast_alloc_.young_cap)) {
+        return nullptr;
+    }
+    fast_alloc_.cursor = next;
+    uint8_t* ba_mem = cur;
+    uint8_t* str_mem = cur + ba_bytes;
+    auto* ba = new (ba_mem) ByteArray(length + 1);
+    ba->SetAllocatedSize(static_cast<uint32_t>(ba_bytes));
+    ba->SetCharged(true);
+    std::memcpy(ba->data(), ascii, length);
+    ba->data()[length] = '\0';
+    uint32_t h = 2166136261u;
+    const auto* p = reinterpret_cast<const uint8_t*>(ascii);
+    for (uint32_t i = 0; i < length; ++i) {
+        h ^= p[i];
+        h *= 16777619u;
+    }
+    auto* s = new (str_mem) JSString(ba, length, h);
+    s->SetAllocatedSize(static_cast<uint32_t>(str_bytes));
+    s->SetCharged(true);
+    ImmixBlock* blk = ImmixBlock::BlockFor(cur);
+    blk->state = BlockState::Recyclable;
+    blk->SetObjectStart(ba_mem);
+    blk->SetObjectStart(str_mem);
+    fast_alloc_.young_buf[fast_alloc_.young_count++] = ba;
+    fast_alloc_.young_buf[fast_alloc_.young_count++] = s;
+    return s;
+}
+
+JSString* IsolateHeap::TryFastAllocJSStringCons(JSString* left, JSString* right) noexcept {
+    if (AETHER_UNLIKELY(!left || !right || left->ConsDepth() >= 250 || right->ConsDepth() >= 250 ||
+                        Options::Get().gc_stress > 0 || Options::Get().gc_verify)) {
+        return nullptr;
+    }
+    constexpr size_t str_bytes = (sizeof(JSString) + kObjectAlignment - 1) & ~(kObjectAlignment - 1);
+    uint8_t* cur = fast_alloc_.cursor;
+    uint8_t* next = cur + str_bytes;
+    if (AETHER_UNLIKELY(!cur || next > fast_alloc_.limit || fast_alloc_.young_count >= fast_alloc_.young_cap)) {
+        return nullptr;
+    }
+    fast_alloc_.cursor = next;
+    auto* s = new (cur) JSString(left, right);
+    s->SetAllocatedSize(static_cast<uint32_t>(str_bytes));
+    s->SetCharged(true);
+    ImmixBlock* blk = ImmixBlock::BlockFor(cur);
+    blk->state = BlockState::Recyclable;
+    blk->SetObjectStart(cur);
+    fast_alloc_.young_buf[fast_alloc_.young_count++] = s;
+    return s;
 }
 
 void IsolateHeap::MinorGC() {
@@ -1160,7 +1222,7 @@ void IsolateHeap::PruneDeadMetadata(const std::vector<HeapObject*>& live) {
 
                 if (active_bytecodes.find(bc) == active_bytecodes.end()) {
                     if (bc->GetTier1Code() || bc->GetTier2Code()) {
-                        if (bc->InvocationCount() == 0) {
+                        if (bc->InvocationCount() == 0 && Aether_GetActiveJITCallDepth() == 0) {
                             bc->FlushJITCode();
                         } else {
                             const_cast<BytecodeArray*>(bc)->ResetInvocationCount();

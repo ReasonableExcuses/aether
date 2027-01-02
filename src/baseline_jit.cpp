@@ -400,15 +400,7 @@ static std::unique_ptr<ExecutableMemory> CompileBaselineImpl(const BytecodeArray
         masm.MovRegReg(kJITArg1Reg, X86Reg::R15);
     }
     if (uses_lda_this) {
-        masm.MovRegReg(X86Reg::R14, kJITArg0Reg);
-        masm.MovRegReg(X86Reg::R15, kJITArg1Reg);
-        masm.SubRspImm32(40);
-        masm.MovRegImm64(X86Reg::R10, reinterpret_cast<uint64_t>(&Aether_JIT_CurrentThis));
-        masm.CallReg(X86Reg::R10);
-        masm.AddRspImm32(40);
-        masm.MovRegToMem(X86Reg::RBP, kThisSlotOffset, X86Reg::RAX);
-        masm.MovRegReg(kJITArg0Reg, X86Reg::R14);
-        masm.MovRegReg(kJITArg1Reg, X86Reg::R15);
+        masm.MovRegToMem(X86Reg::RBP, kThisSlotOffset, kJITArg2Reg);
     }
     masm.Jmp(body_entry_label);
 

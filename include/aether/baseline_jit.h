@@ -8,7 +8,7 @@
 
 namespace aether {
 
-using JITEntrypoint = uint64_t (*)(const uint64_t* args, uint32_t arg_count);
+using JITEntrypoint = uint64_t (*)(const uint64_t* args, uint32_t arg_count, uint64_t this_raw);
 using LoopOSREntrypoint = uint64_t (*)(uint64_t* regs, uint64_t* acc_io, uint32_t* out_deopt_pc);
 
 /**
@@ -24,9 +24,18 @@ public:
 #if defined(__GNUC__) || defined(__clang__)
     __attribute__((no_sanitize("function", "undefined")))
 #endif
+    static TaggedValue InvokeWithThis(const ExecutableMemory& exec, const TaggedValue* args, uint32_t count, uint64_t this_raw) {
+        auto fn = exec.AsFunction<JITEntrypoint>();
+        uint64_t raw = fn(reinterpret_cast<const uint64_t*>(args), count, this_raw);
+        return TaggedValue(raw);
+    }
+
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((no_sanitize("function", "undefined")))
+#endif
     static TaggedValue Invoke(const ExecutableMemory& exec, const TaggedValue* args = nullptr, uint32_t count = 0) {
         auto fn = exec.AsFunction<JITEntrypoint>();
-        uint64_t raw = fn(reinterpret_cast<const uint64_t*>(args), count);
+        uint64_t raw = fn(reinterpret_cast<const uint64_t*>(args), count, 0);
         return TaggedValue(raw);
     }
 

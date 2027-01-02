@@ -282,6 +282,8 @@ public:
     void InvalidateFastAlloc() noexcept;
     JSObject* TryFastAllocJSObject(Shape* root_shape, JSObject* proto) noexcept;
     FixedArray* TryFastAllocFixedArray(uint32_t length, uint32_t capacity, TaggedValue init) noexcept;
+    JSString* TryFastAllocJSStringAscii(const char* ascii, uint32_t length) noexcept;
+    JSString* TryFastAllocJSStringCons(JSString* left, JSString* right) noexcept;
 
     size_t MinorGCCount() const noexcept { return minor_gc_count_; }
     size_t MajorGCCount() const noexcept { return major_gc_count_; }
