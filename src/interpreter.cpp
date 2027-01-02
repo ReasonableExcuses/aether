@@ -217,7 +217,7 @@ extern "C" uint64_t Aether_JIT_Call(uint64_t callee_raw, const uint64_t* args_pt
     const BytecodeArray* bc = fn->GetBytecode();
     if (!bc) return TaggedValue::Empty().RawBits();
     // Fast path: direct Tier 2 / Tier 1 native invoke with caller's stack args (zero mutex / refcount / vector malloc / Execute() frame).
-    if (!Options::Get().interpreter_only && count <= 8 && !fn->IsArrow() && !fn->IsAsync() && !fn->IsGenerator()) {
+    if (!Options::Get().interpreter_only && count <= 16 && !fn->IsArrow() && !fn->IsAsync() && !fn->IsGenerator()) {
         const auto* call_args = count ? reinterpret_cast<const TaggedValue*>(args_ptr) : nullptr;
         uint64_t eff_this = (!bc->IsStrict() && Realm::Current() && Realm::Current()->GetGlobalObject())
             ? TaggedValue::FromHeapObject(Realm::Current()->GetGlobalObject()).RawBits()
@@ -420,7 +420,7 @@ extern "C" uint64_t Aether_JIT_CallMethod(uint64_t callee_raw, uint64_t receiver
         }
     }
     // Fast path: direct Tier 2 / Tier 1 native invoke for user methods (zero mutex / refcount / vector malloc / Execute() frame).
-    if (!Options::Get().interpreter_only && count <= 8 && callee.AsHeapObject()->IsUserFunction() &&
+    if (!Options::Get().interpreter_only && count <= 16 && callee.AsHeapObject()->IsUserFunction() &&
         receiver.IsHeapObject() && receiver.AsHeapObject()->IsJSObject()) {
         auto* fn = static_cast<JSFunction*>(callee.AsHeapObject());
         const BytecodeArray* bc = fn->GetBytecode();
@@ -6615,7 +6615,7 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
                         bytecode.RecordCallIC(call_op_pc, ic_bc, true);
                     }
                 }
-                if (!Options::Get().interpreter_only && arg_count <= 8 &&
+                if (!Options::Get().interpreter_only && arg_count <= 16 &&
                     ctor_val.IsHeapObject() && ctor_val.AsHeapObject()->IsUserFunction()) {
                     auto* ctor_fn = static_cast<JSFunction*>(ctor_val.AsHeapObject());
                     const BytecodeArray* ctor_bc = ctor_fn->GetBytecode();
@@ -6627,7 +6627,7 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
                             if (!ctor_fn->GetEnvironment() && frame.GetEnvironment()) {
                                 ctor_fn->SetEnvironment(frame.GetEnvironment());
                             }
-                            TaggedValue stack_args[8];
+                            TaggedValue stack_args[16];
                             for (uint8_t i = 0; i < arg_count; ++i) {
                                 stack_args[i] = frame.GetRegister(static_cast<uint8_t>(args_start + i));
                             }
@@ -6866,7 +6866,7 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
                         bytecode.RecordCallIC(call_op_pc, ic_bc, false);
                     }
                 }
-                if (!Options::Get().interpreter_only && arg_count <= 8 &&
+                if (!Options::Get().interpreter_only && arg_count <= 16 &&
                     callee_val.IsHeapObject() && callee_val.AsHeapObject()->IsUserFunction() &&
                     rec_this.IsHeapObject() && rec_this.AsHeapObject()->IsJSObject()) {
                     auto* fn = static_cast<JSFunction*>(callee_val.AsHeapObject());
@@ -6878,7 +6878,7 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
                             if (!fn->GetEnvironment() && frame.GetEnvironment()) {
                                 fn->SetEnvironment(frame.GetEnvironment());
                             }
-                            TaggedValue stack_args[8];
+                            TaggedValue stack_args[16];
                             for (uint8_t i = 0; i < arg_count; ++i) {
                                 stack_args[i] = frame.GetRegister(static_cast<uint8_t>(args_start + i));
                             }
@@ -7112,7 +7112,7 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
                         bytecode.RecordCallIC(call_op_pc, ic_bc, false);
                     }
                 }
-                if (!Options::Get().interpreter_only && arg_count <= 8 &&
+                if (!Options::Get().interpreter_only && arg_count <= 16 &&
                     callee_val.IsHeapObject() && callee_val.AsHeapObject()->IsUserFunction()) {
                     auto* fn = static_cast<JSFunction*>(callee_val.AsHeapObject());
                     const BytecodeArray* fn_bc = fn->GetBytecode();
@@ -7123,7 +7123,7 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
                             if (!fn->GetEnvironment() && frame.GetEnvironment()) {
                                 fn->SetEnvironment(frame.GetEnvironment());
                             }
-                            TaggedValue stack_args[8];
+                            TaggedValue stack_args[16];
                             for (uint8_t i = 0; i < arg_count; ++i) {
                                 stack_args[i] = frame.GetRegister(static_cast<uint8_t>(args_start + i));
                             }

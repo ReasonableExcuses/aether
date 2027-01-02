@@ -197,21 +197,21 @@ bool BaselineJIT::CanCompile(const BytecodeArray& bytecode) {
             case Opcode::Call: {
                 // [Op, callee: u8, args_start: u8, count: u8, slot: u16]
                 uint8_t count = code[pc + 2];
-                if (count > 8) return false;
+                if (count > 16) return false;
                 pc += 5;
                 break;
             }
             case Opcode::Construct: {
                 // [Op, ctor: u8, args_start: u8, count: u8, slot: u16]
                 uint8_t count = code[pc + 2];
-                if (count > 8) return false;
+                if (count > 16) return false;
                 pc += 5;
                 break;
             }
             case Opcode::CallMethod: {
                 // [Op, callee: u8, this: u8, args_start: u8, count: u8, slot: u16]
                 uint8_t count = code[pc + 3];
-                if (count > 8) return false;
+                if (count > 16) return false;
                 pc += 6;
                 break;
             }
@@ -395,6 +395,7 @@ static std::unique_ptr<ExecutableMemory> CompileBaselineImpl(const BytecodeArray
     bool uses_cur_ctx_slot = false;
     bool uses_lda_this = false;
     bool has_alloc_for_env = false;
+    size_t max_call_args = 8;
     {
         const auto& scan_code = bytecode.Code();
         size_t s = start_pc;
@@ -420,9 +421,15 @@ static std::unique_ptr<ExecutableMemory> CompileBaselineImpl(const BytecodeArray
                 case Opcode::LdaKeyed: case Opcode::StaKeyed:
                     if (sop == Opcode::StaKeyed) has_alloc_for_env = true;
                     s += 4; break;
-                case Opcode::Call: s += 5; break;
-                case Opcode::Construct: has_alloc_for_env = true; s += 5; break;
-                case Opcode::CallMethod: has_alloc_for_env = true; s += 6; break;
+                case Opcode::Call:
+                    if (s + 2 < end_pc && scan_code[s + 2] > max_call_args) max_call_args = scan_code[s + 2];
+                    s += 5; break;
+                case Opcode::Construct:
+                    if (s + 2 < end_pc && scan_code[s + 2] > max_call_args) max_call_args = scan_code[s + 2];
+                    has_alloc_for_env = true; s += 5; break;
+                case Opcode::CallMethod:
+                    if (s + 3 < end_pc && scan_code[s + 3] > max_call_args) max_call_args = scan_code[s + 3];
+                    has_alloc_for_env = true; s += 6; break;
                 case Opcode::LdaSmi: case Opcode::BitwiseAndSmi: case Opcode::BitwiseOrSmi: case Opcode::BitwiseXorSmi: s += 4; break;
                 case Opcode::LdaConstant: case Opcode::LdaGlobal: case Opcode::Mov: s += 2; break;
                 case Opcode::LdaContextSlot: case Opcode::Add: case Opcode::Sub: case Opcode::Mul: case Opcode::Div: case Opcode::Mod: s += 3; break;
@@ -461,8 +468,9 @@ static std::unique_ptr<ExecutableMemory> CompileBaselineImpl(const BytecodeArray
     static_assert(sizeof(dummy_extra->accessors) == sizeof(void*), "unique_ptr layout");
 
     MacroAssembler masm;
-    // Reserve extra ascending arg buffer (64 bytes = up to 8 args) at top of frame, plus 8-byte OSR countdown + 8-byte this slot.
-    size_t stack_frame_size = ((bytecode.RegisterCount() + 4) * 8 + 144 + 15) & ~static_cast<size_t>(15);
+    // Reserve extra ascending arg buffer at top of frame, plus temps and 8-byte OSR countdown.
+    const size_t call_arg_area = std::max<size_t>(144, max_call_args * 8 + 64);
+    size_t stack_frame_size = ((bytecode.RegisterCount() + 4) * 8 + call_arg_area + 15) & ~static_cast<size_t>(15);
     const int32_t kOSRCounterOffset = -(56 + static_cast<int32_t>(stack_frame_size) - 8);
     const int32_t kThisSlotOffset = -(56 + static_cast<int32_t>(stack_frame_size) - 16);
     const int32_t kDeoptPcPtrOffset = -(56 + static_cast<int32_t>(stack_frame_size) - 24);
