@@ -734,17 +734,56 @@ static std::unique_ptr<ExecutableMemory> CompileBaselineImpl(const BytecodeArray
                (obs & static_cast<uint8_t>(FeedbackSlot::ObservedType::Object)) == 0;
     };
 
+    // Basic-block monomorphic object shape & OOL FixedArray bounds cache (eliminates redundant checks on chained field accesses).
+    struct BBObjCacheEntry {
+        Shape* shape{nullptr};
+        FeedbackSlot* fb_slot{nullptr};
+        bool valid{false};
+        bool writable{false};
+        bool checked_ool{false};
+        uint32_t checked_ool_len{0};
+    };
+    BBObjCacheEntry bb_obj[256]{};
+    bool has_side_effect_in_fn = false;
+    auto clear_bb_obj = [&]() {
+        for (auto& e : bb_obj) e.valid = false;
+    };
+    auto is_obj_cache_preserving_op = [](Opcode candidate) -> bool {
+        switch (candidate) {
+            case Opcode::LdaZero: case Opcode::LdaSmi: case Opcode::LdaTrue: case Opcode::LdaFalse:
+            case Opcode::LdaEmpty: case Opcode::LdaUndefined: case Opcode::LdaNull: case Opcode::LdaConstant:
+            case Opcode::Star: case Opcode::Ldar: case Opcode::Mov:
+            case Opcode::Add: case Opcode::Sub: case Opcode::Mul: case Opcode::Div: case Opcode::Mod:
+            case Opcode::AddSmi: case Opcode::SubSmi: case Opcode::MulSmi: case Opcode::DivSmi: case Opcode::ModSmi:
+            case Opcode::BitwiseAnd: case Opcode::BitwiseOr: case Opcode::BitwiseXor:
+            case Opcode::BitwiseAndSmi: case Opcode::BitwiseOrSmi: case Opcode::BitwiseXorSmi:
+            case Opcode::ShiftLeft: case Opcode::ShiftRight: case Opcode::ShiftRightUnsigned:
+            case Opcode::ShiftLeftSmi: case Opcode::ShiftRightSmi: case Opcode::ShiftRightUnsignedSmi:
+            case Opcode::Negate: case Opcode::BitwiseNot: case Opcode::LogicalNot:
+            case Opcode::ToNumber: case Opcode::ToNumeric: case Opcode::Inc: case Opcode::Dec:
+            case Opcode::LdaNamed: case Opcode::StaNamed: case Opcode::LdaKeyed:
+            case Opcode::LdaCurrentContextSlot: case Opcode::LdaThis: case Opcode::CallMethod:
+                return true;
+            default:
+                return false;
+        }
+    };
+
     size_t pc = start_pc;
 
     while (pc < end_pc) {
         const size_t op_pc = pc;
         if (is_jump_target[pc]) {
             flush_all_xmm();
+            clear_bb_obj();
         }
         masm.Bind(labels[pc]);
         Opcode op = static_cast<Opcode>(code[pc++]);
         if (!is_xmm_aware_op(op)) {
             flush_all_xmm();
+        }
+        if (!is_obj_cache_preserving_op(op)) {
+            clear_bb_obj();
         }
         JITLabel* cur_deopt_ptr = &deopt_bailout_label;
         if (is_osr) {
@@ -804,6 +843,7 @@ static std::unique_ptr<ExecutableMemory> CompileBaselineImpl(const BytecodeArray
             }
             case Opcode::Star: {
                 uint8_t reg = code[pc++];
+                bb_obj[reg].valid = false;
                 if (acc_in_xmm0) {
                     uint8_t k = alloc_xmm_for_reg(reg);
                     masm.Movsd(k, 0);
@@ -829,6 +869,7 @@ static std::unique_ptr<ExecutableMemory> CompileBaselineImpl(const BytecodeArray
             case Opcode::Mov: {
                 uint8_t src = code[pc++];
                 uint8_t dst = code[pc++];
+                bb_obj[dst].valid = false;
                 masm.MovMemToReg(X86Reg::RAX, reg_base, reg_disp(src));
                 masm.MovRegToMem(reg_base, reg_disp(dst), X86Reg::RAX);
                 break;
@@ -921,6 +962,130 @@ static std::unique_ptr<ExecutableMemory> CompileBaselineImpl(const BytecodeArray
                     if (nv.IsHeapObject() && nv.AsHeapObject()->IsString()) {
                         is_length_key = (static_cast<JSString*>(nv.AsHeapObject())->View() == "length");
                     }
+                }
+
+                // Specialized monomorphic own-slot fast path (eliminates state/is_proto/in_object/slot reloads; falls back to C++ Aether_JIT_LdaNamed on miss).
+                const FeedbackSlot fb_snap = *fb_ptr;
+                constexpr bool can_spec_deopt = false;
+                if (!is_length_key && fb_snap.state == FeedbackSlot::State::Monomorphic &&
+                    fb_snap.is_proto_load == 0 && fb_snap.cached_shape != nullptr && fb_snap.cached_slot < 64) {
+                    const uint64_t expected_shape = reinterpret_cast<uint64_t>(fb_snap.cached_shape);
+                    const bool in_obj = fb_snap.cached_in_object;
+                    const uint32_t slot_idx = fb_snap.cached_slot;
+                    const uint32_t ool_idx = in_obj ? 0 : (slot_idx - Shape::kDefaultInObjectProperties);
+                    BBObjCacheEntry& ce = bb_obj[obj_reg];
+                    const bool bb_hit = false;
+                    if (in_obj || slot_idx >= Shape::kDefaultInObjectProperties) {
+                        JITLabel spec_miss, spec_done;
+                        JITLabel& miss_tgt = spec_miss;
+                        if (!bb_hit) {
+                            masm.MovMemToReg(X86Reg::RCX, reg_base, reg_disp(obj_reg));
+                            masm.MovRegReg(X86Reg::R8, X86Reg::RCX);
+                            masm.ShrRegImm8(X86Reg::R8, 48);
+                            masm.CmpRegImm32(X86Reg::R8, 0x7FFA);
+                            masm.Jcc(Condition::NotEqual, miss_tgt);
+                            masm.MovRegImm64(X86Reg::R8, TaggedValue::kPayloadMask);
+                            masm.AndRegReg(X86Reg::RCX, X86Reg::R8);
+                            masm.MovzxByteMemToReg(X86Reg::R8, X86Reg::RCX, kTypeOffset);
+                            masm.CmpRegImm32(X86Reg::R8, static_cast<int32_t>(HeapObjectType::JSObject));
+                            masm.Jcc(Condition::NotEqual, miss_tgt);
+                            masm.MovRegImm64(X86Reg::R9, reinterpret_cast<uint64_t>(fb_ptr));
+                            masm.MovMemToReg(X86Reg::R8, X86Reg::R9, kFbShapeOff);
+                            masm.MovRegImm64(X86Reg::R10, expected_shape);
+                            masm.CmpRegReg(X86Reg::R8, X86Reg::R10);
+                            masm.Jcc(Condition::NotEqual, miss_tgt);
+                            masm.MovMemToReg(X86Reg::RDX, X86Reg::RCX, kShapeOffset);
+                            masm.CmpRegReg(X86Reg::RDX, X86Reg::R10);
+                            masm.Jcc(Condition::NotEqual, miss_tgt);
+                            masm.MovMemToReg(X86Reg::RDX, X86Reg::RCX, kExtraBitsOffset);
+                            if (in_obj) {
+                                JITLabel ex_ok;
+                                masm.TestRegReg(X86Reg::RDX, X86Reg::RDX);
+                                masm.Jcc(Condition::Equal, ex_ok);
+                                masm.AndRegImm32(X86Reg::RDX, 1);
+                                masm.CmpRegImm32(X86Reg::RDX, 1);
+                                masm.Jcc(Condition::NotEqual, miss_tgt);
+                                masm.Bind(ex_ok);
+                            } else {
+                                masm.TestRegReg(X86Reg::RDX, X86Reg::RDX);
+                                masm.Jcc(Condition::Equal, miss_tgt);
+                                masm.MovRegReg(X86Reg::R8, X86Reg::RDX);
+                                masm.AndRegImm32(X86Reg::R8, 1);
+                                masm.TestRegReg(X86Reg::R8, X86Reg::R8);
+                                masm.Jcc(Condition::Equal, miss_tgt);
+                                masm.MovRegImm64(X86Reg::R8, ~1ULL);
+                                masm.AndRegReg(X86Reg::RDX, X86Reg::R8);
+                                masm.MovMemToReg(X86Reg::R11, X86Reg::RDX, static_cast<int32_t>(sizeof(HeapObject)));
+                                masm.AndRegImm32(X86Reg::R11, 0x7FFFFFFF);
+                                masm.CmpRegImm32(X86Reg::R11, static_cast<int32_t>(ool_idx));
+                                masm.Jcc(Condition::BelowOrEqual, miss_tgt);
+                            }
+                            if (can_spec_deopt) {
+                                ce.shape = fb_snap.cached_shape;
+                                ce.fb_slot = fb_ptr;
+                                ce.valid = true;
+                                ce.writable = false;
+                                ce.checked_ool = !in_obj;
+                                ce.checked_ool_len = in_obj ? 0 : (ool_idx + 1);
+                            }
+                        } else {
+                            masm.MovMemToReg(X86Reg::RCX, reg_base, reg_disp(obj_reg));
+                            masm.MovRegImm64(X86Reg::R8, TaggedValue::kPayloadMask);
+                            masm.AndRegReg(X86Reg::RCX, X86Reg::R8);
+                            if (!in_obj) {
+                                masm.MovMemToReg(X86Reg::RDX, X86Reg::RCX, kExtraBitsOffset);
+                                if (!ce.checked_ool) {
+                                    masm.TestRegReg(X86Reg::RDX, X86Reg::RDX);
+                                    masm.Jcc(Condition::Equal, cur_deopt);
+                                    masm.MovRegReg(X86Reg::R8, X86Reg::RDX);
+                                    masm.AndRegImm32(X86Reg::R8, 1);
+                                    masm.TestRegReg(X86Reg::R8, X86Reg::R8);
+                                    masm.Jcc(Condition::Equal, cur_deopt);
+                                }
+                                masm.MovRegImm64(X86Reg::R8, ~1ULL);
+                                masm.AndRegReg(X86Reg::RDX, X86Reg::R8);
+                                if (!ce.checked_ool || ool_idx >= ce.checked_ool_len) {
+                                    masm.MovMemToReg(X86Reg::R11, X86Reg::RDX, static_cast<int32_t>(sizeof(HeapObject)));
+                                    masm.AndRegImm32(X86Reg::R11, 0x7FFFFFFF);
+                                    masm.CmpRegImm32(X86Reg::R11, static_cast<int32_t>(ool_idx));
+                                    masm.Jcc(Condition::BelowOrEqual, cur_deopt);
+                                    ce.checked_ool = true;
+                                    ce.checked_ool_len = ool_idx + 1;
+                                }
+                            }
+                        }
+                        if (in_obj) {
+                            masm.MovMemToReg(X86Reg::RAX, X86Reg::RCX, kInObjOffset + static_cast<int32_t>(slot_idx * 8));
+                        } else {
+                            masm.MovMemToReg(X86Reg::RAX, X86Reg::RDX, static_cast<int32_t>(FixedArray::kHeaderSize + ool_idx * 8));
+                        }
+                        masm.MovRegImm64(X86Reg::RCX, TaggedValue::Empty().RawBits());
+                        masm.CmpRegReg(X86Reg::RAX, X86Reg::RCX);
+                        masm.Jcc(Condition::Equal, miss_tgt);
+                        if (!can_spec_deopt) {
+                            masm.Jmp(spec_done);
+                            masm.Bind(spec_miss);
+                            masm.MovRegImm64(kJITArg0Reg, kSelfBytecodeAddr);
+                            masm.MovMemToReg(kJITArg1Reg, reg_base, reg_disp(obj_reg));
+                            masm.MovRegImm32(kJITArg2Reg, packed);
+                            {
+                                bool saved_xmm = emit_cold_save_xmm();
+                                if (!saved_xmm) masm.SubRspImm32(40);
+                                masm.MovRegImm64(X86Reg::R10, reinterpret_cast<uint64_t>(&Aether_JIT_LdaNamed));
+                                masm.CallReg(X86Reg::R10);
+                                if (saved_xmm) emit_cold_restore_xmm(true);
+                                else masm.AddRspImm32(40);
+                            }
+                            masm.MovRegImm64(X86Reg::RCX, TaggedValue::Empty().RawBits());
+                            masm.CmpRegReg(X86Reg::RAX, X86Reg::RCX);
+                            masm.Jcc(Condition::Equal, cur_deopt);
+                            masm.Bind(spec_done);
+                        }
+                        break;
+                    }
+                }
+                if (!is_length_key) {
+                    clear_bb_obj();
                 }
 
                 // Inline monomorphic own-slot IC fast path (zero C++ call for hot property reads!)
@@ -1071,7 +1236,147 @@ static std::unique_ptr<ExecutableMemory> CompileBaselineImpl(const BytecodeArray
 
                 // Inline monomorphic in-object StaNamed IC (young, extensible, non-frozen JSObject -> zero C++ call, zero write barrier!)
                 flush_reg_xmm(obj_reg);
+                const bool acc_known_non_heap = acc_in_xmm0;
                 materialize_acc();
+                const FeedbackSlot fb_store_snap = *fb_ptr;
+                constexpr bool can_store_spec_deopt = false;
+                if (fb_store_snap.state == FeedbackSlot::State::Monomorphic &&
+                    fb_store_snap.cached_shape != nullptr && fb_store_snap.target_shape == nullptr &&
+                    fb_store_snap.cached_slot < 64) {
+                    const uint64_t expected_shape = reinterpret_cast<uint64_t>(fb_store_snap.cached_shape);
+                    const bool in_obj = fb_store_snap.cached_in_object;
+                    const uint32_t slot_idx = fb_store_snap.cached_slot;
+                    const uint32_t ool_idx = in_obj ? 0 : (slot_idx - Shape::kDefaultInObjectProperties);
+                    BBObjCacheEntry& ce = bb_obj[obj_reg];
+                    const bool bb_hit = false;
+                    if (in_obj || slot_idx >= Shape::kDefaultInObjectProperties) {
+                        JITLabel s_miss, s_done, s_deopt_save_acc;
+                        JITLabel& miss_tgt = s_miss;
+                        if (!bb_hit) {
+                            masm.MovMemToReg(X86Reg::RCX, reg_base, reg_disp(obj_reg));
+                            masm.MovRegReg(X86Reg::R8, X86Reg::RCX);
+                            masm.ShrRegImm8(X86Reg::R8, 48);
+                            masm.CmpRegImm32(X86Reg::R8, 0x7FFA);
+                            masm.Jcc(Condition::NotEqual, miss_tgt);
+                            masm.MovRegImm64(X86Reg::R8, TaggedValue::kPayloadMask);
+                            masm.AndRegReg(X86Reg::RCX, X86Reg::R8);
+                            masm.MovzxByteMemToReg(X86Reg::R8, X86Reg::RCX, kTypeOffset);
+                            masm.CmpRegImm32(X86Reg::R8, static_cast<int32_t>(HeapObjectType::JSObject));
+                            masm.Jcc(Condition::NotEqual, miss_tgt);
+                            masm.MovMemToReg(X86Reg::R8, X86Reg::RCX, kGCMetaOffset);
+                            constexpr uint32_t kFrozExtMask = HeapObject::kFrozenBit | HeapObject::kExtensibleBit;
+                            masm.AndRegImm32(X86Reg::R8, kFrozExtMask);
+                            masm.CmpRegImm32(X86Reg::R8, static_cast<int32_t>(HeapObject::kExtensibleBit));
+                            masm.Jcc(Condition::NotEqual, miss_tgt);
+                            masm.MovRegImm64(X86Reg::R9, reinterpret_cast<uint64_t>(fb_ptr));
+                            masm.MovMemToReg(X86Reg::R8, X86Reg::R9, kFbShapeOff);
+                            masm.MovRegImm64(X86Reg::R10, expected_shape);
+                            masm.CmpRegReg(X86Reg::R8, X86Reg::R10);
+                            masm.Jcc(Condition::NotEqual, miss_tgt);
+                            masm.MovMemToReg(X86Reg::RDX, X86Reg::RCX, kShapeOffset);
+                            masm.CmpRegReg(X86Reg::RDX, X86Reg::R10);
+                            masm.Jcc(Condition::NotEqual, miss_tgt);
+                            if constexpr (can_store_spec_deopt) {
+                                ce.shape = fb_store_snap.cached_shape;
+                                ce.fb_slot = fb_ptr;
+                                ce.valid = true;
+                                ce.writable = true;
+                                ce.checked_ool = false;
+                                ce.checked_ool_len = 0;
+                            }
+                        } else {
+                            masm.MovMemToReg(X86Reg::RCX, reg_base, reg_disp(obj_reg));
+                            masm.MovRegImm64(X86Reg::R8, TaggedValue::kPayloadMask);
+                            masm.AndRegReg(X86Reg::RCX, X86Reg::R8);
+                            if (!ce.writable) {
+                                masm.MovMemToReg(X86Reg::R8, X86Reg::RCX, kGCMetaOffset);
+                                constexpr uint32_t kFrozExtMask = HeapObject::kFrozenBit | HeapObject::kExtensibleBit;
+                                masm.AndRegImm32(X86Reg::R8, kFrozExtMask);
+                                masm.CmpRegImm32(X86Reg::R8, static_cast<int32_t>(HeapObject::kExtensibleBit));
+                                masm.Jcc(Condition::NotEqual, miss_tgt);
+                                ce.writable = true;
+                            }
+                        }
+                        if (!acc_known_non_heap) {
+                            masm.MovMemToReg(X86Reg::R8, X86Reg::RCX, kGCMetaOffset);
+                            masm.AndRegImm32(X86Reg::R8, static_cast<uint32_t>(HeapObject::kOldGenBit));
+                            JITLabel wb_ok;
+                            masm.TestRegReg(X86Reg::R8, X86Reg::R8);
+                            masm.Jcc(Condition::Equal, wb_ok);
+                            masm.MovRegReg(X86Reg::R8, X86Reg::RAX);
+                            masm.ShrRegImm8(X86Reg::R8, 48);
+                            masm.CmpRegImm32(X86Reg::R8, 0x7FFA);
+                            masm.Jcc(Condition::Equal, miss_tgt);
+                            masm.Bind(wb_ok);
+                        }
+                        if (in_obj) {
+                            masm.MovMemToReg(X86Reg::R8, X86Reg::RCX, kExtraBitsOffset);
+                            JITLabel ex_ok;
+                            masm.TestRegReg(X86Reg::R8, X86Reg::R8);
+                            masm.Jcc(Condition::Equal, ex_ok);
+                            masm.AndRegImm32(X86Reg::R8, 1);
+                            masm.CmpRegImm32(X86Reg::R8, 1);
+                            masm.Jcc(Condition::NotEqual, miss_tgt);
+                            masm.Bind(ex_ok);
+                            masm.MovRegToMem(X86Reg::RCX, kInObjOffset + static_cast<int32_t>(slot_idx * 8), X86Reg::RAX);
+                        } else {
+                            masm.MovMemToReg(X86Reg::RDX, X86Reg::RCX, kExtraBitsOffset);
+                            if (!bb_hit || !ce.checked_ool) {
+                                masm.TestRegReg(X86Reg::RDX, X86Reg::RDX);
+                                masm.Jcc(Condition::Equal, miss_tgt);
+                                masm.MovRegReg(X86Reg::R8, X86Reg::RDX);
+                                masm.AndRegImm32(X86Reg::R8, 1);
+                                masm.TestRegReg(X86Reg::R8, X86Reg::R8);
+                                masm.Jcc(Condition::Equal, miss_tgt);
+                            }
+                            masm.MovRegImm64(X86Reg::R8, ~1ULL);
+                            masm.AndRegReg(X86Reg::RDX, X86Reg::R8);
+                            if (!bb_hit || !ce.checked_ool || ool_idx >= ce.checked_ool_len) {
+                                masm.MovMemToReg(X86Reg::R11, X86Reg::RDX, static_cast<int32_t>(sizeof(HeapObject)));
+                                masm.AndRegImm32(X86Reg::R11, 0x7FFFFFFF);
+                                masm.CmpRegImm32(X86Reg::R11, static_cast<int32_t>(ool_idx));
+                                masm.Jcc(Condition::BelowOrEqual, miss_tgt);
+                                if (can_store_spec_deopt) {
+                                    ce.checked_ool = true;
+                                    ce.checked_ool_len = ool_idx + 1;
+                                }
+                            }
+                            masm.MovRegToMem(X86Reg::RDX, static_cast<int32_t>(FixedArray::kHeaderSize + ool_idx * 8), X86Reg::RAX);
+                        }
+                        if constexpr (!can_store_spec_deopt) {
+                            masm.Jmp(s_done);
+                            masm.Bind(s_miss);
+                            if (is_osr) masm.MovRegToMem(X86Reg::R15, 0, X86Reg::RAX);
+                            masm.MovRegReg(kJITArg3Reg, X86Reg::RAX);
+                            masm.MovRegImm64(kJITArg0Reg, kSelfBytecodeAddr);
+                            masm.MovMemToReg(kJITArg1Reg, reg_base, reg_disp(obj_reg));
+                            masm.MovRegImm32(kJITArg2Reg, packed);
+                            {
+                                bool saved_xmm = emit_cold_save_xmm();
+                                if (!saved_xmm) masm.SubRspImm32(40);
+                                masm.MovRegImm64(X86Reg::R10, reinterpret_cast<uint64_t>(&Aether_JIT_StaNamed));
+                                masm.CallReg(X86Reg::R10);
+                                if (saved_xmm) emit_cold_restore_xmm(true);
+                                else masm.AddRspImm32(40);
+                            }
+                            masm.TestRegReg(X86Reg::RAX, X86Reg::RAX);
+                            masm.Jcc(Condition::Equal, cur_deopt);
+                            masm.Bind(s_done);
+                        } else {
+                            masm.Jmp(s_done);
+                            masm.Bind(s_deopt_save_acc);
+                            if (is_osr) masm.MovRegToMem(X86Reg::R15, 0, X86Reg::RAX);
+                            masm.Jmp(cur_deopt);
+                            masm.Bind(s_done);
+                        }
+                        has_side_effect_in_fn = true;
+                        break;
+                    }
+                }
+                if (fb_store_snap.target_shape != nullptr || fb_store_snap.state != FeedbackSlot::State::Monomorphic) {
+                    clear_bb_obj();
+                }
+                has_side_effect_in_fn = true;
                 JITLabel slow_store, store_done;
                 masm.MovMemToReg(X86Reg::RCX, reg_base, reg_disp(obj_reg));
                 masm.MovRegReg(X86Reg::R8, X86Reg::RCX);
@@ -1621,6 +1926,8 @@ static std::unique_ptr<ExecutableMemory> CompileBaselineImpl(const BytecodeArray
                     }
                 }
                 flush_all_xmm();
+                clear_bb_obj();
+                has_side_effect_in_fn = true;
                 JITLabel cm_done;
                 if (arg_count == 1) {
                     if (const uint64_t* sqrt_slot = Aether_JIT_GetMathSqrtSlot()) {
