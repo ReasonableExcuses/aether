@@ -262,7 +262,7 @@ extern "C" uint64_t Aether_JIT_Construct(uint64_t ctor_raw, const uint64_t* args
     if (!ctor_bc || ctor_fn->IsArrow() || ctor_fn->IsAsync() || ctor_fn->IsGenerator() || ctor_fn->HasInstanceFields()) {
         return TaggedValue::Empty().RawBits();
     }
-    if (count > 8) return TaggedValue::Empty().RawBits();
+    if (count > 16) return TaggedValue::Empty().RawBits();
     JSObject* proto = ctor_fn->GetOrCreateConstructorPrototype();
     JSObject* target_proto = proto;
     if (!target_proto) {

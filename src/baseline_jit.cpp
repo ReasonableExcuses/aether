@@ -310,10 +310,10 @@ bool BaselineJIT::CanCompileLoopOSR(const BytecodeArray& bytecode, size_t start_
                 pc += 4; break;
             case Opcode::Call:
             case Opcode::Construct:
-                if (pc + 5 > end_pc || code[pc + 2] > 8) return false;
+                if (pc + 5 > end_pc || code[pc + 2] > 16) return false;
                 pc += 5; break;
             case Opcode::CallMethod:
-                if (pc + 6 > end_pc || code[pc + 3] > 8) return false;
+                if (pc + 6 > end_pc || code[pc + 3] > 16) return false;
                 pc += 6; break;
             case Opcode::Star: case Opcode::Ldar:
             case Opcode::ShiftLeftSmi: case Opcode::ShiftRightSmi: case Opcode::ShiftRightUnsignedSmi:
