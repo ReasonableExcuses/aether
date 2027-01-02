@@ -130,12 +130,7 @@ public:
 
     TypeFeedbackVector& GetFeedbackVector() noexcept { return feedback_; }
 
-    Shape* GetRootShape() {
-        if (!root_shape_) {
-            root_shape_ = std::make_unique<Shape>(0, nullptr, "", TaggedValue::Null());
-        }
-        return root_shape_.get();
-    }
+    Shape* GetRootShape();
 
     bool HasPendingException() const noexcept { return has_pending_exception_; }
     TaggedValue PendingException() const noexcept { return pending_exception_; }

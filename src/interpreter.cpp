@@ -114,6 +114,18 @@ extern "C" uint64_t Aether_JIT_CurrentThis() {
     return g_jit_current_this;
 }
 
+Shape* Interpreter::GetRootShape() {
+    if (Realm* realm = Realm::Current()) {
+        if (Shape* rs = realm->GetRootShape()) {
+            return rs;
+        }
+    }
+    if (!root_shape_) {
+        root_shape_ = std::make_unique<Shape>(0, nullptr, "", TaggedValue::Null());
+    }
+    return root_shape_.get();
+}
+
 extern "C" uint64_t Aether_JIT_TryPromoteTier2(const BytecodeArray* bc) {
     if (!bc || Options::Get().interpreter_only || Options::Get().always_baseline) return 0;
     if (bc->GetTier2SharedCode()) return 1;
