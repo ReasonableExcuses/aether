@@ -134,6 +134,12 @@ extern "C" uint64_t Aether_JIT_LdaCurrentContextSlot(uint32_t slot) {
     return g_jit_current_env->GetSlot(slot).RawBits();
 }
 
+extern "C" uint64_t Aether_JIT_StaCurrentContextSlot(uint32_t slot, uint64_t val_raw) {
+    if (!g_jit_current_env || slot >= g_jit_current_env->SlotCount()) return 0;
+    g_jit_current_env->SetSlot(slot, TaggedValue(val_raw));
+    return 1;
+}
+
 extern "C" uint64_t Aether_JIT_LdaContextSlot(uint32_t depth, uint32_t slot) {
     LexicalEnvironment* env = g_jit_current_env;
     while (env && depth > 0) {

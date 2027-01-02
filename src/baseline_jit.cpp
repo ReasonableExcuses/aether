@@ -21,6 +21,7 @@ extern "C" const uint64_t* Aether_JIT_GetMathSqrtSlot();
 extern "C" const uint64_t* Aether_JIT_GetArrayPushSlot();
 extern "C" void* Aether_JIT_GetFastAllocState();
 extern "C" uint64_t Aether_JIT_LdaCurrentContextSlot(uint32_t slot);
+extern "C" uint64_t Aether_JIT_StaCurrentContextSlot(uint32_t slot, uint64_t val_raw);
 extern "C" uint64_t Aether_JIT_LdaContextSlot(uint32_t depth, uint32_t slot);
 extern "C" uint64_t Aether_JIT_CreateObject();
 extern "C" uint64_t Aether_JIT_CreateEmptyArray();
@@ -176,6 +177,7 @@ bool BaselineJIT::CanCompile(const BytecodeArray& bytecode) {
             case Opcode::LdaConstant:
             case Opcode::LdaGlobal:
             case Opcode::LdaCurrentContextSlot:
+            case Opcode::StaCurrentContextSlot:
                 pc += 2;
                 break;
             case Opcode::LdaContextSlot:
@@ -295,7 +297,7 @@ bool BaselineJIT::CanCompileLoopOSR(const BytecodeArray& bytecode, size_t start_
                 break;
             case Opcode::LdaSmi: case Opcode::BitwiseAndSmi: case Opcode::BitwiseOrSmi: case Opcode::BitwiseXorSmi:
                 pc += 4; break;
-            case Opcode::LdaConstant: case Opcode::LdaGlobal: case Opcode::LdaCurrentContextSlot: case Opcode::Mov:
+            case Opcode::LdaConstant: case Opcode::LdaGlobal: case Opcode::LdaCurrentContextSlot: case Opcode::StaCurrentContextSlot: case Opcode::Mov:
                 pc += 2; break;
             case Opcode::LdaContextSlot:
                 pc += 3; break;
@@ -397,6 +399,7 @@ static std::unique_ptr<ExecutableMemory> CompileBaselineImpl(const BytecodeArray
             Opcode sop = static_cast<Opcode>(scan_code[s++]);
             switch (sop) {
                 case Opcode::LdaCurrentContextSlot:
+                case Opcode::StaCurrentContextSlot:
                     uses_cur_ctx_slot = true;
                     s += 2; break;
                 case Opcode::LdaThis:
@@ -552,7 +555,7 @@ static std::unique_ptr<ExecutableMemory> CompileBaselineImpl(const BytecodeArray
                     break;
                 case Opcode::LdaSmi: case Opcode::BitwiseAndSmi: case Opcode::BitwiseOrSmi: case Opcode::BitwiseXorSmi:
                     scan += 4; break;
-                case Opcode::LdaConstant: case Opcode::LdaGlobal: case Opcode::LdaCurrentContextSlot: case Opcode::Mov:
+                case Opcode::LdaConstant: case Opcode::LdaGlobal: case Opcode::LdaCurrentContextSlot: case Opcode::StaCurrentContextSlot: case Opcode::Mov:
                     scan += 2; break;
                 case Opcode::LdaContextSlot:
                     scan += 3; break;
@@ -620,7 +623,7 @@ static std::unique_ptr<ExecutableMemory> CompileBaselineImpl(const BytecodeArray
         Opcode op = static_cast<Opcode>(code[pc++]);
         JITLabel* cur_deopt_ptr = &deopt_bailout_label;
         if (is_osr) {
-            osr_deopt_stubs.push_back({op_pc, JITLabel{}, op == Opcode::StaNamed || op == Opcode::StaKeyed});
+            osr_deopt_stubs.push_back({op_pc, JITLabel{}, op == Opcode::StaNamed || op == Opcode::StaKeyed || op == Opcode::StaCurrentContextSlot});
             cur_deopt_ptr = &osr_deopt_stubs.back().label;
         }
         JITLabel& cur_deopt = *cur_deopt_ptr;
@@ -877,6 +880,7 @@ static std::unique_ptr<ExecutableMemory> CompileBaselineImpl(const BytecodeArray
                 masm.AndRegReg(X86Reg::RDX, X86Reg::R8); // RDX = FixedArray*
                 // Check ool_idx < ool->Length()
                 masm.MovMemToReg(X86Reg::R8, X86Reg::R9, kFbSlotOff);
+                masm.MovRegReg32(X86Reg::R8, X86Reg::R8); // zero-extend uint32 cached_slot (adjacent bool cached_in_object!)
                 masm.SubRegImm32(X86Reg::R8, static_cast<int32_t>(Shape::kDefaultInObjectProperties));
                 masm.CmpRegImm32(X86Reg::R8, 0);
                 masm.Jcc(Condition::Less, slow_load);
@@ -1643,6 +1647,55 @@ static std::unique_ptr<ExecutableMemory> CompileBaselineImpl(const BytecodeArray
                 masm.MovRegImm64(X86Reg::RCX, TaggedValue::Empty().RawBits());
                 masm.CmpRegReg(X86Reg::RAX, X86Reg::RCX);
                 masm.Jcc(Condition::Equal, cur_deopt);
+                break;
+            }
+            case Opcode::StaCurrentContextSlot: {
+                uint16_t slot = code[pc] | (code[pc + 1] << 8);
+                pc += 2;
+                JITLabel slow_sctx, sctx_done;
+                // Preserve value (RAX) in slow path if needed; inline store for young env OR non-HeapObject value.
+                if (inline_cur_ctx_env) {
+                    masm.TestRegReg(X86Reg::R13, X86Reg::R13);
+                    masm.Jcc(Condition::Equal, slow_sctx);
+                    masm.MovRegReg(X86Reg::R10, X86Reg::R13);
+                } else {
+                    masm.MovRegImm64(X86Reg::R10, reinterpret_cast<uint64_t>(Aether_JIT_CurrentEnvPtr()));
+                    masm.MovMemToReg(X86Reg::R10, X86Reg::R10, 0);
+                    masm.TestRegReg(X86Reg::R10, X86Reg::R10);
+                    masm.Jcc(Condition::Equal, slow_sctx);
+                }
+                // Check write barrier: if env is old AND val is HeapObject, call C++ SetSlot
+                masm.MovMemToReg(X86Reg::R8, X86Reg::R10, kGCMetaOffset);
+                masm.AndRegImm32(X86Reg::R8, static_cast<uint32_t>(HeapObject::kOldGenBit));
+                JITLabel sctx_wb_ok;
+                masm.TestRegReg(X86Reg::R8, X86Reg::R8);
+                masm.Jcc(Condition::Equal, sctx_wb_ok);
+                masm.MovRegReg(X86Reg::R8, X86Reg::RAX);
+                masm.ShrRegImm8(X86Reg::R8, 48);
+                masm.CmpRegImm32(X86Reg::R8, 0x7FFA);
+                masm.Jcc(Condition::Equal, slow_sctx);
+                masm.Bind(sctx_wb_ok);
+                masm.MovMemToReg(X86Reg::RCX, X86Reg::R10, kEnvSlotsOffset);
+                masm.TestRegReg(X86Reg::RCX, X86Reg::RCX);
+                masm.Jcc(Condition::Equal, slow_sctx);
+                masm.MovMemToReg(X86Reg::R8, X86Reg::RCX, static_cast<int32_t>(sizeof(HeapObject)));
+                masm.AndRegImm32(X86Reg::R8, 0x7FFFFFFF);
+                masm.CmpRegImm32(X86Reg::R8, static_cast<int32_t>(slot));
+                masm.Jcc(Condition::BelowOrEqual, slow_sctx);
+                masm.MovRegToMem(X86Reg::RCX, static_cast<int32_t>(FixedArray::kHeaderSize + slot * 8), X86Reg::RAX);
+                masm.Jmp(sctx_done);
+                masm.Bind(slow_sctx);
+                masm.MovRegReg(X86Reg::RBX, X86Reg::RAX);
+                masm.MovRegImm32(kJITArg0Reg, static_cast<uint32_t>(slot));
+                masm.MovRegReg(kJITArg1Reg, X86Reg::RAX);
+                masm.SubRspImm32(40);
+                masm.MovRegImm64(X86Reg::R10, reinterpret_cast<uint64_t>(&Aether_JIT_StaCurrentContextSlot));
+                masm.CallReg(X86Reg::R10);
+                masm.AddRspImm32(40);
+                masm.TestRegReg(X86Reg::RAX, X86Reg::RAX);
+                masm.Jcc(Condition::Equal, cur_deopt);
+                masm.MovRegReg(X86Reg::RAX, X86Reg::RBX);
+                masm.Bind(sctx_done);
                 break;
             }
             case Opcode::LdaContextSlot: {
