@@ -453,8 +453,83 @@ JSString* JSString::Concat(JSString* left, JSString* right) {
         return res;
     }
 
-    // FlattenToLatin1 / FlattenToUtf16 are iterative, so a deeper cons threshold avoids
-    // quadratic repeated flattening on loops like `s += "x"` while staying within uint8_t depth.
+    // Immutable binary-carry rope rebalancing: when a left-deep append chain reaches
+    // kConsRebalanceDepth, flatten ONLY the small recent tail (<= 512 chars) into a flat
+    // chunk and pair equal-or-smaller chunks on the left spine. This keeps linear append
+    // loops (`s += "x"`) strictly O(N) with O(log N) depth and zero full-string flattening.
+    constexpr uint8_t kConsRebalanceDepth = 240;
+    if (left->depth_ >= kConsRebalanceDepth && left->IsCons() && left->IsLatin1() && right->IsLatin1()) {
+        constexpr uint32_t kMaxTailBytes = 512;
+        JSString* tail_parts[256];
+        uint32_t part_count = 0;
+        uint32_t tail_len = 0;
+        bool can_merge = (right->length_ <= kMaxTailBytes && right->depth_ < 16);
+        JSString* cur = left;
+        if (can_merge) {
+            const uint32_t max_left_tail = kMaxTailBytes - right->length_;
+            while (cur && cur->IsCons() && part_count < 256 && cur->right_) {
+                uint32_t rlen = cur->right_->length_;
+                if (rlen > max_left_tail - tail_len || cur->right_->depth_ >= 16 || !cur->right_->IsLatin1()) {
+                    break;
+                }
+                tail_parts[part_count++] = cur->right_;
+                tail_len += rlen;
+                cur = cur->left_;
+            }
+            if (part_count > 0) {
+                uint8_t tail_buf[kMaxTailBytes + 1];
+                uint8_t* dst = tail_buf;
+                for (uint32_t i = part_count; i > 0; --i) {
+                    JSString* p = tail_parts[i - 1];
+                    p->FlattenToLatin1(dst);
+                    dst += p->length_;
+                }
+                right->FlattenToLatin1(dst);
+                const uint32_t flat_len = tail_len + right->length_;
+                tail_buf[flat_len] = '\0';
+
+                IsolateHeap* heap = IsolateHeap::HeapForObject(left);
+                if (!heap) heap = IsolateHeap::Current();
+                if (!heap) heap = &IsolateHeap::RuntimeFallbackHeap();
+                HandleScope scope(*heap);
+                auto h_cur = cur ? scope.CreateHandle(cur) : Handle<JSString>();
+
+                ByteArray* ba = AllocateRuntimeByteArrayFor(nullptr, flat_len + 1);
+                std::memcpy(ba->data(), tail_buf, flat_len + 1);
+                auto h_ba = scope.CreateHandle(ba);
+                JSString* acc = AllocateRuntime<JSString>("");
+                acc->length_ = flat_len;
+                acc->kind_ = StringKind::FlatLatin1;
+                acc->str_flags_ = kFlagIsLatin1;
+                acc->payload_ = h_ba.Get();
+                acc->hash_ = 0;
+                acc->depth_ = 0;
+                auto h_acc = scope.CreateHandle(acc);
+
+                int steps = 0;
+                while (h_cur.Get() && h_cur.Get()->IsCons() && steps < 64) {
+                    JSString* c = h_cur.Get();
+                    if (!c->right_ || c->right_->length_ > h_acc.Get()->length_ ||
+                        c->right_->depth_ >= kConsRebalanceDepth || h_acc.Get()->depth_ >= kConsRebalanceDepth) {
+                        break;
+                    }
+                    auto h_cl = scope.CreateHandle(c->left_);
+                    auto h_cr = scope.CreateHandle(c->right_);
+                    JSString* merged = AllocateRuntime<JSString>(h_cr.Get(), h_acc.Get());
+                    h_acc = scope.CreateHandle(merged);
+                    h_cur = h_cl;
+                    ++steps;
+                }
+                if (h_cur.Get() && h_cur.Get()->length_ > 0) {
+                    if (h_cur.Get()->depth_ >= 248) h_cur.Get()->EnsureFlat();
+                    if (h_acc.Get()->depth_ >= 248) h_acc.Get()->EnsureFlat();
+                    return AllocateRuntime<JSString>(h_cur.Get(), h_acc.Get());
+                }
+                return h_acc.Get();
+            }
+        }
+    }
+
     constexpr uint8_t kConsFlattenDepth = 250;
     if (left->depth_ >= kConsFlattenDepth) {
         left->EnsureFlat();

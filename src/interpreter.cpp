@@ -339,6 +339,9 @@ extern "C" uint64_t Aether_JIT_AddString(uint64_t lhs_raw, uint64_t rhs_raw) {
                 }
                 if (Realm* realm = Realm::Current()) {
                     h->RefillFastAlloc(realm->GetRootShape(), realm->GetObjectPrototype(), realm->GetArrayPrototype());
+                    if (JSString* cons = h->TryFastAllocJSStringCons(s1, s2)) {
+                        return TaggedValue::FromHeapObject(cons).RawBits();
+                    }
                 }
             }
         }
@@ -372,6 +375,9 @@ extern "C" uint64_t Aether_JIT_AddString(uint64_t lhs_raw, uint64_t rhs_raw) {
                         }
                         if (Realm* realm = Realm::Current()) {
                             h->RefillFastAlloc(realm->GetRootShape(), realm->GetObjectPrototype(), realm->GetArrayPrototype());
+                            if (JSString* fast_s = h->TryFastAllocJSStringAscii(out_buf, total_len)) {
+                                return TaggedValue::FromHeapObject(fast_s).RawBits();
+                            }
                         }
                     }
                     return TaggedValue::FromHeapObject(AllocateRuntime<JSString>(std::string_view(out_buf, total_len))).RawBits();

@@ -544,7 +544,7 @@ JSString* IsolateHeap::TryFastAllocJSStringAscii(const char* ascii, uint32_t len
 }
 
 JSString* IsolateHeap::TryFastAllocJSStringCons(JSString* left, JSString* right) noexcept {
-    if (AETHER_UNLIKELY(!left || !right || left->ConsDepth() >= 250 || right->ConsDepth() >= 250 ||
+    if (AETHER_UNLIKELY(!left || !right || left->ConsDepth() >= 240 || right->ConsDepth() >= 240 ||
                         Options::Get().gc_stress > 0 || Options::Get().gc_verify)) {
         return nullptr;
     }
