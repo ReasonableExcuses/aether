@@ -728,6 +728,7 @@ static std::unique_ptr<ExecutableMemory> CompileBaselineImpl(const BytecodeArray
             case Opcode::LdaNamed:
             case Opcode::StaNamed:
             case Opcode::LdaKeyed:
+            case Opcode::StaKeyed:
             case Opcode::LdaGlobal:
             case Opcode::CallMethod:
                 return true;
@@ -1745,16 +1746,106 @@ static std::unique_ptr<ExecutableMemory> CompileBaselineImpl(const BytecodeArray
                 uint8_t obj_reg = code[pc++];
                 uint8_t key_reg = code[pc++];
                 pc += 2; // slot
-                if (is_osr) masm.MovRegToMem(X86Reg::R15, 0, X86Reg::RAX);
-                masm.MovRegReg(kJITArg2Reg, X86Reg::RAX);
+                flush_reg_xmm(obj_reg);
+                flush_reg_xmm(key_reg);
+                const bool val_in_xmm0 = acc_in_xmm0;
+                // Fast path: non-frozen, extra-data-free JSArray[Smi] direct overwrite (no sparse holes).
+                JITLabel slow_sk, sk_done;
+                masm.MovMemToReg(X86Reg::RCX, reg_base, reg_disp(obj_reg));
+                masm.MovRegReg(X86Reg::R8, X86Reg::RCX);
+                masm.ShrRegImm8(X86Reg::R8, 48);
+                masm.CmpRegImm32(X86Reg::R8, 0x7FFA);
+                masm.Jcc(Condition::NotEqual, slow_sk);
+                masm.MovRegImm64(X86Reg::R8, TaggedValue::kPayloadMask);
+                masm.AndRegReg(X86Reg::RCX, X86Reg::R8); // RCX = HeapObject*
+                masm.MovzxByteMemToReg(X86Reg::R8, X86Reg::RCX, kTypeOffset);
+                masm.CmpRegImm32(X86Reg::R8, static_cast<int32_t>(HeapObjectType::JSArray));
+                masm.Jcc(Condition::NotEqual, slow_sk);
+                // Require !IsFrozen()
+                masm.MovMemToReg(X86Reg::R8, X86Reg::RCX, kGCMetaOffset);
+                masm.AndRegImm32(X86Reg::R8, static_cast<uint32_t>(HeapObject::kFrozenBit));
+                masm.TestRegReg(X86Reg::R8, X86Reg::R8);
+                masm.Jcc(Condition::NotEqual, slow_sk);
+                // Require !GetExtraData() (extra_bits_ == 0 || (extra_bits_ & 1) != 0)
+                masm.MovMemToReg(X86Reg::R8, X86Reg::RCX, kExtraBitsOffset);
+                {
+                    JITLabel ex_ok;
+                    masm.TestRegReg(X86Reg::R8, X86Reg::R8);
+                    masm.Jcc(Condition::Equal, ex_ok);
+                    masm.AndRegImm32(X86Reg::R8, 1);
+                    masm.CmpRegImm32(X86Reg::R8, 1);
+                    masm.Jcc(Condition::NotEqual, slow_sk);
+                    masm.Bind(ex_ok);
+                }
+                // Require non-negative Smi index
+                masm.MovMemToReg(X86Reg::RDX, reg_base, reg_disp(key_reg));
+                masm.TestSmiAndBranchIfNot(X86Reg::RDX, slow_sk);
+                masm.Movsxd(X86Reg::RDX, X86Reg::RDX);
+                masm.CmpRegImm32(X86Reg::RDX, 0);
+                masm.Jcc(Condition::Less, slow_sk);
+                // Load FixedArray* elements_ and bounds check
+                masm.MovMemToReg(X86Reg::RCX, X86Reg::RCX, kArrElemsOffset);
+                masm.TestRegReg(X86Reg::RCX, X86Reg::RCX);
+                masm.Jcc(Condition::Equal, slow_sk);
+                masm.MovMemToReg(X86Reg::R8, X86Reg::RCX, static_cast<int32_t>(sizeof(HeapObject))); // uint32 length_
+                masm.AndRegImm32(X86Reg::R8, 0x7FFFFFFF);
+                masm.CmpRegReg32(X86Reg::RDX, X86Reg::R8);
+                masm.Jcc(Condition::AboveOrEqual, slow_sk);
+                // Write barrier: if !val_in_xmm0 and elems is old and val is HeapObject, take slow path.
+                if (!val_in_xmm0) {
+                    JITLabel wb_ok;
+                    masm.MovMemToReg(X86Reg::R8, X86Reg::RCX, kGCMetaOffset);
+                    masm.AndRegImm32(X86Reg::R8, static_cast<uint32_t>(HeapObject::kOldGenBit));
+                    masm.TestRegReg(X86Reg::R8, X86Reg::R8);
+                    masm.Jcc(Condition::Equal, wb_ok);
+                    masm.MovRegReg(X86Reg::R8, X86Reg::RAX);
+                    masm.ShrRegImm8(X86Reg::R8, 48);
+                    masm.CmpRegImm32(X86Reg::R8, 0x7FFA);
+                    masm.Jcc(Condition::Equal, slow_sk);
+                    masm.Bind(wb_ok);
+                }
+                // Compute element slot address and skip sparse holes (Empty)
+                masm.ShlRegImm8(X86Reg::RDX, 3);
+                masm.AddRegReg(X86Reg::RCX, X86Reg::RDX);
+                masm.MovMemToReg(X86Reg::R8, X86Reg::RCX, static_cast<int32_t>(FixedArray::kHeaderSize));
+                masm.MovRegImm64(X86Reg::R9, TaggedValue::Empty().RawBits());
+                masm.CmpRegReg(X86Reg::R8, X86Reg::R9);
+                masm.Jcc(Condition::Equal, slow_sk);
+                if (val_in_xmm0) {
+                    masm.MovsdXmmToMem(X86Reg::RCX, static_cast<int32_t>(FixedArray::kHeaderSize), 0);
+                } else {
+                    masm.MovRegToMem(X86Reg::RCX, static_cast<int32_t>(FixedArray::kHeaderSize), X86Reg::RAX);
+                }
+                masm.Jmp(sk_done);
+
+                masm.Bind(slow_sk);
+                if (val_in_xmm0) {
+                    masm.MovsdXmmToMem(X86Reg::RBP, kCallTempOffset, 0);
+                    masm.MovMemToReg(kJITArg2Reg, X86Reg::RBP, kCallTempOffset);
+                } else {
+                    masm.MovRegToMem(X86Reg::RBP, kCallTempOffset, X86Reg::RAX);
+                    if (is_osr) masm.MovRegToMem(X86Reg::R15, 0, X86Reg::RAX);
+                    masm.MovRegReg(kJITArg2Reg, X86Reg::RAX);
+                }
                 masm.MovMemToReg(kJITArg0Reg, reg_base, reg_disp(obj_reg));
                 masm.MovMemToReg(kJITArg1Reg, reg_base, reg_disp(key_reg));
-                masm.SubRspImm32(40);
-                masm.MovRegImm64(X86Reg::R10, reinterpret_cast<uint64_t>(&Aether_JIT_StaKeyed));
-                masm.CallReg(X86Reg::R10);
-                masm.AddRspImm32(40);
+                {
+                    bool saved_xmm = emit_cold_save_xmm();
+                    if (!saved_xmm) masm.SubRspImm32(40);
+                    masm.MovRegImm64(X86Reg::R10, reinterpret_cast<uint64_t>(&Aether_JIT_StaKeyed));
+                    masm.CallReg(X86Reg::R10);
+                    if (saved_xmm) emit_cold_restore_xmm(true);
+                    else masm.AddRspImm32(40);
+                }
+                if (val_in_xmm0) {
+                    masm.MovsdMemToXmm(0, X86Reg::RBP, kCallTempOffset);
+                }
                 masm.TestRegReg(X86Reg::RAX, X86Reg::RAX);
                 masm.Jcc(Condition::Equal, cur_deopt);
+                if (!val_in_xmm0) {
+                    masm.MovMemToReg(X86Reg::RAX, X86Reg::RBP, kCallTempOffset);
+                }
+                masm.Bind(sk_done);
                 break;
             }
             case Opcode::Construct: {
