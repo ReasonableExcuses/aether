@@ -1563,6 +1563,31 @@ public:
         const auto* p = reinterpret_cast<const FunctionData*>(storage);
         return static_cast<int32_t>(reinterpret_cast<const char*>(&p->bytecode) - storage);
     }
+    static int32_t FunctionDataCtorPrototypeOffset() noexcept {
+        alignas(FunctionData) char storage[sizeof(FunctionData)]{};
+        const auto* p = reinterpret_cast<const FunctionData*>(storage);
+        return static_cast<int32_t>(reinterpret_cast<const char*>(&p->ctor_prototype) - storage);
+    }
+    static int32_t FunctionDataInstanceFieldsOffset() noexcept {
+        alignas(FunctionData) char storage[sizeof(FunctionData)]{};
+        const auto* p = reinterpret_cast<const FunctionData*>(storage);
+        return static_cast<int32_t>(reinterpret_cast<const char*>(&p->instance_fields) - storage);
+    }
+    static int32_t FunctionDataIsGeneratorOffset() noexcept {
+        alignas(FunctionData) char storage[sizeof(FunctionData)]{};
+        const auto* p = reinterpret_cast<const FunctionData*>(storage);
+        return static_cast<int32_t>(reinterpret_cast<const char*>(&p->is_generator) - storage);
+    }
+    static int32_t FunctionDataIsAsyncOffset() noexcept {
+        alignas(FunctionData) char storage[sizeof(FunctionData)]{};
+        const auto* p = reinterpret_cast<const FunctionData*>(storage);
+        return static_cast<int32_t>(reinterpret_cast<const char*>(&p->is_async) - storage);
+    }
+    static int32_t FunctionDataIsArrowOffset() noexcept {
+        alignas(FunctionData) char storage[sizeof(FunctionData)]{};
+        const auto* p = reinterpret_cast<const FunctionData*>(storage);
+        return static_cast<int32_t>(reinterpret_cast<const char*>(&p->is_arrow) - storage);
+    }
     void SetBytecode(const BytecodeArray* bytecode) noexcept { 
         auto& d = EnsureFnData();
         d.bytecode = bytecode; 

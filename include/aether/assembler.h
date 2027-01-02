@@ -73,6 +73,10 @@ public:
     const void* CodeAddress() const noexcept { return address_; }
     size_t Size() const noexcept { return size_; }
 
+    int32_t AddressByteOffset() const noexcept {
+        return static_cast<int32_t>(reinterpret_cast<const char*>(&address_) - reinterpret_cast<const char*>(this));
+    }
+
     template <typename Signature>
     Signature AsFunction() const noexcept {
         return reinterpret_cast<Signature>(address_);

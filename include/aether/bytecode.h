@@ -417,11 +417,25 @@ private:
  */
 class BytecodeArray : public std::enable_shared_from_this<BytecodeArray> {
 public:
+    struct CallICEntry {
+        enum class State : uint8_t { Uninitialized = 0, Monomorphic = 1, Megamorphic = 2 };
+        State state{State::Uninitialized};
+        uint8_t is_construct{0};
+        const BytecodeArray* callee_bc{nullptr};
+        uint64_t callee_bc_id{0};
+    };
+
+    static uint64_t NextUniqueId() noexcept {
+        static std::atomic<uint64_t> next_id{1};
+        return next_id.fetch_add(1, std::memory_order_relaxed);
+    }
+
     BytecodeArray(uint32_t register_count = 0, uint32_t parameter_count = 0)
-        : register_count_(register_count), parameter_count_(parameter_count) {}
+        : unique_id_(NextUniqueId()), register_count_(register_count), parameter_count_(parameter_count) {}
 
     BytecodeArray(BytecodeArray&& other) noexcept
-        : bytes_(std::move(other.bytes_)),
+        : unique_id_(other.unique_id_),
+          bytes_(std::move(other.bytes_)),
           constants_(std::move(other.constants_)),
           register_count_(other.register_count_),
           parameter_count_(other.parameter_count_),
@@ -433,13 +447,15 @@ public:
           register_scope_(std::move(other.register_scope_)),
           context_slots_(std::move(other.context_slots_)),
           lexical_names_(std::move(other.lexical_names_)) {
-        std::lock_guard<std::mutex> lock(other.tier_mutex_);
+        std::scoped_lock lock(other.tier_mutex_, other.call_ic_mutex_);
         tier1_code_ = std::move(other.tier1_code_);
         tier2_code_ = std::move(other.tier2_code_);
+        call_ics_ = std::move(other.call_ics_);
     }
 
     BytecodeArray& operator=(BytecodeArray&& other) noexcept {
         if (this != &other) {
+            unique_id_ = other.unique_id_;
             bytes_ = std::move(other.bytes_);
             constants_ = std::move(other.constants_);
             register_count_ = other.register_count_;
@@ -452,9 +468,10 @@ public:
             register_scope_ = std::move(other.register_scope_);
             context_slots_ = std::move(other.context_slots_);
             lexical_names_ = std::move(other.lexical_names_);
-            std::scoped_lock lock(tier_mutex_, other.tier_mutex_);
+            std::scoped_lock lock(tier_mutex_, other.tier_mutex_, call_ic_mutex_, other.call_ic_mutex_);
             tier1_code_ = std::move(other.tier1_code_);
             tier2_code_ = std::move(other.tier2_code_);
+            call_ics_ = std::move(other.call_ics_);
         }
         return *this;
     }
@@ -472,6 +489,10 @@ public:
         copy->is_compiling_tier2_.store(is_compiling_tier2_.load(std::memory_order_relaxed));
         auto snap = feedback_.Snapshot();
         if (snap) copy->feedback_ = *snap;
+        {
+            std::lock_guard<std::mutex> lock(call_ic_mutex_);
+            copy->call_ics_ = call_ics_;
+        }
         std::lock_guard<std::mutex> lock(tier_mutex_);
         copy->tier1_code_ = tier1_code_;
         copy->tier2_code_ = tier2_code_;
@@ -635,9 +656,62 @@ public:
         loop_osr_entries_.clear();
     }
 
+    uint64_t UniqueId() const noexcept { return unique_id_; }
+    int32_t UniqueIdByteOffset() const noexcept {
+        return static_cast<int32_t>(reinterpret_cast<const char*>(&unique_id_) - reinterpret_cast<const char*>(this));
+    }
+    int32_t Tier1RawByteOffset() const noexcept {
+        return static_cast<int32_t>(reinterpret_cast<const char*>(&tier1_raw_) - reinterpret_cast<const char*>(this));
+    }
+    int32_t Tier2RawByteOffset() const noexcept {
+        return static_cast<int32_t>(reinterpret_cast<const char*>(&tier2_raw_) - reinterpret_cast<const char*>(this));
+    }
+
+    void RecordCallIC(uint32_t op_pc, const BytecodeArray* callee_bc, bool is_construct) const {
+        if (!callee_bc) return;
+        std::lock_guard<std::mutex> lock(call_ic_mutex_);
+        auto& entry = call_ics_[op_pc];
+        if (entry.state == CallICEntry::State::Megamorphic) return;
+        const uint8_t ctor_flag = is_construct ? 1 : 0;
+        if (entry.state == CallICEntry::State::Uninitialized) {
+            entry.state = CallICEntry::State::Monomorphic;
+            entry.is_construct = ctor_flag;
+            entry.callee_bc = callee_bc;
+            entry.callee_bc_id = callee_bc->UniqueId();
+            return;
+        }
+        if (entry.callee_bc != callee_bc || entry.callee_bc_id != callee_bc->UniqueId() || entry.is_construct != ctor_flag) {
+            entry.state = CallICEntry::State::Megamorphic;
+            entry.callee_bc = nullptr;
+            entry.callee_bc_id = 0;
+        }
+    }
+
+    bool LookupCallIC(uint32_t op_pc, CallICEntry& out) const {
+        std::lock_guard<std::mutex> lock(call_ic_mutex_);
+        auto it = call_ics_.find(op_pc);
+        if (it == call_ics_.end() || it->second.state != CallICEntry::State::Monomorphic) return false;
+        out = it->second;
+        return true;
+    }
+
+    void PruneDeadCallICs(const std::unordered_set<const BytecodeArray*>& live_bcs) const {
+        std::lock_guard<std::mutex> lock(call_ic_mutex_);
+        for (auto it = call_ics_.begin(); it != call_ics_.end(); ) {
+            if (it->second.state == CallICEntry::State::Monomorphic &&
+                it->second.callee_bc &&
+                live_bcs.find(it->second.callee_bc) == live_bcs.end()) {
+                it = call_ics_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
     TypeFeedbackVector& GetFeedbackVector() const noexcept { return feedback_; }
 
 private:
+    uint64_t unique_id_{0};
     std::vector<uint8_t> bytes_;
     std::vector<TaggedValue> constants_;
     uint32_t register_count_{0};
@@ -656,6 +730,8 @@ private:
     mutable std::shared_ptr<ExecutableMemory> tier2_code_{nullptr};
     mutable std::vector<std::shared_ptr<ExecutableMemory>> retired_code_;
     mutable std::vector<LoopOSREntry> loop_osr_entries_;
+    mutable std::mutex call_ic_mutex_;
+    mutable std::unordered_map<uint32_t, CallICEntry> call_ics_;
     mutable TypeFeedbackVector feedback_;
     std::unordered_map<std::string, uint8_t> register_scope_;
     std::unordered_map<std::string, uint16_t> context_slots_;

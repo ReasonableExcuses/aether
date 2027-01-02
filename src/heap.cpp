@@ -1204,12 +1204,29 @@ void IsolateHeap::PruneDeadMetadata(const std::vector<HeapObject*>& live) {
     }
 
     std::unordered_set<const BytecodeArray*> active_bytecodes;
+    std::unordered_set<const BytecodeArray*> live_bytecodes;
     if (Interpreter* interp = Interpreter::Current()) {
         interp->GetFeedbackVector().PruneDeadShapes(live_shapes);
         for (ExecutionFrame* f = interp->GetCurrentFrame(); f; f = f->GetPrevFrame()) {
             active_bytecodes.insert(&f->GetBytecode());
+            live_bytecodes.insert(&f->GetBytecode());
             const_cast<BytecodeArray&>(f->GetBytecode()).GetFeedbackVector().PruneDeadShapes(live_shapes);
         }
+    }
+
+    for (HeapObject* obj : live) {
+        if (!obj) continue;
+        if (obj->IsForwarded()) obj = obj->GetForwardedAddress();
+        if (obj->IsUserFunction()) {
+            auto* fn = static_cast<JSFunction*>(obj);
+            if (const BytecodeArray* bc = fn->GetBytecode()) {
+                live_bytecodes.insert(bc);
+            }
+        }
+    }
+
+    for (const BytecodeArray* bc : live_bytecodes) {
+        bc->PruneDeadCallICs(live_bytecodes);
     }
 
     for (HeapObject* obj : live) {

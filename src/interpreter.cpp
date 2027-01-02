@@ -4142,6 +4142,7 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
                                 }
                             }
                             if (osr_code) {
+                                ActiveJITCallGuard jit_guard;
                                 LexicalEnvironment* prev_env = g_jit_current_env;
                                 uint64_t prev_this = g_jit_current_this;
                                 g_jit_current_env = frame.GetEnvironment();
@@ -6521,6 +6522,13 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
                 }
 
                 // Fast path: invoke already-JIT-compiled user constructor directly with stack args (zero vector malloc / Execute() frame).
+                if (ctor_val.IsHeapObject() && ctor_val.AsHeapObject()->IsUserFunction()) {
+                    const uint32_t call_op_pc = static_cast<uint32_t>((pc - code_start) - 6);
+                    auto* ctor_fn_ic = static_cast<JSFunction*>(ctor_val.AsHeapObject());
+                    if (const BytecodeArray* ic_bc = ctor_fn_ic->GetBytecode()) {
+                        bytecode.RecordCallIC(call_op_pc, ic_bc, true);
+                    }
+                }
                 if (!Options::Get().interpreter_only && arg_count <= 8 &&
                     ctor_val.IsHeapObject() && ctor_val.AsHeapObject()->IsUserFunction()) {
                     auto* ctor_fn = static_cast<JSFunction*>(ctor_val.AsHeapObject());
@@ -6764,6 +6772,14 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
                     }
                 }
                 // Fast path: invoke already-JIT-compiled user method directly with stack args (zero vector malloc / Execute() frame).
+                if (callee_val.IsHeapObject() && callee_val.AsHeapObject()->IsUserFunction() &&
+                    rec_this.IsHeapObject() && rec_this.AsHeapObject()->IsJSObject()) {
+                    const uint32_t call_op_pc = static_cast<uint32_t>((pc - code_start) - 7);
+                    auto* fn_ic = static_cast<JSFunction*>(callee_val.AsHeapObject());
+                    if (const BytecodeArray* ic_bc = fn_ic->GetBytecode()) {
+                        bytecode.RecordCallIC(call_op_pc, ic_bc, false);
+                    }
+                }
                 if (!Options::Get().interpreter_only && arg_count <= 8 &&
                     callee_val.IsHeapObject() && callee_val.AsHeapObject()->IsUserFunction() &&
                     rec_this.IsHeapObject() && rec_this.AsHeapObject()->IsJSObject()) {
@@ -7003,6 +7019,13 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
 
                 TaggedValue callee_val = frame.GetRegister(callee_reg);
                 // Fast path: invoke already-JIT-compiled user function directly with stack args (zero vector malloc / Execute() frame).
+                if (callee_val.IsHeapObject() && callee_val.AsHeapObject()->IsUserFunction()) {
+                    const uint32_t call_op_pc = static_cast<uint32_t>((pc - code_start) - 6);
+                    auto* fn_ic = static_cast<JSFunction*>(callee_val.AsHeapObject());
+                    if (const BytecodeArray* ic_bc = fn_ic->GetBytecode()) {
+                        bytecode.RecordCallIC(call_op_pc, ic_bc, false);
+                    }
+                }
                 if (!Options::Get().interpreter_only && arg_count <= 8 &&
                     callee_val.IsHeapObject() && callee_val.AsHeapObject()->IsUserFunction()) {
                     auto* fn = static_cast<JSFunction*>(callee_val.AsHeapObject());
