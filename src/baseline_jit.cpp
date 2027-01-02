@@ -3775,6 +3775,40 @@ static std::unique_ptr<ExecutableMemory> CompileBaselineImpl(const BytecodeArray
                 masm.Jmp(done_add_smi);
                 masm.Bind(not_smi_add_smi);
                 if (wrap_i32) masm.Jmp(cur_deopt);
+                {
+                    JITLabel try_double_add_smi;
+                    masm.MovRegReg(X86Reg::RDX, X86Reg::RAX);
+                    masm.ShrRegImm8(X86Reg::RDX, 48);
+                    masm.CmpRegImm32(X86Reg::RDX, 0x7FFA);
+                    masm.Jcc(Condition::NotEqual, try_double_add_smi);
+                    masm.MovRegReg(X86Reg::RDX, X86Reg::RAX);
+                    masm.MovRegImm64(X86Reg::R8, TaggedValue::kPayloadMask);
+                    masm.AndRegReg(X86Reg::RDX, X86Reg::R8);
+                    masm.MovzxByteMemToReg(X86Reg::R8, X86Reg::RDX, kTypeOffset);
+                    masm.CmpRegImm32(X86Reg::R8, static_cast<int32_t>(HeapObjectType::String));
+                    masm.Jcc(Condition::NotEqual, try_double_add_smi);
+                    if (is_osr) masm.MovRegToMem(X86Reg::R15, 0, X86Reg::RAX);
+                    masm.MovRegReg(kJITArg0Reg, X86Reg::RAX);
+                    masm.MovRegImm64(kJITArg1Reg, TaggedValue::FromSmi(imm).RawBits());
+                    masm.SubRspImm32(40);
+                    masm.MovRegImm64(X86Reg::R10, reinterpret_cast<uint64_t>(&Aether_JIT_AddString));
+                    masm.CallReg(X86Reg::R10);
+                    masm.AddRspImm32(40);
+                    if (inline_cur_ctx_env) {
+                        masm.MovRegReg(X86Reg::RBX, X86Reg::RAX);
+                        masm.SubRspImm32(40);
+                        masm.MovRegImm64(X86Reg::R10, reinterpret_cast<uint64_t>(&Aether_JIT_CurrentEnv));
+                        masm.CallReg(X86Reg::R10);
+                        masm.AddRspImm32(40);
+                        masm.MovRegReg(X86Reg::R13, X86Reg::RAX);
+                        masm.MovRegReg(X86Reg::RAX, X86Reg::RBX);
+                    }
+                    masm.MovRegImm64(X86Reg::RCX, TaggedValue::Empty().RawBits());
+                    masm.CmpRegReg(X86Reg::RAX, X86Reg::RCX);
+                    masm.Jcc(Condition::Equal, cur_deopt);
+                    masm.Jmp(done_add_smi);
+                    masm.Bind(try_double_add_smi);
+                }
                 EmitLoadAsDouble(masm, 0, X86Reg::RAX, cur_deopt);
                 masm.MovRegImm32(X86Reg::R8, static_cast<uint32_t>(imm));
                 masm.Cvtsi2sd(1, X86Reg::R8);

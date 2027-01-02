@@ -525,13 +525,7 @@ JSString* IsolateHeap::TryFastAllocJSStringAscii(const char* ascii, uint32_t len
     ba->SetCharged(true);
     std::memcpy(ba->data(), ascii, length);
     ba->data()[length] = '\0';
-    uint32_t h = 2166136261u;
-    const auto* p = reinterpret_cast<const uint8_t*>(ascii);
-    for (uint32_t i = 0; i < length; ++i) {
-        h ^= p[i];
-        h *= 16777619u;
-    }
-    auto* s = new (str_mem) JSString(ba, length, h);
+    auto* s = new (str_mem) JSString(ba, length, 0);
     s->SetAllocatedSize(static_cast<uint32_t>(str_bytes));
     s->SetCharged(true);
     ImmixBlock* blk = ImmixBlock::BlockFor(cur);
