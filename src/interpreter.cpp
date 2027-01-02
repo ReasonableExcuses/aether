@@ -2739,6 +2739,11 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
                 (void)slot_id;
 
                 TaggedValue rhs = frame.GetRegister(reg);
+                if (slot_id != 0) {
+                    FeedbackSlot& slot = bytecode.GetFeedbackVector().GetSlotFast(slot_id);
+                    slot.RecordType(acc_);
+                    slot.RecordType(rhs);
+                }
                 if (AETHER_LIKELY(acc_.IsSmi() && rhs.IsSmi() && rhs.AsSmi() != 0)) {
                     const int64_t n = acc_.AsSmi();
                     const int64_t d = rhs.AsSmi();
@@ -2823,6 +2828,11 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
                 (void)slot_id;
 
                 TaggedValue rhs = frame.GetRegister(reg);
+                if (slot_id != 0) {
+                    FeedbackSlot& slot = bytecode.GetFeedbackVector().GetSlotFast(slot_id);
+                    slot.RecordType(acc_);
+                    slot.RecordType(rhs);
+                }
                 if (AETHER_LIKELY(acc_.IsSmi() && rhs.IsSmi() && rhs.AsSmi() != 0)) {
                     const int32_t n = acc_.AsSmi();
                     const int32_t d = rhs.AsSmi();

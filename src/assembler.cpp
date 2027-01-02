@@ -458,6 +458,31 @@ void MacroAssembler::MovqRegXmm(X86Reg dst, uint8_t xmm) {
     EmitModRM(0b11, static_cast<X86Reg>(xmm), dst);
 }
 
+void MacroAssembler::Movsd(uint8_t dst, uint8_t src) {
+    Emit8(0xF2);
+    if (dst >= 8 || src >= 8) EmitRex(false, static_cast<X86Reg>(dst), static_cast<X86Reg>(src));
+    Emit8(0x0F); Emit8(0x10);
+    EmitModRM(0b11, static_cast<X86Reg>(dst), static_cast<X86Reg>(src));
+}
+
+void MacroAssembler::MovsdMemToXmm(uint8_t xmm, X86Reg base, int32_t disp) {
+    Emit8(0xF2);
+    if (xmm >= 8 || static_cast<uint8_t>(base) >= 8) EmitRex(false, static_cast<X86Reg>(xmm), base);
+    Emit8(0x0F); Emit8(0x10);
+    EmitModRM(0b10, static_cast<X86Reg>(xmm), base);
+    if ((static_cast<uint8_t>(base) & 7) == 4) Emit8(0x24);
+    Emit32(static_cast<uint32_t>(disp));
+}
+
+void MacroAssembler::MovsdXmmToMem(X86Reg base, int32_t disp, uint8_t xmm) {
+    Emit8(0xF2);
+    if (xmm >= 8 || static_cast<uint8_t>(base) >= 8) EmitRex(false, static_cast<X86Reg>(xmm), base);
+    Emit8(0x0F); Emit8(0x11);
+    EmitModRM(0b10, static_cast<X86Reg>(xmm), base);
+    if ((static_cast<uint8_t>(base) & 7) == 4) Emit8(0x24);
+    Emit32(static_cast<uint32_t>(disp));
+}
+
 void MacroAssembler::Addsd(uint8_t dst, uint8_t src) {
     Emit8(0xF2);
     if (dst >= 8 || src >= 8) EmitRex(false, static_cast<X86Reg>(dst), static_cast<X86Reg>(src));

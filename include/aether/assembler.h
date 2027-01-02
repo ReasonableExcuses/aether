@@ -110,6 +110,9 @@ public:
     // SSE2 Scalar Double
     void MovqXmmReg(uint8_t xmm, X86Reg src);
     void MovqRegXmm(X86Reg dst, uint8_t xmm);
+    void Movsd(uint8_t dst, uint8_t src);
+    void MovsdMemToXmm(uint8_t xmm, X86Reg base, int32_t disp);
+    void MovsdXmmToMem(X86Reg base, int32_t disp, uint8_t xmm);
     void Addsd(uint8_t dst, uint8_t src);
     void Subsd(uint8_t dst, uint8_t src);
     void Mulsd(uint8_t dst, uint8_t src);
