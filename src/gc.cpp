@@ -351,6 +351,21 @@ void* ImmixSpace::Allocate(size_t bytes) {
 
 void ImmixSpace::RegisterObject(HeapObject* obj, bool charged, bool old) {
     if (!obj) throw std::logic_error("Registering null object");
+    // Fast path: non-large object just returned by ImmixSpace::Allocate() already has
+    // block ownership verified and line_allocated bits set.
+    if (AETHER_LIKELY(obj == last_allocation_ptr_ && last_allocation_bytes_ <= kLargeObjectThreshold)) {
+        ImmixBlock* block = ImmixBlock::BlockFor(obj);
+        block->state = BlockState::Recyclable;
+        block->SetObjectStart(obj);
+        if (obj->GetAllocatedSize() == 0) {
+            obj->SetAllocatedSize(static_cast<uint32_t>(last_allocation_bytes_));
+        }
+        obj->SetCharged(charged);
+        obj->SetOld(old);
+        last_allocation_ptr_ = nullptr;
+        last_allocation_bytes_ = 0;
+        return;
+    }
     if (IsLargeObject(obj)) {
         LargeObjectHeader* header = LargeObjectHeader::FromObject(obj);
         header->constructed = true;

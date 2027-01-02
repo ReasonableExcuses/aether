@@ -3,6 +3,7 @@
 
 #include "aether/common.h"
 
+#include <atomic>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -30,12 +31,6 @@ struct MemoryBudgetState {
 
     bool TryCharge(size_t bytes, bool array_buffer) noexcept {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (bytes > std::numeric_limits<size_t>::max() - charged_bytes_) {
-            return false;
-        }
-        if (has_total_limit_ && charged_bytes_ + bytes > total_limit_) {
-            return false;
-        }
         if (array_buffer) {
             if (bytes > std::numeric_limits<size_t>::max() - array_buffer_bytes_) {
                 return false;
@@ -45,29 +40,45 @@ struct MemoryBudgetState {
                 return false;
             }
         }
-        charged_bytes_ += bytes;
+        const size_t limit = total_limit_.load(std::memory_order_relaxed);
+        const bool has_limit = has_total_limit_.load(std::memory_order_relaxed);
+        size_t cur = charged_bytes_.load(std::memory_order_relaxed);
+        for (;;) {
+            if (bytes > std::numeric_limits<size_t>::max() - cur) return false;
+            if (has_limit && cur + bytes > limit) return false;
+            if (charged_bytes_.compare_exchange_weak(cur, cur + bytes,
+                                                     std::memory_order_relaxed,
+                                                     std::memory_order_relaxed)) {
+                break;
+            }
+        }
         if (array_buffer) array_buffer_bytes_ += bytes;
         return true;
     }
 
     bool TryReserveManaged(size_t bytes) noexcept {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (bytes > std::numeric_limits<size_t>::max() - managed_bytes_) {
-            return false;
+        const bool has_limit = has_total_limit_.load(std::memory_order_relaxed);
+        const size_t limit = has_limit ? total_limit_.load(std::memory_order_relaxed) : 0;
+        size_t cur = charged_bytes_.load(std::memory_order_relaxed);
+        for (;;) {
+            if (bytes > std::numeric_limits<size_t>::max() - cur) return false;
+            if (has_limit && cur + bytes > limit) return false;
+            if (charged_bytes_.compare_exchange_weak(cur, cur + bytes,
+                                                     std::memory_order_relaxed,
+                                                     std::memory_order_relaxed)) {
+                break;
+            }
         }
-        if (bytes > std::numeric_limits<size_t>::max() - charged_bytes_) {
-            return false;
-        }
-        const size_t total_after = charged_bytes_ + bytes;
-        if (has_total_limit_ && total_after > total_limit_) return false;
-        managed_bytes_ += bytes;
-        charged_bytes_ += bytes;
+        managed_bytes_.fetch_add(bytes, std::memory_order_relaxed);
         return true;
     }
 
     void ReleaseCharge(size_t bytes, bool array_buffer) noexcept {
         std::lock_guard<std::mutex> lock(mutex_);
-        charged_bytes_ = bytes > charged_bytes_ ? 0 : charged_bytes_ - bytes;
+        size_t cur = charged_bytes_.load(std::memory_order_relaxed);
+        while (!charged_bytes_.compare_exchange_weak(cur, bytes > cur ? 0 : cur - bytes,
+                                                     std::memory_order_relaxed,
+                                                     std::memory_order_relaxed)) {}
         if (array_buffer) {
             array_buffer_bytes_ = bytes > array_buffer_bytes_
                 ? 0 : array_buffer_bytes_ - bytes;
@@ -75,41 +86,43 @@ struct MemoryBudgetState {
     }
 
     void ReleaseManaged(size_t bytes) noexcept {
-        std::lock_guard<std::mutex> lock(mutex_);
-        managed_bytes_ = bytes > managed_bytes_ ? 0 : managed_bytes_ - bytes;
-        charged_bytes_ = bytes > charged_bytes_ ? 0 : charged_bytes_ - bytes;
+        size_t mcur = managed_bytes_.load(std::memory_order_relaxed);
+        while (!managed_bytes_.compare_exchange_weak(mcur, bytes > mcur ? 0 : mcur - bytes,
+                                                     std::memory_order_relaxed,
+                                                     std::memory_order_relaxed)) {}
+        size_t ccur = charged_bytes_.load(std::memory_order_relaxed);
+        while (!charged_bytes_.compare_exchange_weak(ccur, bytes > ccur ? 0 : ccur - bytes,
+                                                     std::memory_order_relaxed,
+                                                     std::memory_order_relaxed)) {}
     }
 
     void SetTotalLimit(size_t limit, bool has_limit = true) noexcept {
         std::lock_guard<std::mutex> lock(mutex_);
-        total_limit_ = limit;
-        has_total_limit_ = has_limit;
+        total_limit_.store(limit, std::memory_order_relaxed);
+        has_total_limit_.store(has_limit, std::memory_order_release);
     }
 
     void ClearTotalLimit() noexcept {
         std::lock_guard<std::mutex> lock(mutex_);
-        total_limit_ = 0;
-        has_total_limit_ = false;
+        total_limit_.store(0, std::memory_order_relaxed);
+        has_total_limit_.store(false, std::memory_order_release);
     }
 
     bool HasTotalLimit() const noexcept {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return has_total_limit_;
+        return has_total_limit_.load(std::memory_order_acquire);
     }
 
     size_t TotalLimit() const noexcept {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return has_total_limit_ ? total_limit_ : 0;
+        return has_total_limit_.load(std::memory_order_acquire)
+            ? total_limit_.load(std::memory_order_relaxed) : 0;
     }
 
     size_t ChargedBytes() const noexcept {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return charged_bytes_;
+        return charged_bytes_.load(std::memory_order_relaxed);
     }
 
     size_t ManagedBytes() const noexcept {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return managed_bytes_;
+        return managed_bytes_.load(std::memory_order_relaxed);
     }
 
     size_t ArrayBufferBytes() const noexcept {
@@ -119,11 +132,11 @@ struct MemoryBudgetState {
 
 private:
     mutable std::mutex mutex_;
-    size_t total_limit_;
-    bool has_total_limit_{true};
+    std::atomic<size_t> total_limit_;
+    std::atomic<bool> has_total_limit_{true};
     size_t array_buffer_limit_;
-    size_t charged_bytes_{0};
-    size_t managed_bytes_{0};
+    std::atomic<size_t> charged_bytes_{0};
+    std::atomic<size_t> managed_bytes_{0};
     size_t array_buffer_bytes_{0};
 };
 

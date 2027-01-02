@@ -210,7 +210,7 @@ void IsolateHeap::ReserveManaged(size_t bytes) {
 void IsolateHeap::VisitRoots(SlotVisitor* visitor) {
     if (!visitor) return;
     for (HandleScope* scope = top_scope_; scope; scope = scope->PrevScope()) {
-        for (auto& value : scope->Slots()) visitor->Visit(&value);
+        scope->ForEachSlot([&](TaggedValue& value) { visitor->Visit(&value); });
     }
     for (auto* root : extra_roots_) if (root) visitor->Visit(root);
     for (auto& entry : finalizers_) {
@@ -225,7 +225,7 @@ void IsolateHeap::VisitRoots(SlotVisitor* visitor) {
 void IsolateHeap::VisitRoots(const std::function<void(TaggedValue&)>& visitor) {
     if (!visitor) return;
     for (HandleScope* scope = top_scope_; scope; scope = scope->PrevScope()) {
-        for (auto& value : scope->Slots()) visitor(value);
+        scope->ForEachSlot(visitor);
     }
     for (auto* root : extra_roots_) if (root) visitor(*root);
     for (auto& entry : finalizers_) {

@@ -69,6 +69,8 @@ private:
  */
 class HandleScope {
 public:
+    static constexpr uint32_t kInlineSlots = 8;
+
     explicit HandleScope(IsolateHeap& heap);
     ~HandleScope();
     HandleScope(const HandleScope&) = delete;
@@ -77,23 +79,43 @@ public:
     template <typename T>
     Handle<T> CreateHandle(T* obj) {
         TaggedValue val = obj ? TaggedValue::FromHeapObject(obj) : TaggedValue::Null();
-        slots_.push_back(val);
-        return Handle<T>(&slots_.back());
+        return Handle<T>(PushSlot(val));
     }
 
     Handle<HeapObject> CreateHandle(TaggedValue val) {
-        slots_.push_back(val);
-        return Handle<HeapObject>(&slots_.back());
+        return Handle<HeapObject>(PushSlot(val));
     }
 
-    std::deque<TaggedValue>& Slots() noexcept { return slots_; }
-    void Clear() noexcept { slots_.clear(); }
+    template <typename Fn>
+    void ForEachSlot(Fn&& fn) {
+        for (uint32_t i = 0; i < inline_count_; ++i) fn(inline_slots_[i]);
+        if (AETHER_UNLIKELY(overflow_slots_ != nullptr)) {
+            for (auto& v : *overflow_slots_) fn(v);
+        }
+    }
+
+    void Clear() noexcept {
+        inline_count_ = 0;
+        if (overflow_slots_) overflow_slots_->clear();
+    }
     HandleScope* PrevScope() const noexcept { return prev_scope_; }
 
 private:
+    TaggedValue* PushSlot(TaggedValue val) {
+        if (AETHER_LIKELY(inline_count_ < kInlineSlots)) {
+            inline_slots_[inline_count_] = val;
+            return &inline_slots_[inline_count_++];
+        }
+        if (!overflow_slots_) overflow_slots_ = std::make_unique<std::deque<TaggedValue>>();
+        overflow_slots_->push_back(val);
+        return &overflow_slots_->back();
+    }
+
     friend class IsolateHeap;
     IsolateHeap& heap_;
-    std::deque<TaggedValue> slots_;
+    TaggedValue inline_slots_[kInlineSlots]{};
+    uint32_t inline_count_{0};
+    std::unique_ptr<std::deque<TaggedValue>> overflow_slots_;
     HandleScope* prev_scope_{nullptr};
 };
 
@@ -297,6 +319,16 @@ private:
     friend class NoGCScope;
     friend class HeapVerifier;
     template <typename A>
+    static constexpr bool IsPotentialGCRoot() {
+        using U = std::remove_cvref_t<A>;
+        if constexpr (std::is_same_v<U, TaggedValue>) return true;
+        else if constexpr (std::is_pointer_v<U>) {
+            return std::is_base_of_v<HeapObject, std::remove_pointer_t<U>>;
+        } else if constexpr (std::is_same_v<U, std::vector<TaggedValue>>) return true;
+        return false;
+    }
+
+    template <typename A>
     void RootArgument(HandleScope& roots, const A& arg) {
         using U = std::remove_cvref_t<A>;
         if constexpr (std::is_same_v<U, TaggedValue>) roots.CreateHandle(arg);
@@ -326,23 +358,26 @@ private:
                     }
             }
         }
-        const bool budget_pressure = (HeapBudget() > 0 && TotalAllocatedBytes() >= HeapBudget() * 75 / 100);
+        const size_t heap_budget = HeapBudget();
+        const bool budget_pressure = (heap_budget > 0 && TotalAllocatedBytes() >= heap_budget * 75 / 100);
         const bool major_due = (old_bytes_allocated_ >= old_gen_growth_threshold_) || budget_pressure;
         if (!old) {
             young_bytes_allocated_ += bytes;
-            if (GCAllowed() && !collecting_) {
-                if (major_due) {
-                    MajorGC();
-                } else if (young_bytes_allocated_ >= young_budget_) {
-                    MinorGC();
-                    if (budget_->TotalLimit() > 0 && (minor_gc_count_ % 10) == 0 &&
-                        (budget_->TotalLimit() <= 16 * 1024 * 1024 ||
-                         TotalAllocatedBytes() >= budget_->TotalLimit() / 2)) {
+            if (AETHER_UNLIKELY(major_due || young_bytes_allocated_ >= young_budget_)) {
+                if (GCAllowed() && !collecting_) {
+                    if (major_due) {
                         MajorGC();
+                    } else {
+                        MinorGC();
+                        if (heap_budget > 0 && (minor_gc_count_ % 10) == 0 &&
+                            (heap_budget <= 16 * 1024 * 1024 ||
+                             TotalAllocatedBytes() >= heap_budget / 2)) {
+                            MajorGC();
+                        }
                     }
+                } else {
+                    RequestSafepoint();
                 }
-            } else if (major_due || young_bytes_allocated_ >= young_budget_) {
-                RequestSafepoint();
             }
         } else {
             old_bytes_allocated_ += bytes;
@@ -415,12 +450,19 @@ private:
     T* AllocateImpl(bool old, Args&&... args) {
         static_assert(std::is_base_of_v<HeapObject, T>);
         static_assert(alignof(T) <= kObjectAlignment, "over-aligned heap object");
-        HandleScope argument_roots(*this);
-        (RootArgument(argument_roots, args), ...);
         constexpr size_t bytes = (sizeof(T) + kObjectAlignment - 1) & ~(kObjectAlignment - 1);
-        return AllocateVariableImpl<T>(old, bytes, [&](void* mem) {
-            return new (mem) T(std::forward<Args>(args)...);
-        });
+        constexpr bool kNeedArgRoots = (IsPotentialGCRoot<Args>() || ...);
+        if constexpr (kNeedArgRoots) {
+            HandleScope argument_roots(*this);
+            (RootArgument(argument_roots, args), ...);
+            return AllocateVariableImpl<T>(old, bytes, [&](void* mem) {
+                return new (mem) T(std::forward<Args>(args)...);
+            });
+        } else {
+            return AllocateVariableImpl<T>(old, bytes, [&](void* mem) {
+                return new (mem) T(std::forward<Args>(args)...);
+            });
+        }
     }
 
     FixedArray* AllocateFixedArrayHelper(bool old, uint32_t length, uint32_t capacity, TaggedValue init) {
