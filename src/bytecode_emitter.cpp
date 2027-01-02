@@ -7,24 +7,145 @@ namespace aether {
 class CaptureScanner : public ASTVisitor {
 public:
     std::unordered_set<std::string> identifiers_in_nested_functions;
+    std::vector<std::unordered_set<std::string>> scope_stack;
     bool inside_nested_function{false};
     bool uses_arguments{false};
+    bool nested_has_direct_eval{false};
     uint32_t non_arrow_depth{0};
+
+    bool IsShadowed(const std::string& name) const {
+        for (auto it = scope_stack.rbegin(); it != scope_stack.rend(); ++it) {
+            if (it->count(name)) return true;
+        }
+        return false;
+    }
+
+    void PushScope() { scope_stack.emplace_back(); }
+    void PopScope() { scope_stack.pop_back(); }
+
+    void RecordIdentifier(const std::string& name) {
+        if (name.empty()) return;
+        if (name == "arguments") {
+            if (non_arrow_depth == 0) {
+                uses_arguments = true;
+                if (inside_nested_function && !IsShadowed(name)) {
+                    identifiers_in_nested_functions.insert(name);
+                }
+            }
+            return;
+        }
+        if (inside_nested_function && !IsShadowed(name)) {
+            identifiers_in_nested_functions.insert(name);
+        }
+    }
+
+    static void CollectHoistedVars(ASTNode* s, std::unordered_set<std::string>& out, bool top_level_in_fn) {
+        if (!s) return;
+        if (auto* v = dynamic_cast<VarDeclStmt*>(s)) {
+            if (!v->IsLexical()) {
+                out.insert(v->Name());
+            } else if (top_level_in_fn) {
+                out.insert(v->Name());
+            }
+        } else if (auto* f = dynamic_cast<FunctionDeclStmt*>(s)) {
+            if (top_level_in_fn && !f->Name().empty()) {
+                out.insert(f->Name());
+            }
+        } else if (auto* c = dynamic_cast<ClassDeclStmt*>(s)) {
+            if (top_level_in_fn && !c->Name().empty()) {
+                out.insert(c->Name());
+            }
+        } else if (auto* b = dynamic_cast<BlockStmt*>(s)) {
+            bool child_top = top_level_in_fn && !b->IsLexicalScope();
+            for (const auto& child : b->Statements()) {
+                CollectHoistedVars(child.get(), out, child_top);
+            }
+        } else if (auto* for_s = dynamic_cast<ForStmt*>(s)) {
+            CollectHoistedVars(for_s->Init(), out, false);
+            CollectHoistedVars(for_s->Body(), out, false);
+        } else if (auto* while_s = dynamic_cast<WhileStmt*>(s)) {
+            CollectHoistedVars(while_s->Body(), out, false);
+        } else if (auto* do_while_s = dynamic_cast<DoWhileStmt*>(s)) {
+            CollectHoistedVars(do_while_s->Body(), out, false);
+        } else if (auto* if_s = dynamic_cast<IfStmt*>(s)) {
+            CollectHoistedVars(if_s->ThenBranch(), out, false);
+            CollectHoistedVars(if_s->ElseBranch(), out, false);
+        } else if (auto* sw_s = dynamic_cast<SwitchStmt*>(s)) {
+            for (const auto& sw_case : sw_s->Cases()) {
+                for (const auto& child : sw_case.statements) {
+                    CollectHoistedVars(child.get(), out, false);
+                }
+            }
+        } else if (auto* try_s = dynamic_cast<TryCatchStmt*>(s)) {
+            CollectHoistedVars(try_s->TryBlock(), out, false);
+            CollectHoistedVars(try_s->CatchBlock(), out, false);
+            CollectHoistedVars(try_s->FinallyBlock(), out, false);
+        } else if (auto* with_s = dynamic_cast<WithStmt*>(s)) {
+            CollectHoistedVars(with_s->Body(), out, false);
+        } else if (auto* lbl_s = dynamic_cast<LabeledStmt*>(s)) {
+            CollectHoistedVars(lbl_s->Body(), out, false);
+        } else if (auto* exp_s = dynamic_cast<ExportDeclStmt*>(s)) {
+            CollectHoistedVars(exp_s->Declaration(), out, top_level_in_fn);
+        }
+    }
+
+    static void CollectDirectLexicals(ASTNode* s, std::unordered_set<std::string>& out) {
+        if (!s) return;
+        if (auto* v = dynamic_cast<VarDeclStmt*>(s)) {
+            if (v->IsLexical()) out.insert(v->Name());
+        } else if (auto* f = dynamic_cast<FunctionDeclStmt*>(s)) {
+            if (!f->Name().empty()) out.insert(f->Name());
+        } else if (auto* c = dynamic_cast<ClassDeclStmt*>(s)) {
+            if (!c->Name().empty()) out.insert(c->Name());
+        } else if (auto* exp_s = dynamic_cast<ExportDeclStmt*>(s)) {
+            CollectDirectLexicals(exp_s->Declaration(), out);
+        }
+    }
+
+    void VisitNestedFunction(const std::string& expr_name,
+                             const std::vector<std::string>& params,
+                             bool has_rest,
+                             const std::string& rest_param,
+                             const std::vector<std::unique_ptr<Expr>>& defaults,
+                             BlockStmt* body,
+                             bool is_arrow) {
+        bool prev = inside_nested_function;
+        inside_nested_function = true;
+        if (!is_arrow) non_arrow_depth++;
+
+        // Param scope (defaults see params, rest, self-name, and inner `arguments`,
+        // but NOT hoisted `var` bindings from the body).
+        PushScope();
+        auto& param_scope = scope_stack.back();
+        if (!expr_name.empty()) param_scope.insert(expr_name);
+        for (const auto& p : params) param_scope.insert(p);
+        if (has_rest && !rest_param.empty()) param_scope.insert(rest_param);
+        if (!is_arrow) param_scope.insert("arguments");
+
+        for (const auto& d : defaults) {
+            if (d) d->Accept(this);
+        }
+
+        // Function body scope (hoisted `var` + direct top-level function/class/lexical decls).
+        PushScope();
+        if (body) {
+            for (const auto& s : body->Statements()) {
+                CollectHoistedVars(s.get(), scope_stack.back(), true);
+            }
+            for (const auto& s : body->Statements()) {
+                s->Accept(this);
+            }
+        }
+        PopScope();
+        PopScope();
+
+        if (!is_arrow) non_arrow_depth--;
+        inside_nested_function = prev;
+    }
 
     void VisitLiteral(LiteralExpr*) override {}
     void VisitIdentifier(IdentifierExpr* node) override {
-        if (node->Name() == "arguments") {
-            if (non_arrow_depth == 0) {
-                uses_arguments = true;
-                if (inside_nested_function) {
-                    identifiers_in_nested_functions.insert("arguments");
-                }
-            }
-        } else {
-            if (inside_nested_function) {
-                identifiers_in_nested_functions.insert(node->Name());
-            }
-        }
+        RecordIdentifier(node->Name());
     }
     void VisitUnary(UnaryExpr* node) override { node->GetExpr()->Accept(this); }
     void VisitBinary(BinaryExpr* node) override {
@@ -32,46 +153,17 @@ public:
         node->Rhs()->Accept(this);
     }
     void VisitAssign(AssignExpr* node) override {
-        if (node->Target() == "arguments") {
-            if (non_arrow_depth == 0) {
-                uses_arguments = true;
-                if (inside_nested_function) {
-                    identifiers_in_nested_functions.insert("arguments");
-                }
-            }
-        } else {
-            if (inside_nested_function) {
-                identifiers_in_nested_functions.insert(node->Target());
-            }
-        }
+        RecordIdentifier(node->Target());
         node->Value()->Accept(this);
     }
     void VisitArrayDestructureAssign(ArrayDestructureAssignExpr* node) override {
         for (const auto& n : node->Names()) {
-            if (n == "arguments") {
-                if (non_arrow_depth == 0) {
-                    uses_arguments = true;
-                    if (inside_nested_function) identifiers_in_nested_functions.insert("arguments");
-                }
-            } else {
-                if (inside_nested_function) identifiers_in_nested_functions.insert(n);
-            }
+            RecordIdentifier(n);
         }
         node->Value()->Accept(this);
     }
     void VisitUpdate(UpdateExpr* node) override {
-        if (node->Name() == "arguments") {
-            if (non_arrow_depth == 0) {
-                uses_arguments = true;
-                if (inside_nested_function) {
-                    identifiers_in_nested_functions.insert("arguments");
-                }
-            }
-        } else {
-            if (inside_nested_function) {
-                identifiers_in_nested_functions.insert(node->Name());
-            }
-        }
+        RecordIdentifier(node->Name());
     }
     void VisitPropertyAccess(PropertyAccessExpr* node) override { node->Object()->Accept(this); }
     void VisitPropertyAssign(PropertyAssignExpr* node) override {
@@ -79,6 +171,13 @@ public:
         node->Value()->Accept(this);
     }
     void VisitCall(CallExpr* node) override {
+        if (inside_nested_function) {
+            if (auto* id = dynamic_cast<IdentifierExpr*>(node->Callee())) {
+                if (id->Name() == "eval") {
+                    nested_has_direct_eval = true;
+                }
+            }
+        }
         node->Callee()->Accept(this);
         for (const auto& a : node->Args()) a->Accept(this);
     }
@@ -87,15 +186,8 @@ public:
         for (const auto& a : node->Args()) a->Accept(this);
     }
     void VisitFunctionExpr(FunctionExpr* node) override {
-        bool prev = inside_nested_function;
-        inside_nested_function = true;
-        if (!node->IsArrow()) non_arrow_depth++;
-        for (const auto& d : node->ParamDefaults()) {
-            if (d) d->Accept(this);
-        }
-        node->Body()->Accept(this);
-        if (!node->IsArrow()) non_arrow_depth--;
-        inside_nested_function = prev;
+        VisitNestedFunction(node->Name(), node->Params(), node->HasRest(), node->RestParam(),
+                            node->ParamDefaults(), node->Body(), node->IsArrow());
     }
     void VisitObjectLiteral(ObjectLiteralExpr* node) override {
         for (const auto& p : node->Properties()) {
@@ -130,9 +222,7 @@ public:
         node->Object()->Accept(this);
     }
     void VisitCompoundAssign(CompoundAssignExpr* node) override {
-        if (inside_nested_function) {
-            identifiers_in_nested_functions.insert(node->Target());
-        }
+        RecordIdentifier(node->Target());
         node->Rhs()->Accept(this);
     }
     void VisitCompoundPrivateAssign(CompoundPrivateAssignExpr* node) override {
@@ -183,7 +273,15 @@ public:
         if (node->Initializer()) node->Initializer()->Accept(this);
     }
     void VisitBlock(BlockStmt* node) override {
+        bool push = inside_nested_function && node->IsLexicalScope();
+        if (push) {
+            PushScope();
+            for (const auto& s : node->Statements()) {
+                CollectDirectLexicals(s.get(), scope_stack.back());
+            }
+        }
         for (const auto& s : node->Statements()) s->Accept(this);
+        if (push) PopScope();
     }
     void VisitIf(IfStmt* node) override {
         node->Condition()->Accept(this);
@@ -199,31 +297,54 @@ public:
         node->Condition()->Accept(this);
     }
     void VisitFor(ForStmt* node) override {
+        bool push = false;
+        if (inside_nested_function) {
+            if (auto* v = dynamic_cast<VarDeclStmt*>(node->Init())) {
+                if (v->IsLexical()) {
+                    PushScope();
+                    scope_stack.back().insert(v->Name());
+                    push = true;
+                }
+            } else if (auto* b = dynamic_cast<BlockStmt*>(node->Init())) {
+                std::unordered_set<std::string> lexicals;
+                for (const auto& s : b->Statements()) {
+                    CollectDirectLexicals(s.get(), lexicals);
+                }
+                if (!lexicals.empty()) {
+                    PushScope();
+                    scope_stack.back() = std::move(lexicals);
+                    push = true;
+                }
+            }
+        }
         if (node->Init()) node->Init()->Accept(this);
         if (node->Cond()) node->Cond()->Accept(this);
         if (node->Update()) node->Update()->Accept(this);
         node->Body()->Accept(this);
+        if (push) PopScope();
     }
     void VisitBreak(BreakStmt*) override {}
     void VisitContinue(ContinueStmt*) override {}
     void VisitSwitch(SwitchStmt* node) override {
         node->Discriminant()->Accept(this);
+        if (inside_nested_function) {
+            PushScope();
+            for (const auto& c : node->Cases()) {
+                for (const auto& s : c.statements) {
+                    CollectDirectLexicals(s.get(), scope_stack.back());
+                }
+            }
+        }
         for (const auto& c : node->Cases()) {
             if (c.test) c.test->Accept(this);
             for (const auto& s : c.statements) s->Accept(this);
         }
+        if (inside_nested_function) PopScope();
     }
     void VisitDebugger(DebuggerStmt*) override {}
     void VisitFunctionDecl(FunctionDeclStmt* node) override {
-        bool prev = inside_nested_function;
-        inside_nested_function = true;
-        non_arrow_depth++;
-        for (const auto& d : node->ParamDefaults()) {
-            if (d) d->Accept(this);
-        }
-        node->Body()->Accept(this);
-        non_arrow_depth--;
-        inside_nested_function = prev;
+        VisitNestedFunction("", node->Params(), node->HasRest(), node->RestParam(),
+                            node->ParamDefaults(), node->Body(), false);
     }
     void VisitClassDecl(ClassDeclStmt* node) override {
         for (const auto& m : node->Methods()) {
@@ -242,6 +363,11 @@ public:
         }
     }
     void VisitClassExpr(ClassExpr* node) override {
+        bool push = inside_nested_function && !node->Name().empty();
+        if (push) {
+            PushScope();
+            scope_stack.back().insert(node->Name());
+        }
         for (const auto& m : node->Methods()) {
             if (m->ComputedKey()) m->ComputedKey()->Accept(this);
             m->Accept(this);
@@ -256,6 +382,7 @@ public:
                 inside_nested_function = prev;
             }
         }
+        if (push) PopScope();
     }
     void VisitLabeled(LabeledStmt* node) override {
         if (node->Body()) node->Body()->Accept(this);
@@ -263,7 +390,15 @@ public:
     void VisitThrow(ThrowStmt* node) override { node->GetExpr()->Accept(this); }
     void VisitTryCatch(TryCatchStmt* node) override {
         node->TryBlock()->Accept(this);
-        if (node->CatchBlock()) node->CatchBlock()->Accept(this);
+        if (node->CatchBlock()) {
+            bool push = inside_nested_function && !node->CatchParam().empty();
+            if (push) {
+                PushScope();
+                scope_stack.back().insert(node->CatchParam());
+            }
+            node->CatchBlock()->Accept(this);
+            if (push) PopScope();
+        }
         if (node->FinallyBlock()) node->FinallyBlock()->Accept(this);
     }
     void VisitReturn(ReturnStmt* node) override {
@@ -309,8 +444,12 @@ void BytecodeEmitter::ScanAndSetupContextSlots(const std::vector<std::string>& p
     body->Accept(&scanner);
     uses_arguments_ = scanner.uses_arguments;
 
+    auto is_captured = [&](const std::string& name) {
+        return scanner.nested_has_direct_eval || scanner.identifiers_in_nested_functions.count(name) > 0;
+    };
+
     for (const auto& p : params) {
-        if (scanner.identifiers_in_nested_functions.count(p)) {
+        if (is_captured(p)) {
             if (!context_slots_.count(p)) {
                 uint16_t slot = static_cast<uint16_t>(context_slots_.size());
                 context_slots_[p] = slot;
@@ -325,7 +464,7 @@ void BytecodeEmitter::ScanAndSetupContextSlots(const std::vector<std::string>& p
             break;
         }
     }
-    if (uses_arguments_ && !has_arguments_param && scanner.identifiers_in_nested_functions.count("arguments")) {
+    if (uses_arguments_ && !has_arguments_param && is_captured("arguments")) {
         if (!context_slots_.count("arguments")) {
             uint16_t slot = static_cast<uint16_t>(context_slots_.size());
             context_slots_["arguments"] = slot;
@@ -335,14 +474,14 @@ void BytecodeEmitter::ScanAndSetupContextSlots(const std::vector<std::string>& p
     auto collect_decls = [&](auto& self, ASTNode* s) -> void {
         if (!s) return;
         if (auto* v = dynamic_cast<VarDeclStmt*>(s)) {
-            if (scanner.identifiers_in_nested_functions.count(v->Name())) {
+            if (is_captured(v->Name())) {
                 if (!context_slots_.count(v->Name())) {
                     uint16_t slot = static_cast<uint16_t>(context_slots_.size());
                     context_slots_[v->Name()] = slot;
                 }
             }
         } else if (auto* f = dynamic_cast<FunctionDeclStmt*>(s)) {
-            if (scanner.identifiers_in_nested_functions.count(f->Name())) {
+            if (is_captured(f->Name())) {
                 if (!context_slots_.count(f->Name())) {
                     uint16_t slot = static_cast<uint16_t>(context_slots_.size());
                     context_slots_[f->Name()] = slot;
