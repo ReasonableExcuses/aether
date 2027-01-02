@@ -48,6 +48,11 @@ extern "C" const uint64_t* Aether_JIT_GetMathSqrtSlot() {
     return realm ? realm->GetMathSqrtTaggedSlot() : nullptr;
 }
 
+extern "C" const uint64_t* Aether_JIT_GetArrayPushSlot() {
+    Realm* realm = Realm::Current();
+    return realm ? realm->GetArrayPushTaggedSlot() : nullptr;
+}
+
 extern "C" void* Aether_JIT_CurrentEnv() {
     return g_jit_current_env;
 }

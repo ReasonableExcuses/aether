@@ -7986,6 +7986,7 @@ void Realm::InitializeIntrinsics(Heap& heap) {
 
     // Array Prototype Methods
     array_push_fn_ = make_native("push", &Array_push, 1);
+    array_push_tagged_ = TaggedValue::FromHeapObject(array_push_fn_).RawBits();
     array_prototype_->SetNamedProperty("push", TaggedValue::FromHeapObject(array_push_fn_), next_shape_id_);
     array_prototype_->SetNamedProperty("pop", TaggedValue::FromHeapObject(make_native("pop", &Array_pop, 0)), next_shape_id_);
     array_prototype_->SetNamedProperty("shift", TaggedValue::FromHeapObject(make_native("shift", &Array_shift, 0)), next_shape_id_);
@@ -9476,7 +9477,6 @@ void Realm::InitializeIntrinsics(Heap& heap) {
     global_object_->SetNamedProperty("Infinity", TaggedValue::FromDouble(std::numeric_limits<double>::infinity()), next_shape_id_);
     global_object_->SetNamedProperty("undefined", TaggedValue::Undefined(), next_shape_id_);
     global_object_->SetOwnPropertyAttributes("NaN", PropertyAttributes::None);
-    global_object_->SetOwnPropertyAttributes("Infinity", PropertyAttributes::None);
     global_object_->SetOwnPropertyAttributes("undefined", PropertyAttributes::None);
 
     global_object_->SetNamedProperty("isFinite", TaggedValue::FromHeapObject(make_native("isFinite", [](const std::vector<TaggedValue>& args) -> TaggedValue {
@@ -10274,7 +10274,10 @@ void Realm::UpdatePointers(const std::function<HeapObject*(HeapObject*)>& resolv
     auto fix = [&](JSObject*& ptr) { if (ptr) if (auto* f = resolve(ptr)) ptr = static_cast<JSObject*>(f); };
     fix(global_object_); fix(math_object_); fix(console_object_); fix(json_object_);
     fix(object_prototype_); fix(function_prototype_); fix(array_prototype_); fix(string_prototype_);
-    if (array_push_fn_) array_push_fn_ = resolve(array_push_fn_);
+    if (array_push_fn_) {
+        array_push_fn_ = resolve(array_push_fn_);
+        array_push_tagged_ = TaggedValue::FromHeapObject(array_push_fn_).RawBits();
+    }
     if (math_sqrt_fn_) {
         math_sqrt_fn_ = resolve(math_sqrt_fn_);
         math_sqrt_tagged_ = TaggedValue::FromHeapObject(math_sqrt_fn_).RawBits();

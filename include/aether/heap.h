@@ -607,7 +607,11 @@ inline ByteArray* AllocateRuntimeByteArray(uint32_t length) {
 }
 
 inline FixedArray* AllocateRuntimeFixedArrayFor(const void* owner, uint32_t length, uint32_t capacity = 0, TaggedValue init = TaggedValue::Empty()) {
-    IsolateHeap* h = IsolateHeap::HeapForObject(owner);
+    IsolateHeap* cur = IsolateHeap::Current();
+    if (cur && !cur->GCAllowed()) {
+        return cur->AllocateFixedArray(length, capacity, init);
+    }
+    IsolateHeap* h = (cur && owner && cur->Contains(owner)) ? cur : IsolateHeap::HeapForObject(owner);
     if (!h && owner) {
         auto* heap_obj = static_cast<const HeapObject*>(owner);
         const_cast<HeapObject*>(heap_obj)->IteratePointers([&](TaggedValue* slot) {
@@ -616,8 +620,11 @@ inline FixedArray* AllocateRuntimeFixedArrayFor(const void* owner, uint32_t leng
             }
         });
     }
-    if (!h) h = IsolateHeap::Current();
+    if (!h) h = cur;
     if (!h) h = &IsolateHeap::RuntimeFallbackHeap();
+    if (!h->GCAllowed()) {
+        return h->AllocateFixedArray(length, capacity, init);
+    }
     HandleScope scope(*h);
     if (owner) {
         if (h->Contains(owner)) {
@@ -636,7 +643,11 @@ inline FixedArray* AllocateRuntimeFixedArrayFor(const void* owner, uint32_t leng
 }
 
 inline ByteArray* AllocateRuntimeByteArrayFor(const void* owner, uint32_t length) {
-    IsolateHeap* h = IsolateHeap::HeapForObject(owner);
+    IsolateHeap* cur = IsolateHeap::Current();
+    if (cur && !cur->GCAllowed()) {
+        return cur->AllocateByteArray(length);
+    }
+    IsolateHeap* h = (cur && owner && cur->Contains(owner)) ? cur : IsolateHeap::HeapForObject(owner);
     if (!h && owner) {
         auto* heap_obj = static_cast<const HeapObject*>(owner);
         const_cast<HeapObject*>(heap_obj)->IteratePointers([&](TaggedValue* slot) {
@@ -645,8 +656,11 @@ inline ByteArray* AllocateRuntimeByteArrayFor(const void* owner, uint32_t length
             }
         });
     }
-    if (!h) h = IsolateHeap::Current();
+    if (!h) h = cur;
     if (!h) h = &IsolateHeap::RuntimeFallbackHeap();
+    if (!h->GCAllowed()) {
+        return h->AllocateByteArray(length);
+    }
     HandleScope scope(*h);
     if (owner) {
         if (h->Contains(owner)) {

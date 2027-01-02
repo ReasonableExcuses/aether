@@ -57,12 +57,16 @@ struct MemoryBudgetState {
     }
 
     bool TryReserveManaged(size_t bytes) noexcept {
-        const bool has_limit = has_total_limit_.load(std::memory_order_relaxed);
-        const size_t limit = has_limit ? total_limit_.load(std::memory_order_relaxed) : 0;
+        if (!has_total_limit_.load(std::memory_order_relaxed)) {
+            charged_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+            managed_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+            return true;
+        }
+        const size_t limit = total_limit_.load(std::memory_order_relaxed);
         size_t cur = charged_bytes_.load(std::memory_order_relaxed);
         for (;;) {
             if (bytes > std::numeric_limits<size_t>::max() - cur) return false;
-            if (has_limit && cur + bytes > limit) return false;
+            if (cur + bytes > limit) return false;
             if (charged_bytes_.compare_exchange_weak(cur, cur + bytes,
                                                      std::memory_order_relaxed,
                                                      std::memory_order_relaxed)) {

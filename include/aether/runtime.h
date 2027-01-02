@@ -197,6 +197,7 @@ public:
 
     JSObject* GetArrayPrototype() const noexcept { return array_prototype_; }
     HeapObject* GetArrayPushFunction() const noexcept { return array_push_fn_; }
+    const uint64_t* GetArrayPushTaggedSlot() const noexcept { return &array_push_tagged_; }
     HeapObject* GetMathSqrtFunction() const noexcept { return math_sqrt_fn_; }
     const uint64_t* GetMathSqrtTaggedSlot() const noexcept { return &math_sqrt_tagged_; }
     JSObject* GetStringPrototype() const noexcept { return string_prototype_; }
@@ -262,6 +263,7 @@ private:
     JSObject* json_object_{nullptr};
     JSObject* array_prototype_{nullptr};
     HeapObject* array_push_fn_{nullptr};
+    uint64_t array_push_tagged_{0};
     HeapObject* math_sqrt_fn_{nullptr};
     uint64_t math_sqrt_tagged_{0};
     JSObject* string_prototype_{nullptr};

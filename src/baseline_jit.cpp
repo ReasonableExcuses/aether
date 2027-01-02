@@ -15,6 +15,7 @@ extern "C" uint64_t Aether_JIT_TryPromoteTier2(const aether::BytecodeArray* bc);
 extern "C" void* Aether_JIT_GetProtoCleanTable();
 extern "C" const void* Aether_JIT_GetProtoAttrEpochPtr();
 extern "C" const uint64_t* Aether_JIT_GetMathSqrtSlot();
+extern "C" const uint64_t* Aether_JIT_GetArrayPushSlot();
 extern "C" uint64_t Aether_JIT_LdaCurrentContextSlot(uint32_t slot);
 extern "C" uint64_t Aether_JIT_LdaContextSlot(uint32_t depth, uint32_t slot);
 extern "C" uint64_t Aether_JIT_CreateObject();
@@ -1093,6 +1094,62 @@ static std::unique_ptr<ExecutableMemory> CompileBaselineImpl(const BytecodeArray
                         EmitBoxDouble(masm);
                         masm.Jmp(cm_done);
                         masm.Bind(not_sqrt);
+                    }
+                    if (const uint64_t* push_slot = Aether_JIT_GetArrayPushSlot()) {
+                        JITLabel not_push;
+                        masm.MovRegImm64(X86Reg::R10, reinterpret_cast<uint64_t>(push_slot));
+                        masm.MovMemToReg(X86Reg::R10, X86Reg::R10, 0);
+                        masm.MovMemToReg(X86Reg::RCX, reg_base, reg_disp(callee_reg));
+                        masm.CmpRegReg(X86Reg::RCX, X86Reg::R10);
+                        masm.Jcc(Condition::NotEqual, not_push);
+                        // Receiver must be a young, extensible, non-frozen JSArray with extra_bits == 0
+                        masm.MovMemToReg(X86Reg::RCX, reg_base, reg_disp(this_reg));
+                        masm.MovRegReg(X86Reg::R8, X86Reg::RCX);
+                        masm.ShrRegImm8(X86Reg::R8, 48);
+                        masm.CmpRegImm32(X86Reg::R8, 0x7FFA);
+                        masm.Jcc(Condition::NotEqual, not_push);
+                        masm.MovRegImm64(X86Reg::R8, TaggedValue::kPayloadMask);
+                        masm.AndRegReg(X86Reg::RCX, X86Reg::R8);
+                        masm.MovzxByteMemToReg(X86Reg::R8, X86Reg::RCX, kTypeOffset);
+                        masm.CmpRegImm32(X86Reg::R8, static_cast<int32_t>(HeapObjectType::JSArray));
+                        masm.Jcc(Condition::NotEqual, not_push);
+                        masm.MovMemToReg(X86Reg::R8, X86Reg::RCX, kGCMetaOffset);
+                        constexpr uint32_t kPushMetaMask = HeapObject::kOldGenBit | HeapObject::kFrozenBit | HeapObject::kExtensibleBit;
+                        masm.AndRegImm32(X86Reg::R8, kPushMetaMask);
+                        masm.CmpRegImm32(X86Reg::R8, static_cast<int32_t>(HeapObject::kExtensibleBit));
+                        masm.Jcc(Condition::NotEqual, not_push);
+                        masm.MovMemToReg(X86Reg::R8, X86Reg::RCX, kExtraBitsOffset);
+                        masm.TestRegReg(X86Reg::R8, X86Reg::R8);
+                        masm.Jcc(Condition::NotEqual, not_push);
+                        // Load elements_ FixedArray* and verify !IsOld() && length_ < capacity_
+                        masm.MovMemToReg(X86Reg::RDX, X86Reg::RCX, kArrElemsOffset);
+                        masm.TestRegReg(X86Reg::RDX, X86Reg::RDX);
+                        masm.Jcc(Condition::Equal, not_push);
+                        masm.MovMemToReg(X86Reg::R8, X86Reg::RDX, kGCMetaOffset);
+                        masm.AndRegImm32(X86Reg::R8, static_cast<uint32_t>(HeapObject::kOldGenBit));
+                        masm.TestRegReg(X86Reg::R8, X86Reg::R8);
+                        masm.Jcc(Condition::NotEqual, not_push);
+                        masm.MovMemToReg(X86Reg::R11, X86Reg::RDX, static_cast<int32_t>(sizeof(HeapObject)));
+                        masm.MovRegReg32(X86Reg::R8, X86Reg::R11); // R8d = length_
+                        masm.ShrRegImm8(X86Reg::R11, 32);          // R11d = capacity_
+                        masm.CmpRegReg32(X86Reg::R8, X86Reg::R11);
+                        masm.Jcc(Condition::AboveOrEqual, not_push);
+                        masm.CmpRegImm32(X86Reg::R8, 0x7FFFFFFF);
+                        masm.Jcc(Condition::AboveOrEqual, not_push);
+                        // Store arg0 at elements_[length_], increment length_, return Smi(new_len)
+                        masm.MovMemToReg(X86Reg::RCX, reg_base, reg_disp(args_start));
+                        masm.MovRegReg32(X86Reg::R9, X86Reg::R8);
+                        masm.ShlRegImm8(X86Reg::R9, 3);
+                        masm.AddRegReg(X86Reg::R9, X86Reg::RDX);
+                        masm.MovRegToMem(X86Reg::R9, static_cast<int32_t>(FixedArray::kHeaderSize), X86Reg::RCX);
+                        masm.AddRegImm32(X86Reg::R8, 1);
+                        // mov dword ptr [rdx + 24], r8d
+                        masm.Emit8(0x44); masm.Emit8(0x89); masm.Emit8(0x42); masm.Emit8(static_cast<uint8_t>(sizeof(HeapObject)));
+                        masm.MovRegReg32(X86Reg::RAX, X86Reg::R8);
+                        masm.MovRegImm64(X86Reg::RCX, TaggedValue::kTagSmi);
+                        masm.OrRegReg(X86Reg::RAX, X86Reg::RCX);
+                        masm.Jmp(cm_done);
+                        masm.Bind(not_push);
                     }
                 }
                 const int32_t args_base_disp = -(56 + (static_cast<int32_t>(bytecode.RegisterCount()) + 1) * 8) - static_cast<int32_t>(arg_count * 8);
