@@ -57,7 +57,7 @@ Aether implements core parts of the ECMAScript specification:
 - **Temporal (ES2025)**: `Temporal.{Now,PlainTime,PlainDate,PlainDateTime,PlainYearMonth,PlainMonthDay,Duration,Instant,ZonedDateTime}` with nanosecond precision and 12 exact calendars (`iso8601`, `gregory`, `buddhist`, `roc`, `coptic`, `ethiopic`, `ethioaa`, `islamic-civil`, `islamic-tbla`, `persian`, `indian`, `hebrew`).
 - **Modules**: Both CommonJS (`require` / `module.exports`) and ECMAScript Modules (`import` / `export`, dynamic `import()`, top-level `await`).
 - **Internationalization**: Core ECMA-402 `Intl` APIs (`Locale`, `NumberFormat`, `DateTimeFormat`, `Collator`, `PluralRules`, `ListFormat`, `RelativeTimeFormat`, `Segmenter`).
-- **Conformance**: **~35,060 / 52,280 (67.1%)** on the official TC39 Test262 suite (up from 29,554 baseline).
+- **Conformance**: **35,288 / 52,280 (67.50%)** on the official TC39 Test262 suite (full 208-suite census; up from 29,554 baseline).
 
 ---
 

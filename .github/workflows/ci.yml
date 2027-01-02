@@ -86,6 +86,7 @@ jobs:
           ${{ matrix.cmake_flags }}
 
       - name: Build
+        shell: bash
         run: |
           if [ "${{ matrix.name }}" = "ubuntu-gcc-sanitize" ]; then
             cmake --build build --config ${{ matrix.config }} -j 2

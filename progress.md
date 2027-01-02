@@ -37,7 +37,7 @@ This document serves as the comprehensive technical record for AetherVM, trackin
 
 ## 1. Executive Summary & Status
 
-AetherVM has successfully concluded all 21 foundational milestones, crossed its **35,000+ / 52,280 TC39 Test262** milestone (**~35,060 passing, 67.1%** — up from 29,554 baseline), and fully delivered **Phase 0 (Tooling & Baseline Hardening)**, **Phase 1 (GC Stage A: Immix Core)**, and **Phase 2 (GC Stage B: Payloads into the GC Heap)**.
+AetherVM has successfully concluded all 21 foundational milestones, crossed its **35,000+ / 52,280 TC39 Test262** milestone (**35,288 / 52,280, 67.50%** — full 208-suite census, up from 29,554 baseline), and fully delivered **Phase 0 (Tooling & Baseline Hardening)**, **Phase 1 (GC Stage A: Immix Core)**, and **Phase 2 (GC Stage B: Payloads into the GC Heap)**.
 
 The virtual machine combines a modern zero-warmup multi-tier execution pipeline (Bytecode Interpreter $\rightarrow$ Baseline Template JIT $\rightarrow$ Sea-of-Nodes Optimizing JIT) with a single-space sticky-generational Immix garbage collector, IEEE-754 quiet NaN-boxed value representations, conservative stack scanning, opportunistically defragmenting compaction, lazy on-demand sweeping with OS page return, and dead metadata collection.
 
@@ -57,7 +57,7 @@ Architectural Decisions:    [█████████████████
 
 ====================================================================================================
  CURRENT ACTIVE MILESTONE: PHASE 3 — GC STAGE C: PARALLEL AND CONCURRENT (T3.1 - T3.5)
- Completed: Milestone 22 TC39 Conformance (~35,060 / 52,280 Tests Passing, 67.1%)
+ Completed: Milestone 22 TC39 Conformance (35,288 / 52,280 Tests Passing, 67.50%)
 ====================================================================================================
 Phase 2 Delivery:           [PASSED] All payloads migrated to GC heap; defrag & lazy sweep live
 Test Matrix Health:         [PASSED] 9/9 configurations passed in 15.9 s (Interpreter, Baseline, Opt)
@@ -97,7 +97,7 @@ All 21 foundational milestones have been implemented in ISO C++23 and verified w
 | **19** | WebAssembly 1.0 MVP | Wasm Binary Decoder (Sections 0–11, LEB128), Stack Machine Interpreter, Linear Memory (`WebAssembly.Memory`), Tables, Globals, Full Instruction Validation, Lossless `i64` $\leftrightarrow$ `BigInt` Interop | Complete |
 | **20** | Parallel Engine & Workers | Asynchronous Sea-of-Nodes JIT worker pool (`BackgroundCompiler`), Concurrent Immix Old Gen marking thread (`ConcurrentMarker`), SATB Write Barrier, Lock-free mark bits | Complete |
 | **21** | Advanced Intrinsics & Concurrency | `WeakMap`, `WeakSet`, `SharedArrayBuffer`, `Atomics` (13 operations & 64-bit futex wait/notify/waitAsync), `WeakRef`, `FinalizationRegistry` | Complete |
-| **22** | **Full TC39 Test262 Conformance Campaign** | Full official ECMA-262 Test262 suite (52,280 tests); crossed **35,000+ target (~35,060 passing, 67.1%)**, incl. ES2025 `Temporal` (12 calendars), `Set` methods, `ArrayBuffer` transfer/resize, `Promise.{try,allKeyed,allSettledKeyed}`, `Iterator` helpers, `JSON.rawJSON`, `Intl.Locale`, and Annex-B built-ins | **35,000+ Target Achieved (~35,060 Passes)** |
+| **22** | **Full TC39 Test262 Conformance Campaign** | Full official ECMA-262 Test262 suite (52,280 tests); crossed **35,000+ target (35,288 passing, 67.50%, full 208-suite census)**, incl. ES2025 `Temporal` (12 calendars), `Set` methods, `ArrayBuffer` transfer/resize, `Promise.{try,allKeyed,allSettledKeyed}`, `Iterator` helpers, `JSON.rawJSON`, `Intl.Locale`, and Annex-B built-ins | **35,000+ Target Achieved (35,288 Passes)** |
 
 ---
 
@@ -351,18 +351,18 @@ The full test matrix runner (`tools/matrix.py`) evaluates 8 major benchmarks (`g
 
 AetherVM incorporates an automated multi-threaded Test262 runner (`tools/run_test262.py`) backed by native C++ parsing components (`test262.h` / `test262.cpp`) with full support for YAML frontmatter parsing, metadata extraction, harness injection (`assert.js`, `sta.js`), and strict negative error verification.
 
-#### Milestone 22 Conformance Campaign: **35,000+ Target Achieved (~35,060 / 52,280 Passing, 67.1%)**
+#### Milestone 22 Conformance Campaign: **35,000+ Target Achieved (35,288 / 52,280 Passing, 67.50%)**
 
-Starting from the **29,554 / 52,280 (56.5%)** baseline (after the initial 25,222 census), AetherVM gained **+5,506 verified net passes** across core language semantics, ES2024/ES2025 standard library built-ins, `Intl.Locale`, and ES2025 `Temporal`:
+Starting from the **29,554 / 52,280 (56.5%)** baseline (after the initial 25,222 census), AetherVM gained **+5,734 verified net passes** (confirmed by an authoritative full 208-suite census) across core language semantics, ES2024/ES2025 standard library built-ins, `Intl.Locale`, and ES2025 `Temporal`:
 
 ```
 ====================================================================================================
  TC39 TEST262 CONFORMANCE CAMPAIGN (52,280 TESTS) — MILESTONE 22 TARGET ACHIEVED
 ====================================================================================================
 Initial Milestone Target (≥20,000 Tests): [██████████████████████████████████████████████████] 100.0% (Exceeded)
-Expanded Target (≥35,000 Tests):         [██████████████████████████████████████████████████] 100.2% (~35,060 / 35,000)
-Total Full-Suite Conformance:            [█████████████████████████████████░░░░░░░░░░░░░░░░░]  67.1% (~35,060 / 52,280)
-Campaign Status:                         [COMPLETE] Crossed 35,000+ target (+5,506 net passes above 29,554)
+Expanded Target (≥35,000 Tests):         [██████████████████████████████████████████████████] 100.8% (35,288 / 35,000)
+Total Full-Suite Conformance:            [██████████████████████████████████░░░░░░░░░░░░░░░░]  67.5% (35,288 / 52,280)
+Campaign Status:                         [COMPLETE] Crossed 35,000+ target (+5,734 net passes above 29,554)
 ====================================================================================================
 ```
 
@@ -370,8 +370,8 @@ Campaign Status:                         [COMPLETE] Crossed 35,000+ target (+5,5
 
 | Area | Highlights | Verified Gain |
 | :--- | :--- | ---: |
-| **ES2025 `Temporal` (`built-ins/Temporal`)** | Portable nanosecond `EpochNs`, `Now`, `PlainTime`, `PlainDate`, `PlainDateTime`, `PlainYearMonth`, `PlainMonthDay`, `Duration`, `Instant`, `ZonedDateTime`, strict `ToString`/`ToNumber`/`roundingIncrement`/`timeZone`/`diffOptions`, `with()` validation | **3,423 / 4,605 (+3,423)** |
-| **ES2025 `Temporal` (`intl402/Temporal`)** | 12 exact calendars (`iso8601`, `gregory`, `buddhist`, `roc`, `coptic`, `ethiopic`, `ethioaa`, `islamic-civil`/`islamicc`, `islamic-tbla`, `persian` [Borkowski 293/293 exact], `indian`, `hebrew` [exact Molad + `M05L`]), `era`/`eraYear`/`monthCode` resolution | **772 / 2,029 (+772)** |
+| **ES2025 `Temporal` (`built-ins/Temporal`)** | Portable nanosecond `EpochNs`, `Now`, `PlainTime`, `PlainDate`, `PlainDateTime`, `PlainYearMonth`, `PlainMonthDay`, `Duration`, `Instant`, `ZonedDateTime`, strict `ToString`/`ToNumber`/`roundingIncrement`/`timeZone`/`diffOptions`, `with()` validation | **3,458 / 4,605 (+3,458)** |
+| **ES2025 `Temporal` (`intl402/Temporal`)** | 12 exact calendars (`iso8601`, `gregory`, `buddhist`, `roc`, `coptic`, `ethiopic`, `ethioaa`, `islamic-civil`/`islamicc`, `islamic-tbla`, `persian` [Borkowski 293/293 exact], `indian`, `hebrew` [exact Molad + `M05L`]), `era`/`eraYear`/`monthCode` resolution | **773 / 2,029 (+773)** |
 | **ES2025 `Set` & ES2024 `ArrayBuffer`** | `Set` methods (`union`, `intersection`, `difference`, etc.), `ArrayBuffer` transfer/resize | **+182 `Set`, +66 `ArrayBuffer`** |
 | **TypedArrays, DataView & Map** | Detached buffer checks, receiver/length validation, `$262.detachArrayBuffer` hook, `Map` receivers/species | **+157 `TypedArray*`, +43 `DataView`, +40 `Map`** |
 | **Annex-B & Iterators** | `String.prototype.substr`, 13 HTML wrappers, `escape`/`unescape`, `Date.prototype.{getYear,setYear,toGMTString}`, `Iterator.prototype.{includes,join,windows,chunks}` | **+112 `annexB`, +83 `Iterator`** |
@@ -430,7 +430,7 @@ Phase 1 (GC Stage A: Immix Core):              [██████████�
 Phase 2 (GC Stage B: Payloads into GC Heap):   [██████████████████████████████████████████████████] 100% Complete
 
 Current Active Track:
-Milestone 22 Expansion (35k+ Test262 Target):  [██████████████████████████████████████████████████] 100% Complete (~35,060 Passes)
+Milestone 22 Expansion (35k+ Test262 Target):  [██████████████████████████████████████████████████] 100% Complete (35,288 Passes)
   ├─ T22.1: Unicode UTF-16 Identifier & Property Lookup (FlatUtf16 support across all bytecodes) [DONE]
   ├─ T22.2: Anonymous Class Expression NamedEvaluation in Destructuring & Initializers           [DONE]
   ├─ T22.3: Standard Native Errors (EvalError, URIError, AggregateError) & Error.prototype.toString [DONE]
