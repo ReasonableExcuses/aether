@@ -110,6 +110,7 @@ public:
     void Subsd(uint8_t dst, uint8_t src);
     void Mulsd(uint8_t dst, uint8_t src);
     void Divsd(uint8_t dst, uint8_t src);
+    void Sqrtsd(uint8_t dst, uint8_t src);
     void Cvtsi2sd(uint8_t xmm, X86Reg src);
     void Ucomisd(uint8_t a, uint8_t b);
 

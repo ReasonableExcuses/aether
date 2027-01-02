@@ -7935,15 +7935,18 @@ void Realm::InitializeIntrinsics(Heap& heap) {
         math_object_->SetOwnPropertyAttributes(math_const, PropertyAttributes::None);
     }
 
-    auto register_math_fn = [this, &make_native](const char* name, auto cb, uint32_t arity) {
-        math_object_->SetNamedProperty(name, TaggedValue::FromHeapObject(make_native(name, cb, arity)), next_shape_id_);
+    auto register_math_fn = [this, &make_native](const char* name, auto cb, uint32_t arity) -> HeapObject* {
+        HeapObject* fn = make_native(name, cb, arity);
+        math_object_->SetNamedProperty(name, TaggedValue::FromHeapObject(fn), next_shape_id_);
         math_object_->SetOwnPropertyAttributes(name, PropertyAttributes::Writable | PropertyAttributes::Configurable);
+        return fn;
     };
     register_math_fn("abs", &Math_abs, 1);
     register_math_fn("floor", &Math_floor, 1);
     register_math_fn("ceil", &Math_ceil, 1);
     register_math_fn("round", &Math_round, 1);
-    register_math_fn("sqrt", &Math_sqrt, 1);
+    math_sqrt_fn_ = register_math_fn("sqrt", &Math_sqrt, 1);
+    math_sqrt_tagged_ = TaggedValue::FromHeapObject(math_sqrt_fn_).RawBits();
     register_math_fn("max", &Math_max, 2);
     register_math_fn("min", &Math_min, 2);
     register_math_fn("pow", &Math_pow, 2);
@@ -10272,6 +10275,10 @@ void Realm::UpdatePointers(const std::function<HeapObject*(HeapObject*)>& resolv
     fix(global_object_); fix(math_object_); fix(console_object_); fix(json_object_);
     fix(object_prototype_); fix(function_prototype_); fix(array_prototype_); fix(string_prototype_);
     if (array_push_fn_) array_push_fn_ = resolve(array_push_fn_);
+    if (math_sqrt_fn_) {
+        math_sqrt_fn_ = resolve(math_sqrt_fn_);
+        math_sqrt_tagged_ = TaggedValue::FromHeapObject(math_sqrt_fn_).RawBits();
+    }
     fix(map_prototype_); fix(set_prototype_); fix(promise_prototype_); fix(regexp_prototype_);
     fix(array_buffer_prototype_); fix(typed_array_prototype_); fix(data_view_prototype_);
     fix(generator_prototype_); fix(async_generator_prototype_); fix(iterator_prototype_); fix(number_prototype_);

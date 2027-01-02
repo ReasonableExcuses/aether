@@ -43,6 +43,11 @@ extern "C" const void* Aether_JIT_GetProtoAttrEpochPtr() {
     return &g_proto_attr_epoch;
 }
 
+extern "C" const uint64_t* Aether_JIT_GetMathSqrtSlot() {
+    Realm* realm = Realm::Current();
+    return realm ? realm->GetMathSqrtTaggedSlot() : nullptr;
+}
+
 extern "C" void* Aether_JIT_CurrentEnv() {
     return g_jit_current_env;
 }
@@ -135,11 +140,9 @@ extern "C" uint64_t Aether_JIT_Call(uint64_t callee_raw, const uint64_t* args_pt
     if (!bc) return TaggedValue::Empty().RawBits();
     // Fast path: direct Tier 2 / Tier 1 native invoke with caller's stack args (zero vector malloc / Execute() frame).
     if (!Options::Get().interpreter_only && count <= 8 && !fn->IsArrow() && !fn->IsAsync() && !fn->IsGenerator()) {
-        auto code_obj = bc->GetTier2SharedCode();
-        if (!code_obj) code_obj = bc->GetTier1SharedCode();
-        if (code_obj) {
-            TaggedValue stack_args[8];
-            for (uint32_t i = 0; i < count; ++i) stack_args[i] = TaggedValue(args_ptr[i]);
+        TaggedValue stack_args[8];
+        for (uint32_t i = 0; i < count; ++i) stack_args[i] = TaggedValue(args_ptr[i]);
+        auto invoke_code = [&](const std::shared_ptr<ExecutableMemory>& code_obj) -> TaggedValue {
             LexicalEnvironment* prev_env = g_jit_current_env;
             uint64_t prev_this = g_jit_current_this;
             if (fn->GetEnvironment()) g_jit_current_env = fn->GetEnvironment();
@@ -147,6 +150,15 @@ extern "C" uint64_t Aether_JIT_Call(uint64_t callee_raw, const uint64_t* args_pt
             TaggedValue ret = BaselineJIT::Invoke(*code_obj, count ? stack_args : nullptr, count);
             g_jit_current_env = prev_env;
             g_jit_current_this = prev_this;
+            return ret;
+        };
+        if (auto t2 = bc->GetTier2SharedCode()) {
+            TaggedValue ret = invoke_code(t2);
+            if (!ret.IsEmpty() && !interp->HasPendingException()) return ret.RawBits();
+            if (interp->HasPendingException()) return TaggedValue::Empty().RawBits();
+        }
+        if (auto t1 = bc->GetTier1SharedCode()) {
+            TaggedValue ret = invoke_code(t1);
             if (!ret.IsEmpty() && !interp->HasPendingException()) return ret.RawBits();
             if (interp->HasPendingException()) return TaggedValue::Empty().RawBits();
         }
@@ -173,24 +185,35 @@ extern "C" uint64_t Aether_JIT_Construct(uint64_t ctor_raw, const uint64_t* args
     JSObject* proto = ctor_fn->GetOrCreateConstructorPrototype();
     auto* instance = AllocateRuntime<JSObject>(interp->GetRootShape());
     if (proto != nullptr) {
-        instance->SetPrototype(proto);
+        instance->SetInitialPrototype(proto);
     } else if (Realm* realm = Realm::Current()) {
         if (JSObject* obj_proto = realm->GetObjectPrototype()) {
-            instance->SetPrototype(obj_proto);
+            instance->SetInitialPrototype(obj_proto);
         }
     }
     TaggedValue instance_val = TaggedValue::FromHeapObject(instance);
     if (!Options::Get().interpreter_only) {
-        if (auto t1 = ctor_bc->GetTier1SharedCode()) {
-            TaggedValue stack_args[8];
-            for (uint32_t i = 0; i < count; ++i) stack_args[i] = TaggedValue(args_ptr[i]);
+        TaggedValue stack_args[8];
+        for (uint32_t i = 0; i < count; ++i) stack_args[i] = TaggedValue(args_ptr[i]);
+        auto invoke_ctor = [&](const std::shared_ptr<ExecutableMemory>& code_obj) -> TaggedValue {
             LexicalEnvironment* prev_env = g_jit_current_env;
             uint64_t prev_this = g_jit_current_this;
             if (ctor_fn->GetEnvironment()) g_jit_current_env = ctor_fn->GetEnvironment();
             g_jit_current_this = instance_val.RawBits();
-            TaggedValue ret = BaselineJIT::Invoke(*t1, count ? stack_args : nullptr, count);
+            TaggedValue ret = BaselineJIT::Invoke(*code_obj, count ? stack_args : nullptr, count);
             g_jit_current_env = prev_env;
             g_jit_current_this = prev_this;
+            return ret;
+        };
+        if (auto t2 = ctor_bc->GetTier2SharedCode()) {
+            TaggedValue ret = invoke_ctor(t2);
+            if (!ret.IsEmpty() && !interp->HasPendingException()) {
+                return (ret.IsHeapObject() && ret.AsHeapObject()->IsJSObject()) ? ret.RawBits() : instance_val.RawBits();
+            }
+            if (interp->HasPendingException()) return TaggedValue::Empty().RawBits();
+        }
+        if (auto t1 = ctor_bc->GetTier1SharedCode()) {
+            TaggedValue ret = invoke_ctor(t1);
             if (!ret.IsEmpty() && !interp->HasPendingException()) {
                 return (ret.IsHeapObject() && ret.AsHeapObject()->IsJSObject()) ? ret.RawBits() : instance_val.RawBits();
             }
@@ -263,10 +286,17 @@ extern "C" uint64_t Aether_JIT_CallMethod(uint64_t callee_raw, uint64_t receiver
     TaggedValue callee(callee_raw);
     TaggedValue receiver(receiver_raw);
     if (!callee.IsHeapObject() || !callee.AsHeapObject()->IsFunction()) return TaggedValue::Empty().RawBits();
-    // Fast path: canonical Array.prototype.push on a plain writable JSArray (zero vector malloc / CallFunction / HandleScope).
-    if (AETHER_LIKELY(count == 1 && receiver.IsHeapObject() && receiver.AsHeapObject()->IsArray())) {
+    // Fast path: canonical Array.prototype.push / Math.sqrt (zero vector malloc / CallFunction / HandleScope).
+    if (AETHER_LIKELY(count == 1)) {
         if (Realm* realm = Realm::Current()) {
-            if (callee.AsHeapObject() == realm->GetArrayPushFunction()) {
+            HeapObject* callee_ho = callee.AsHeapObject();
+            if (callee_ho == realm->GetMathSqrtFunction()) {
+                TaggedValue a0(args_ptr[0]);
+                if (AETHER_LIKELY(a0.IsNumber())) {
+                    return TaggedValue::FromDouble(std::sqrt(a0.AsNumber())).RawBits();
+                }
+            } else if (receiver.IsHeapObject() && receiver.AsHeapObject()->IsArray() &&
+                       callee_ho == realm->GetArrayPushFunction()) {
                 auto* arr = static_cast<JSArray*>(receiver.AsHeapObject());
                 if (AETHER_LIKELY(!arr->IsFrozen() && arr->IsExtensible() && !arr->GetExtraData() && arr->Length() < kMaxArrayLength)) {
                     arr->Push(TaggedValue(args_ptr[0]));
@@ -284,11 +314,9 @@ extern "C" uint64_t Aether_JIT_CallMethod(uint64_t callee_raw, uint64_t receiver
         auto* fn = static_cast<JSFunction*>(callee.AsHeapObject());
         const BytecodeArray* bc = fn->GetBytecode();
         if (bc && !fn->IsArrow() && !fn->IsAsync() && !fn->IsGenerator()) {
-            auto code_obj = bc->GetTier2SharedCode();
-            if (!code_obj) code_obj = bc->GetTier1SharedCode();
-            if (code_obj) {
-                TaggedValue stack_args[8];
-                for (uint32_t i = 0; i < count; ++i) stack_args[i] = TaggedValue(args_ptr[i]);
+            TaggedValue stack_args[8];
+            for (uint32_t i = 0; i < count; ++i) stack_args[i] = TaggedValue(args_ptr[i]);
+            auto invoke_method = [&](const std::shared_ptr<ExecutableMemory>& code_obj) -> TaggedValue {
                 LexicalEnvironment* prev_env = g_jit_current_env;
                 uint64_t prev_this = g_jit_current_this;
                 if (fn->GetEnvironment()) g_jit_current_env = fn->GetEnvironment();
@@ -296,6 +324,15 @@ extern "C" uint64_t Aether_JIT_CallMethod(uint64_t callee_raw, uint64_t receiver
                 TaggedValue ret = BaselineJIT::Invoke(*code_obj, count ? stack_args : nullptr, count);
                 g_jit_current_env = prev_env;
                 g_jit_current_this = prev_this;
+                return ret;
+            };
+            if (auto t2 = bc->GetTier2SharedCode()) {
+                TaggedValue ret = invoke_method(t2);
+                if (!ret.IsEmpty() && !interp->HasPendingException()) return ret.RawBits();
+                if (interp->HasPendingException()) return TaggedValue::Empty().RawBits();
+            }
+            if (auto t1 = bc->GetTier1SharedCode()) {
+                TaggedValue ret = invoke_method(t1);
                 if (!ret.IsEmpty() && !interp->HasPendingException()) return ret.RawBits();
                 if (interp->HasPendingException()) return TaggedValue::Empty().RawBits();
             }
@@ -315,7 +352,7 @@ extern "C" uint64_t Aether_JIT_CreateObject() {
     Shape* root = interp ? interp->GetRootShape() : (realm ? realm->GetRootShape() : nullptr);
     auto* obj = AllocateRuntime<JSObject>(root);
     if (realm && realm->GetObjectPrototype()) {
-        obj->SetPrototype(realm->GetObjectPrototype());
+        obj->SetInitialPrototype(realm->GetObjectPrototype());
     }
     return TaggedValue::FromHeapObject(obj).RawBits();
 }
@@ -326,7 +363,7 @@ extern "C" uint64_t Aether_JIT_CreateEmptyArray() {
     Shape* root = interp ? interp->GetRootShape() : (realm ? realm->GetRootShape() : nullptr);
     auto* arr = AllocateRuntime<JSArray>(root, 0);
     if (realm && realm->GetArrayPrototype()) {
-        arr->SetPrototype(realm->GetArrayPrototype());
+        arr->SetInitialPrototype(realm->GetArrayPrototype());
     }
     return TaggedValue::FromHeapObject(arr).RawBits();
 }
@@ -2030,8 +2067,8 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
     const uint8_t* pc = start_pc;
     const uint8_t* code_end = code_start + bytecode.Code().size();
     uint32_t osr_backedge_count = 0;
-    const uint8_t* last_osr_target = nullptr;
-    uint32_t cur_loop_hits = 0;
+    const uint8_t* osr_targets[8]{};
+    uint32_t osr_hits[8]{};
 
     if (Realm::Current() && Realm::Current()->GetGlobalObject() &&
         frame.GetThis().IsHeapObject() && frame.GetThis().AsHeapObject() == Realm::Current()->GetGlobalObject()) {
@@ -3980,15 +4017,55 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
                     if (++osr_backedge_count == 4096) {
                         Aether_JIT_TryPromoteTier2(&bytecode);
                     }
-                    if (last_osr_target != pc) {
-                        last_osr_target = pc;
-                        cur_loop_hits = 0;
+                    const size_t osr_idx = (static_cast<size_t>(pc - code_start) ^ (static_cast<size_t>(pc - code_start) >> 3)) & 7U;
+                    if (osr_targets[osr_idx] != pc) {
+                        osr_targets[osr_idx] = pc;
+                        osr_hits[osr_idx] = 0;
                     }
-                    if (++cur_loop_hits == 1024 && !Options::Get().interpreter_only) {
-                        TryOSRScalarObjLoop(bytecode, frame,
-                            static_cast<size_t>(pc - code_start),
-                            jump_op_off,
-                            jump_op_off + 5);
+                    if (++osr_hits[osr_idx] == 64 && !Options::Get().interpreter_only) {
+                        const size_t lstart = static_cast<size_t>(pc - code_start);
+                        const size_t lend = jump_op_off + 5;
+                        if (TryOSRScalarObjLoop(bytecode, frame, lstart, jump_op_off, lend)) {
+                            // Scalar object loop handled.
+                        } else if (auto osr_code = bytecode.GetLoopOSRCode(lstart, lend);
+                                   osr_code || BaselineJIT::CanCompileLoopOSR(bytecode, lstart, lend)) {
+                            if (!osr_code) {
+                                if (auto compiled = BaselineJIT::CompileLoopOSR(bytecode, lstart, lend)) {
+                                    osr_code = std::shared_ptr<ExecutableMemory>(std::move(compiled));
+                                    bytecode.SetLoopOSRCode(lstart, lend, osr_code);
+                                }
+                            }
+                            if (osr_code) {
+                                LexicalEnvironment* prev_env = g_jit_current_env;
+                                uint64_t prev_this = g_jit_current_this;
+                                g_jit_current_env = frame.GetEnvironment();
+                                g_jit_current_this = frame.GetThis().RawBits();
+                                uint32_t deopt_pc = static_cast<uint32_t>(lstart);
+                                bool exited = BaselineJIT::InvokeLoopOSR(
+                                    *osr_code,
+                                    frame.GetRegisters().data(),
+                                    &acc_,
+                                    &deopt_pc);
+                                g_jit_current_env = prev_env;
+                                g_jit_current_this = prev_this;
+                                if (exited) {
+                                    pc = code_start + lend;
+                                    osr_hits[osr_idx] = 0;
+                                } else if (has_pending_exception_) {
+                                    if (frame.HasExceptionHandler()) {
+                                        auto h = frame.PopExceptionHandler();
+                                        pc = h.target_pc;
+                                        frame.SetEnvironment(h.env);
+                                        acc_ = pending_exception_;
+                                        has_pending_exception_ = false;
+                                    } else {
+                                        return pending_exception_;
+                                    }
+                                } else {
+                                    pc = code_start + deopt_pc;
+                                }
+                            }
+                        }
                     }
                     if (AETHER_UNLIKELY(heap.GCAllowed() && (heap.IsSafepointRequested() || Options::Get().gc_at_safepoints))) {
                         heap.CollectAtSafepoint();
@@ -6344,7 +6421,9 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
                     const BytecodeArray* ctor_bc = ctor_fn->GetBytecode();
                     if (ctor_bc && !ctor_fn->IsArrow() && !ctor_fn->IsAsync() && !ctor_fn->IsGenerator() &&
                         !ctor_fn->HasInstanceFields() && call_depth_ < kMaxCallDepth) {
-                        if (auto t1 = ctor_bc->GetTier1SharedCode()) {
+                        auto code_obj = ctor_bc->GetTier2SharedCode();
+                        if (!code_obj) code_obj = ctor_bc->GetTier1SharedCode();
+                        if (code_obj) {
                             if (!ctor_fn->GetEnvironment() && frame.GetEnvironment()) {
                                 ctor_fn->SetEnvironment(frame.GetEnvironment());
                             }
@@ -6355,10 +6434,10 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
                             JSObject* proto = ctor_fn->GetOrCreateConstructorPrototype();
                             auto* instance = AllocateRuntime<JSObject>(GetRootShape());
                             if (proto != nullptr) {
-                                instance->SetPrototype(proto);
+                                instance->SetInitialPrototype(proto);
                             } else if (Realm* realm = Realm::Current()) {
                                 if (JSObject* obj_proto = realm->GetObjectPrototype()) {
-                                    instance->SetPrototype(obj_proto);
+                                    instance->SetInitialPrototype(obj_proto);
                                 }
                             }
                             TaggedValue instance_val = TaggedValue::FromHeapObject(instance);
@@ -6372,11 +6451,27 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
                             if (ctor_fn->GetEnvironment()) g_jit_current_env = ctor_fn->GetEnvironment();
                             g_jit_current_this = instance_val.RawBits();
                             ++call_depth_;
-                            TaggedValue ret = BaselineJIT::Invoke(*t1, arg_count ? stack_args : nullptr, arg_count);
+                            TaggedValue ret = BaselineJIT::Invoke(*code_obj, arg_count ? stack_args : nullptr, arg_count);
                             --call_depth_;
                             g_jit_current_env = prev_env;
                             g_jit_current_this = prev_this;
                             current_new_target_ = prev_target;
+                            if (ret.IsEmpty() && !has_pending_exception_ && code_obj == ctor_bc->GetTier2SharedCode()) {
+                                if (auto t1 = ctor_bc->GetTier1SharedCode()) {
+                                    prev_target = current_new_target_;
+                                    prev_env = g_jit_current_env;
+                                    prev_this = g_jit_current_this;
+                                    current_new_target_ = ctor_val;
+                                    if (ctor_fn->GetEnvironment()) g_jit_current_env = ctor_fn->GetEnvironment();
+                                    g_jit_current_this = instance_val.RawBits();
+                                    ++call_depth_;
+                                    ret = BaselineJIT::Invoke(*t1, arg_count ? stack_args : nullptr, arg_count);
+                                    --call_depth_;
+                                    g_jit_current_env = prev_env;
+                                    g_jit_current_this = prev_this;
+                                    current_new_target_ = prev_target;
+                                }
+                            }
                             if (!ret.IsEmpty() && !has_pending_exception_) {
                                 acc_ = (ret.IsHeapObject() && ret.AsHeapObject()->IsJSObject()) ? ret : instance_val;
                                 break;
@@ -6798,6 +6893,62 @@ TaggedValue Interpreter::RunExecutionLoop(ExecutionFrame& frame, const uint8_t* 
                 (void)slot_id;
 
                 TaggedValue callee_val = frame.GetRegister(callee_reg);
+                // Fast path: invoke already-JIT-compiled user function directly with stack args (zero vector malloc / Execute() frame).
+                if (!Options::Get().interpreter_only && arg_count <= 8 &&
+                    callee_val.IsHeapObject() && callee_val.AsHeapObject()->IsUserFunction()) {
+                    auto* fn = static_cast<JSFunction*>(callee_val.AsHeapObject());
+                    const BytecodeArray* fn_bc = fn->GetBytecode();
+                    if (fn_bc && !fn->IsArrow() && !fn->IsAsync() && !fn->IsGenerator() && call_depth_ < kMaxCallDepth) {
+                        auto t2 = fn_bc->GetTier2SharedCode();
+                        auto t1 = fn_bc->GetTier1SharedCode();
+                        if (t2 || t1) {
+                            if (!fn->GetEnvironment() && frame.GetEnvironment()) {
+                                fn->SetEnvironment(frame.GetEnvironment());
+                            }
+                            TaggedValue stack_args[8];
+                            for (uint8_t i = 0; i < arg_count; ++i) {
+                                stack_args[i] = frame.GetRegister(static_cast<uint8_t>(args_start + i));
+                            }
+                            uint64_t eff_this = (!fn_bc->IsStrict() && Realm::Current() && Realm::Current()->GetGlobalObject())
+                                ? TaggedValue::FromHeapObject(Realm::Current()->GetGlobalObject()).RawBits()
+                                : TaggedValue::Undefined().RawBits();
+                            auto invoke_fn = [&](const std::shared_ptr<ExecutableMemory>& code_obj) -> TaggedValue {
+                                TaggedValue prev_target = current_new_target_;
+                                LexicalEnvironment* prev_env = g_jit_current_env;
+                                uint64_t prev_this = g_jit_current_this;
+                                current_new_target_ = TaggedValue::Undefined();
+                                if (fn->GetEnvironment()) g_jit_current_env = fn->GetEnvironment();
+                                g_jit_current_this = eff_this;
+                                ++call_depth_;
+                                TaggedValue r = BaselineJIT::Invoke(*code_obj, arg_count ? stack_args : nullptr, arg_count);
+                                --call_depth_;
+                                g_jit_current_env = prev_env;
+                                g_jit_current_this = prev_this;
+                                current_new_target_ = prev_target;
+                                return r;
+                            };
+                            TaggedValue ret = TaggedValue::Empty();
+                            if (t2) ret = invoke_fn(t2);
+                            if (ret.IsEmpty() && !has_pending_exception_ && t1) ret = invoke_fn(t1);
+                            if (!ret.IsEmpty() && !has_pending_exception_) {
+                                acc_ = ret;
+                                break;
+                            }
+                            if (has_pending_exception_) {
+                                if (frame.HasExceptionHandler()) {
+                                    auto h = frame.PopExceptionHandler();
+                                    pc = h.target_pc;
+                                    frame.SetEnvironment(h.env);
+                                    acc_ = pending_exception_;
+                                    has_pending_exception_ = false;
+                                } else {
+                                    return pending_exception_;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
                 std::vector<TaggedValue> call_args;
                 call_args.reserve(arg_count);
                 for (uint8_t i = 0; i < arg_count; ++i) {

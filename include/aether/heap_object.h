@@ -894,6 +894,14 @@ public:
         return SetPrototypeSafe(proto);
     }
 
+    // Fast path strictly for freshly allocated objects not yet reachable by JS.
+    void SetInitialPrototype(JSObject* proto) noexcept {
+        prototype_ = proto;
+        if (AETHER_UNLIKELY(IsOld() && proto != nullptr)) {
+            RecordWriteBarrier(this, TaggedValue::FromHeapObject(proto));
+        }
+    }
+
     bool IsDeletedProperty(std::string_view key) const {
         ObjectExtraData* extra = GetExtraData();
         if (!extra || !extra->deleted_properties) return false;

@@ -538,31 +538,66 @@ public:
     void IncrementInvocationCount() const noexcept { invocation_count_.fetch_add(1, std::memory_order_relaxed); }
     void ResetInvocationCount() const noexcept { invocation_count_.store(0, std::memory_order_relaxed); }
 
+    struct LoopOSREntry {
+        size_t start_pc{0};
+        size_t end_pc{0};
+        std::shared_ptr<ExecutableMemory> code;
+    };
+
     const ExecutableMemory* GetTier1Code() const noexcept {
+        if (!has_tier1_.load(std::memory_order_acquire)) return nullptr;
         std::lock_guard<std::mutex> lock(tier_mutex_);
         return tier1_code_.get();
     }
     std::shared_ptr<ExecutableMemory> GetTier1SharedCode() const noexcept {
+        if (!has_tier1_.load(std::memory_order_acquire)) return nullptr;
         std::lock_guard<std::mutex> lock(tier_mutex_);
         return tier1_code_;
     }
     void SetTier1Code(std::shared_ptr<ExecutableMemory> code) const noexcept {
         std::lock_guard<std::mutex> lock(tier_mutex_);
+        has_tier1_.store(code != nullptr, std::memory_order_release);
         tier1_code_ = std::move(code);
     }
 
     const ExecutableMemory* GetTier2Code() const noexcept {
+        if (!has_tier2_.load(std::memory_order_acquire)) return nullptr;
         std::lock_guard<std::mutex> lock(tier_mutex_);
         return tier2_code_.get();
     }
     std::shared_ptr<ExecutableMemory> GetTier2SharedCode() const noexcept {
+        if (!has_tier2_.load(std::memory_order_acquire)) return nullptr;
         std::lock_guard<std::mutex> lock(tier_mutex_);
         return tier2_code_;
     }
     void SetTier2Code(std::shared_ptr<ExecutableMemory> code) const noexcept {
         std::lock_guard<std::mutex> lock(tier_mutex_);
+        has_tier2_.store(code != nullptr, std::memory_order_release);
         tier2_code_ = std::move(code);
         is_compiling_tier2_.store(false, std::memory_order_release);
+    }
+
+    std::shared_ptr<ExecutableMemory> GetLoopOSRCode(size_t start_pc, size_t end_pc) const noexcept {
+        if (!has_loop_osr_.load(std::memory_order_acquire)) return nullptr;
+        std::lock_guard<std::mutex> lock(tier_mutex_);
+        for (const auto& e : loop_osr_entries_) {
+            if (e.start_pc == start_pc && e.end_pc == end_pc) return e.code;
+        }
+        return nullptr;
+    }
+    void SetLoopOSRCode(size_t start_pc, size_t end_pc, std::shared_ptr<ExecutableMemory> code) const {
+        std::lock_guard<std::mutex> lock(tier_mutex_);
+        for (auto& e : loop_osr_entries_) {
+            if (e.start_pc == start_pc && e.end_pc == end_pc) {
+                e.code = std::move(code);
+                has_loop_osr_.store(true, std::memory_order_release);
+                return;
+            }
+        }
+        if (loop_osr_entries_.size() < 16) {
+            loop_osr_entries_.push_back({start_pc, end_pc, std::move(code)});
+            has_loop_osr_.store(true, std::memory_order_release);
+        }
     }
 
     bool TryBeginTier2Compilation() const noexcept {
@@ -578,8 +613,12 @@ public:
 
     void FlushJITCode() const noexcept {
         std::lock_guard<std::mutex> lock(tier_mutex_);
+        has_tier1_.store(false, std::memory_order_release);
+        has_tier2_.store(false, std::memory_order_release);
+        has_loop_osr_.store(false, std::memory_order_release);
         tier1_code_.reset();
         tier2_code_.reset();
+        loop_osr_entries_.clear();
     }
 
     TypeFeedbackVector& GetFeedbackVector() const noexcept { return feedback_; }
@@ -593,9 +632,13 @@ private:
     bool is_strict_{false};
     mutable std::atomic<uint32_t> invocation_count_{0};
     mutable std::atomic<bool> is_compiling_tier2_{false};
+    mutable std::atomic<bool> has_tier1_{false};
+    mutable std::atomic<bool> has_tier2_{false};
+    mutable std::atomic<bool> has_loop_osr_{false};
     mutable std::mutex tier_mutex_;
     mutable std::shared_ptr<ExecutableMemory> tier1_code_{nullptr};
     mutable std::shared_ptr<ExecutableMemory> tier2_code_{nullptr};
+    mutable std::vector<LoopOSREntry> loop_osr_entries_;
     mutable TypeFeedbackVector feedback_;
     std::unordered_map<std::string, uint8_t> register_scope_;
     std::unordered_map<std::string, uint16_t> context_slots_;

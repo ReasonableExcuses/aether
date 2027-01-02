@@ -14,6 +14,7 @@ extern "C" uint64_t Aether_JIT_CurrentThis();
 extern "C" uint64_t Aether_JIT_TryPromoteTier2(const aether::BytecodeArray* bc);
 extern "C" void* Aether_JIT_GetProtoCleanTable();
 extern "C" const void* Aether_JIT_GetProtoAttrEpochPtr();
+extern "C" const uint64_t* Aether_JIT_GetMathSqrtSlot();
 extern "C" uint64_t Aether_JIT_LdaCurrentContextSlot(uint32_t slot);
 extern "C" uint64_t Aether_JIT_LdaContextSlot(uint32_t depth, uint32_t slot);
 extern "C" uint64_t Aether_JIT_CreateObject();
@@ -198,10 +199,95 @@ bool BaselineJIT::CanCompile(const BytecodeArray& bytecode) {
     return true;
 }
 
-std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& bytecode) {
-    if (!CanCompile(bytecode)) {
+bool BaselineJIT::CanCompileLoopOSR(const BytecodeArray& bytecode, size_t start_pc, size_t end_pc) {
+    const auto& code = bytecode.Code();
+    if (start_pc >= end_pc || end_pc > code.size()) return false;
+    std::vector<uint8_t> op_boundary(end_pc - start_pc + 1, 0);
+    std::vector<size_t> jump_targets;
+    size_t pc = start_pc;
+    while (pc < end_pc) {
+        op_boundary[pc - start_pc] = 1;
+        Opcode op = static_cast<Opcode>(code[pc++]);
+        switch (op) {
+            case Opcode::LdaZero: case Opcode::LdaUndefined: case Opcode::LdaNull:
+            case Opcode::LdaTrue: case Opcode::LdaFalse: case Opcode::LdaEmpty:
+            case Opcode::LogicalNot: case Opcode::Negate: case Opcode::BitwiseNot:
+            case Opcode::TestNull: case Opcode::TestUndefined:
+            case Opcode::ToNumber: case Opcode::ToNumeric:
+            case Opcode::Inc: case Opcode::Dec: case Opcode::Debugger:
+            case Opcode::CreateObject: case Opcode::CreateEmptyArrayLiteral:
+                break;
+            case Opcode::LdaSmi: case Opcode::BitwiseAndSmi: case Opcode::BitwiseOrSmi: case Opcode::BitwiseXorSmi:
+                pc += 4; break;
+            case Opcode::LdaConstant: case Opcode::LdaGlobal: case Opcode::LdaCurrentContextSlot: case Opcode::Mov:
+                pc += 2; break;
+            case Opcode::LdaContextSlot:
+                pc += 3; break;
+            case Opcode::LdaNamed: case Opcode::StaNamed:
+                pc += 5; break;
+            case Opcode::LdaKeyed: case Opcode::StaKeyed:
+                pc += 4; break;
+            case Opcode::Call:
+            case Opcode::Construct:
+                if (pc + 5 > end_pc || code[pc + 2] > 8) return false;
+                pc += 5; break;
+            case Opcode::CallMethod:
+                if (pc + 6 > end_pc || code[pc + 3] > 8) return false;
+                pc += 6; break;
+            case Opcode::Star: case Opcode::Ldar:
+            case Opcode::ShiftLeftSmi: case Opcode::ShiftRightSmi: case Opcode::ShiftRightUnsignedSmi:
+            case Opcode::BitwiseAnd: case Opcode::BitwiseOr: case Opcode::BitwiseXor:
+            case Opcode::ShiftLeft: case Opcode::ShiftRight: case Opcode::ShiftRightUnsigned:
+            case Opcode::TestLessThan: case Opcode::TestLessThanOrEqual:
+            case Opcode::TestGreaterThan: case Opcode::TestGreaterThanOrEqual:
+            case Opcode::TestEqual: case Opcode::TestStrictEqual:
+            case Opcode::TestNotEqual: case Opcode::TestStrictNotEqual:
+                pc += 1; break;
+            case Opcode::Add: case Opcode::Sub: case Opcode::Mul: case Opcode::Div: case Opcode::Mod:
+                pc += 3; break;
+            case Opcode::AddSmi: case Opcode::SubSmi: case Opcode::MulSmi: case Opcode::DivSmi: case Opcode::ModSmi:
+                pc += 6; break;
+            case Opcode::Jump: case Opcode::JumpIfTrue: case Opcode::JumpIfFalse:
+            case Opcode::JumpIfNotNullish: case Opcode::JumpIfNullish:
+            case Opcode::JumpIfUndefined: case Opcode::JumpIfNotUndefined:
+            case Opcode::JumpIfNull: case Opcode::JumpIfNotNull: {
+                if (pc + 4 > end_pc) return false;
+                int32_t off = static_cast<int32_t>(
+                    static_cast<uint32_t>(code[pc]) |
+                    (static_cast<uint32_t>(code[pc + 1]) << 8) |
+                    (static_cast<uint32_t>(code[pc + 2]) << 16) |
+                    (static_cast<uint32_t>(code[pc + 3]) << 24));
+                pc += 4;
+                int64_t tgt = static_cast<int64_t>(pc) + off;
+                if (tgt < static_cast<int64_t>(start_pc) || tgt > static_cast<int64_t>(end_pc)) return false;
+                jump_targets.push_back(static_cast<size_t>(tgt));
+                break;
+            }
+            default:
+                return false;
+        }
+        if (pc > end_pc) return false;
+    }
+    if (pc != end_pc) return false;
+    op_boundary[end_pc - start_pc] = 1;
+    for (size_t tgt : jump_targets) {
+        if (!op_boundary[tgt - start_pc]) return false;
+    }
+    return true;
+}
+
+static std::unique_ptr<ExecutableMemory> CompileBaselineImpl(const BytecodeArray& bytecode, size_t start_pc, size_t end_pc, bool is_osr) {
+    if (!is_osr && !BaselineJIT::CanCompile(bytecode)) {
         return nullptr;
     }
+    if (is_osr && !BaselineJIT::CanCompileLoopOSR(bytecode, start_pc, end_pc)) {
+        return nullptr;
+    }
+    const X86Reg reg_base = is_osr ? X86Reg::R14 : X86Reg::RBP;
+    auto reg_disp = [is_osr](uint8_t r) -> int32_t {
+        return is_osr ? static_cast<int32_t>(r) * 8 : -(56 + (static_cast<int32_t>(r) + 1) * 8);
+    };
+
 
     // Setup runtime JSFunction/JSObject/FeedbackSlot field offsets for inline GC-safe fast paths
     JSFunction dummy_fn("", static_cast<const BytecodeArray*>(nullptr));
@@ -222,8 +308,8 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
     bool has_alloc_for_env = false;
     {
         const auto& scan_code = bytecode.Code();
-        size_t s = 0;
-        while (s < scan_code.size()) {
+        size_t s = start_pc;
+        while (s < end_pc) {
             Opcode sop = static_cast<Opcode>(scan_code[s++]);
             switch (sop) {
                 case Opcode::LdaCurrentContextSlot:
@@ -263,7 +349,7 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
             }
         }
     }
-    const bool inline_cur_ctx_env = uses_cur_ctx_slot && !has_alloc_for_env;
+    const bool inline_cur_ctx_env = !is_osr && uses_cur_ctx_slot && !has_alloc_for_env;
     alignas(JSArray) char dummy_arr_buf[sizeof(JSArray)]{};
     const int32_t kArrElemsOffset = reinterpret_cast<const JSArray*>(dummy_arr_buf)->ElementsByteOffset();
     alignas(LexicalEnvironment) char dummy_env_buf[sizeof(LexicalEnvironment)]{};
@@ -283,8 +369,18 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
     size_t stack_frame_size = ((bytecode.RegisterCount() + 4) * 8 + 144 + 15) & ~static_cast<size_t>(15);
     const int32_t kOSRCounterOffset = -(56 + static_cast<int32_t>(stack_frame_size) - 8);
     const int32_t kThisSlotOffset = -(56 + static_cast<int32_t>(stack_frame_size) - 16);
+    const int32_t kDeoptPcPtrOffset = -(56 + static_cast<int32_t>(stack_frame_size) - 24);
     const uint32_t kOSRBackedgeThreshold = 4096;
     JITLabel deopt_bailout_label, body_entry_label, self_entry_label;
+    if (is_osr) {
+        // Loop OSR entry: (uint64_t* regs, uint64_t* acc_io, uint32_t* out_deopt_pc)
+        masm.Prologue(stack_frame_size);
+        masm.MovRegReg(X86Reg::R14, kJITArg0Reg);
+        masm.MovRegReg(X86Reg::R15, kJITArg1Reg);
+        masm.MovRegToMem(X86Reg::RBP, kDeoptPcPtrOffset, kJITArg2Reg);
+        masm.MovMemToReg(X86Reg::RAX, X86Reg::R15, 0);
+        masm.Jmp(body_entry_label);
+    } else {
     // Outer entry (called by BaselineJIT::Invoke): initializes R12 recursion budget & R13 env cache.
     masm.Prologue(stack_frame_size);
     masm.MovRegImm32(X86Reg::R12, 512);
@@ -337,7 +433,9 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
         masm.Bind(no_rec_promote);
     }
 
+    }
     masm.Bind(body_entry_label);
+    if (!is_osr) {
     masm.MovRegImm32(X86Reg::RAX, kOSRBackedgeThreshold);
     masm.MovRegToMem(X86Reg::RBP, kOSRCounterOffset, X86Reg::RAX);
 
@@ -354,15 +452,16 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
         masm.Bind(missing_parameter);
         masm.MovRegImm64(X86Reg::RAX, TaggedValue::Undefined().RawBits());
         masm.Bind(parameter_ready);
-        masm.MovRegToMem(X86Reg::RBP, GetRegisterOffset(static_cast<uint8_t>(i)), X86Reg::RAX);
+        masm.MovRegToMem(X86Reg::RBP, -(56 + (static_cast<int32_t>(i) + 1) * 8), X86Reg::RAX);
+    }
     }
 
     // Mark bytecode offsets targeted by branches so peepholes never skip a label.
     const auto& code = bytecode.Code();
     std::vector<uint8_t> is_jump_target(code.size() + 1, 0);
     {
-        size_t scan = 0;
-        while (scan < code.size()) {
+        size_t scan = start_pc;
+        while (scan < end_pc) {
             Opcode sop = static_cast<Opcode>(code[scan++]);
             switch (sop) {
                 case Opcode::LdaZero: case Opcode::LdaUndefined: case Opcode::LdaNull:
@@ -419,7 +518,7 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
         }
     }
     auto next_is_or_zero = [&](size_t off) -> bool {
-        if (off + 5 > code.size() || is_jump_target[off]) return false;
+        if (off + 5 > end_pc || is_jump_target[off]) return false;
         if (static_cast<Opcode>(code[off]) != Opcode::BitwiseOrSmi) return false;
         int32_t imm = static_cast<int32_t>(code[off + 1] | (code[off + 2] << 8) | (code[off + 3] << 16) | (code[off + 4] << 24));
         return imm == 0;
@@ -428,11 +527,25 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
     // Label per bytecode offset
     std::vector<JITLabel> labels(code.size() + 1);
 
-    size_t pc = 0;
+    struct OSRDeoptStub {
+        size_t op_pc{0};
+        JITLabel label;
+        bool keep_acc{false};
+    };
+    std::vector<OSRDeoptStub> osr_deopt_stubs;
+    if (is_osr) osr_deopt_stubs.reserve(128);
+    size_t pc = start_pc;
 
-    while (pc < code.size()) {
+    while (pc < end_pc) {
+        const size_t op_pc = pc;
         masm.Bind(labels[pc]);
         Opcode op = static_cast<Opcode>(code[pc++]);
+        JITLabel* cur_deopt_ptr = &deopt_bailout_label;
+        if (is_osr) {
+            osr_deopt_stubs.push_back({op_pc, JITLabel{}, op == Opcode::StaNamed || op == Opcode::StaKeyed});
+            cur_deopt_ptr = &osr_deopt_stubs.back().label;
+        }
+        JITLabel& cur_deopt = *cur_deopt_ptr;
 
         switch (op) {
             case Opcode::LdaZero: {
@@ -480,19 +593,19 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
             }
             case Opcode::Star: {
                 uint8_t reg = code[pc++];
-                masm.MovRegToMem(X86Reg::RBP, GetRegisterOffset(reg), X86Reg::RAX);
+                masm.MovRegToMem(reg_base, reg_disp(reg), X86Reg::RAX);
                 break;
             }
             case Opcode::Ldar: {
                 uint8_t reg = code[pc++];
-                masm.MovMemToReg(X86Reg::RAX, X86Reg::RBP, GetRegisterOffset(reg));
+                masm.MovMemToReg(X86Reg::RAX, reg_base, reg_disp(reg));
                 break;
             }
             case Opcode::Mov: {
                 uint8_t src = code[pc++];
                 uint8_t dst = code[pc++];
-                masm.MovMemToReg(X86Reg::RAX, X86Reg::RBP, GetRegisterOffset(src));
-                masm.MovRegToMem(X86Reg::RBP, GetRegisterOffset(dst), X86Reg::RAX);
+                masm.MovMemToReg(X86Reg::RAX, reg_base, reg_disp(src));
+                masm.MovRegToMem(reg_base, reg_disp(dst), X86Reg::RAX);
                 break;
             }
             case Opcode::LdaThis:
@@ -518,10 +631,17 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
                 uint16_t slot_id = static_cast<uint16_t>(code[pc] | (code[pc + 1] << 8)); pc += 2;
                 const uint32_t packed = static_cast<uint32_t>(name_idx) | (static_cast<uint32_t>(slot_id) << 16);
                 FeedbackSlot* fb_ptr = const_cast<BytecodeArray&>(bytecode).GetFeedbackVector().GetSlotPtr(slot_id);
+                bool is_length_key = false;
+                if (name_idx < bytecode.Constants().size()) {
+                    TaggedValue nv = bytecode.Constants()[name_idx];
+                    if (nv.IsHeapObject() && nv.AsHeapObject()->IsString()) {
+                        is_length_key = (static_cast<JSString*>(nv.AsHeapObject())->View() == "length");
+                    }
+                }
 
                 // Inline monomorphic own-slot IC fast path (zero C++ call for hot property reads!)
                 JITLabel slow_load, load_done;
-                masm.MovMemToReg(X86Reg::RAX, X86Reg::RBP, GetRegisterOffset(obj_reg));
+                masm.MovMemToReg(X86Reg::RAX, reg_base, reg_disp(obj_reg));
                 masm.MovRegReg(X86Reg::RCX, X86Reg::RAX);
                 masm.ShrRegImm8(X86Reg::RCX, 48);
                 masm.CmpRegImm32(X86Reg::RCX, 0x7FFA);
@@ -530,6 +650,23 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
                 masm.MovRegImm64(X86Reg::R8, TaggedValue::kPayloadMask);
                 masm.AndRegReg(X86Reg::RCX, X86Reg::R8); // RCX = HeapObject*
                 masm.MovzxByteMemToReg(X86Reg::R8, X86Reg::RCX, kTypeOffset);
+                if (is_length_key) {
+                    JITLabel not_array_len, arr_len_zero;
+                    masm.CmpRegImm32(X86Reg::R8, static_cast<int32_t>(HeapObjectType::JSArray));
+                    masm.Jcc(Condition::NotEqual, not_array_len);
+                    masm.MovMemToReg(X86Reg::RDX, X86Reg::RCX, kArrElemsOffset);
+                    masm.TestRegReg(X86Reg::RDX, X86Reg::RDX);
+                    masm.Jcc(Condition::Equal, arr_len_zero);
+                    masm.MovMemToReg(X86Reg::RAX, X86Reg::RDX, static_cast<int32_t>(sizeof(HeapObject)));
+                    masm.AndRegImm32(X86Reg::RAX, 0x7FFFFFFF);
+                    masm.MovRegImm64(X86Reg::RDX, TaggedValue::kTagSmi);
+                    masm.OrRegReg(X86Reg::RAX, X86Reg::RDX);
+                    masm.Jmp(load_done);
+                    masm.Bind(arr_len_zero);
+                    masm.MovRegImm64(X86Reg::RAX, TaggedValue::FromSmi(0).RawBits());
+                    masm.Jmp(load_done);
+                    masm.Bind(not_array_len);
+                }
                 masm.CmpRegImm32(X86Reg::R8, static_cast<int32_t>(HeapObjectType::JSObject));
                 masm.Jcc(Condition::NotEqual, slow_load);
                 // Check extra_bits == 0 or (extra_bits & 1) == 1 (no accessors/deleted!)
@@ -598,7 +735,7 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
 
                 masm.Bind(slow_load);
                 masm.MovRegImm64(kJITArg0Reg, kSelfBytecodeAddr);
-                masm.MovMemToReg(kJITArg1Reg, X86Reg::RBP, GetRegisterOffset(obj_reg));
+                masm.MovMemToReg(kJITArg1Reg, reg_base, reg_disp(obj_reg));
                 masm.MovRegImm32(kJITArg2Reg, packed);
                 masm.SubRspImm32(40);
                 masm.MovRegImm64(X86Reg::R10, reinterpret_cast<uint64_t>(&Aether_JIT_LdaNamed));
@@ -606,12 +743,12 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
                 masm.AddRspImm32(40);
                 masm.MovRegImm64(X86Reg::RCX, TaggedValue::Empty().RawBits());
                 masm.CmpRegReg(X86Reg::RAX, X86Reg::RCX);
-                masm.Jcc(Condition::Equal, deopt_bailout_label);
+                masm.Jcc(Condition::Equal, cur_deopt);
                 masm.Bind(load_done);
                 // Guard empty slot on fast path
                 masm.MovRegImm64(X86Reg::RCX, TaggedValue::Empty().RawBits());
                 masm.CmpRegReg(X86Reg::RAX, X86Reg::RCX);
-                masm.Jcc(Condition::Equal, deopt_bailout_label);
+                masm.Jcc(Condition::Equal, cur_deopt);
                 break;
             }
             case Opcode::StaNamed: {
@@ -623,7 +760,7 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
 
                 // Inline monomorphic in-object StaNamed IC (young, extensible, non-frozen JSObject -> zero C++ call, zero write barrier!)
                 JITLabel slow_store, store_done;
-                masm.MovMemToReg(X86Reg::RCX, X86Reg::RBP, GetRegisterOffset(obj_reg));
+                masm.MovMemToReg(X86Reg::RCX, reg_base, reg_disp(obj_reg));
                 masm.MovRegReg(X86Reg::R8, X86Reg::RCX);
                 masm.ShrRegImm8(X86Reg::R8, 48);
                 masm.CmpRegImm32(X86Reg::R8, 0x7FFA);
@@ -802,16 +939,17 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
                 masm.Jmp(store_done);
 
                 masm.Bind(slow_store);
+                if (is_osr) masm.MovRegToMem(X86Reg::R15, 0, X86Reg::RAX);
                 masm.MovRegReg(kJITArg3Reg, X86Reg::RAX);
                 masm.MovRegImm64(kJITArg0Reg, kSelfBytecodeAddr);
-                masm.MovMemToReg(kJITArg1Reg, X86Reg::RBP, GetRegisterOffset(obj_reg));
+                masm.MovMemToReg(kJITArg1Reg, reg_base, reg_disp(obj_reg));
                 masm.MovRegImm32(kJITArg2Reg, packed);
                 masm.SubRspImm32(40);
                 masm.MovRegImm64(X86Reg::R10, reinterpret_cast<uint64_t>(&Aether_JIT_StaNamed));
                 masm.CallReg(X86Reg::R10);
                 masm.AddRspImm32(40);
                 masm.TestRegReg(X86Reg::RAX, X86Reg::RAX);
-                masm.Jcc(Condition::Equal, deopt_bailout_label);
+                masm.Jcc(Condition::Equal, cur_deopt);
                 masm.Bind(store_done);
                 break;
             }
@@ -821,7 +959,7 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
                 pc += 2; // slot
                 // Fast path: JSArray[Smi] direct bounds-checked element load
                 JITLabel slow_keyed, keyed_done;
-                masm.MovMemToReg(X86Reg::RCX, X86Reg::RBP, GetRegisterOffset(obj_reg));
+                masm.MovMemToReg(X86Reg::RCX, reg_base, reg_disp(obj_reg));
                 masm.MovRegReg(X86Reg::R8, X86Reg::RCX);
                 masm.ShrRegImm8(X86Reg::R8, 48);
                 masm.CmpRegImm32(X86Reg::R8, 0x7FFA);
@@ -831,7 +969,7 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
                 masm.MovzxByteMemToReg(X86Reg::R8, X86Reg::RCX, kTypeOffset);
                 masm.CmpRegImm32(X86Reg::R8, static_cast<int32_t>(HeapObjectType::JSArray));
                 masm.Jcc(Condition::NotEqual, slow_keyed);
-                masm.MovMemToReg(X86Reg::RDX, X86Reg::RBP, GetRegisterOffset(key_reg));
+                masm.MovMemToReg(X86Reg::RDX, reg_base, reg_disp(key_reg));
                 masm.TestSmiAndBranchIfNot(X86Reg::RDX, slow_keyed);
                 masm.Movsxd(X86Reg::RDX, X86Reg::RDX);
                 masm.CmpRegImm32(X86Reg::RDX, 0);
@@ -853,15 +991,15 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
                 masm.Jmp(keyed_done);
 
                 masm.Bind(slow_keyed);
-                masm.MovMemToReg(kJITArg0Reg, X86Reg::RBP, GetRegisterOffset(obj_reg));
-                masm.MovMemToReg(kJITArg1Reg, X86Reg::RBP, GetRegisterOffset(key_reg));
+                masm.MovMemToReg(kJITArg0Reg, reg_base, reg_disp(obj_reg));
+                masm.MovMemToReg(kJITArg1Reg, reg_base, reg_disp(key_reg));
                 masm.SubRspImm32(40);
                 masm.MovRegImm64(X86Reg::R10, reinterpret_cast<uint64_t>(&Aether_JIT_LdaKeyed));
                 masm.CallReg(X86Reg::R10);
                 masm.AddRspImm32(40);
                 masm.MovRegImm64(X86Reg::RCX, TaggedValue::Empty().RawBits());
                 masm.CmpRegReg(X86Reg::RAX, X86Reg::RCX);
-                masm.Jcc(Condition::Equal, deopt_bailout_label);
+                masm.Jcc(Condition::Equal, cur_deopt);
                 masm.Bind(keyed_done);
                 break;
             }
@@ -869,15 +1007,16 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
                 uint8_t obj_reg = code[pc++];
                 uint8_t key_reg = code[pc++];
                 pc += 2; // slot
+                if (is_osr) masm.MovRegToMem(X86Reg::R15, 0, X86Reg::RAX);
                 masm.MovRegReg(kJITArg2Reg, X86Reg::RAX);
-                masm.MovMemToReg(kJITArg0Reg, X86Reg::RBP, GetRegisterOffset(obj_reg));
-                masm.MovMemToReg(kJITArg1Reg, X86Reg::RBP, GetRegisterOffset(key_reg));
+                masm.MovMemToReg(kJITArg0Reg, reg_base, reg_disp(obj_reg));
+                masm.MovMemToReg(kJITArg1Reg, reg_base, reg_disp(key_reg));
                 masm.SubRspImm32(40);
                 masm.MovRegImm64(X86Reg::R10, reinterpret_cast<uint64_t>(&Aether_JIT_StaKeyed));
                 masm.CallReg(X86Reg::R10);
                 masm.AddRspImm32(40);
                 masm.TestRegReg(X86Reg::RAX, X86Reg::RAX);
-                masm.Jcc(Condition::Equal, deopt_bailout_label);
+                masm.Jcc(Condition::Equal, cur_deopt);
                 break;
             }
             case Opcode::Construct: {
@@ -885,12 +1024,12 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
                 uint8_t args_start = code[pc++];
                 uint8_t arg_count = code[pc++];
                 pc += 2; // slot
-                const int32_t args_base_disp = GetRegisterOffset(static_cast<uint8_t>(bytecode.RegisterCount())) - static_cast<int32_t>(arg_count * 8);
+                const int32_t args_base_disp = -(56 + (static_cast<int32_t>(bytecode.RegisterCount()) + 1) * 8) - static_cast<int32_t>(arg_count * 8);
                 for (uint8_t i = 0; i < arg_count; ++i) {
-                    masm.MovMemToReg(X86Reg::RCX, X86Reg::RBP, GetRegisterOffset(static_cast<uint8_t>(args_start + i)));
+                    masm.MovMemToReg(X86Reg::RCX, reg_base, reg_disp(static_cast<uint8_t>(args_start + i)));
                     masm.MovRegToMem(X86Reg::RBP, args_base_disp + static_cast<int32_t>(i * 8), X86Reg::RCX);
                 }
-                masm.MovMemToReg(kJITArg0Reg, X86Reg::RBP, GetRegisterOffset(ctor_reg));
+                masm.MovMemToReg(kJITArg0Reg, reg_base, reg_disp(ctor_reg));
                 masm.LeaMemToReg(kJITArg1Reg, X86Reg::RBP, args_base_disp);
                 masm.MovRegImm32(kJITArg2Reg, static_cast<uint32_t>(arg_count));
                 masm.SubRspImm32(40);
@@ -908,7 +1047,7 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
                 }
                 masm.MovRegImm64(X86Reg::RCX, TaggedValue::Empty().RawBits());
                 masm.CmpRegReg(X86Reg::RAX, X86Reg::RCX);
-                masm.Jcc(Condition::Equal, deopt_bailout_label);
+                masm.Jcc(Condition::Equal, cur_deopt);
                 break;
             }
             case Opcode::CallMethod: {
@@ -917,13 +1056,30 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
                 uint8_t args_start = code[pc++];
                 uint8_t arg_count = code[pc++];
                 pc += 2; // slot
-                const int32_t args_base_disp = GetRegisterOffset(static_cast<uint8_t>(bytecode.RegisterCount())) - static_cast<int32_t>(arg_count * 8);
+                JITLabel cm_done;
+                if (arg_count == 1) {
+                    if (const uint64_t* sqrt_slot = Aether_JIT_GetMathSqrtSlot()) {
+                        JITLabel not_sqrt;
+                        masm.MovRegImm64(X86Reg::R10, reinterpret_cast<uint64_t>(sqrt_slot));
+                        masm.MovMemToReg(X86Reg::R10, X86Reg::R10, 0);
+                        masm.MovMemToReg(X86Reg::RCX, reg_base, reg_disp(callee_reg));
+                        masm.CmpRegReg(X86Reg::RCX, X86Reg::R10);
+                        masm.Jcc(Condition::NotEqual, not_sqrt);
+                        masm.MovMemToReg(X86Reg::RCX, reg_base, reg_disp(args_start));
+                        EmitLoadAsDouble(masm, 0, X86Reg::RCX, not_sqrt);
+                        masm.Sqrtsd(0, 0);
+                        EmitBoxDouble(masm);
+                        masm.Jmp(cm_done);
+                        masm.Bind(not_sqrt);
+                    }
+                }
+                const int32_t args_base_disp = -(56 + (static_cast<int32_t>(bytecode.RegisterCount()) + 1) * 8) - static_cast<int32_t>(arg_count * 8);
                 for (uint8_t i = 0; i < arg_count; ++i) {
-                    masm.MovMemToReg(X86Reg::RCX, X86Reg::RBP, GetRegisterOffset(static_cast<uint8_t>(args_start + i)));
+                    masm.MovMemToReg(X86Reg::RCX, reg_base, reg_disp(static_cast<uint8_t>(args_start + i)));
                     masm.MovRegToMem(X86Reg::RBP, args_base_disp + static_cast<int32_t>(i * 8), X86Reg::RCX);
                 }
-                masm.MovMemToReg(kJITArg0Reg, X86Reg::RBP, GetRegisterOffset(callee_reg));
-                masm.MovMemToReg(kJITArg1Reg, X86Reg::RBP, GetRegisterOffset(this_reg));
+                masm.MovMemToReg(kJITArg0Reg, reg_base, reg_disp(callee_reg));
+                masm.MovMemToReg(kJITArg1Reg, reg_base, reg_disp(this_reg));
                 masm.LeaMemToReg(kJITArg2Reg, X86Reg::RBP, args_base_disp);
                 masm.MovRegImm32(kJITArg3Reg, static_cast<uint32_t>(arg_count));
                 masm.SubRspImm32(40);
@@ -932,7 +1088,8 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
                 masm.AddRspImm32(40);
                 masm.MovRegImm64(X86Reg::RCX, TaggedValue::Empty().RawBits());
                 masm.CmpRegReg(X86Reg::RAX, X86Reg::RCX);
-                masm.Jcc(Condition::Equal, deopt_bailout_label);
+                masm.Jcc(Condition::Equal, cur_deopt);
+                masm.Bind(cm_done);
                 break;
             }
             case Opcode::LdaCurrentContextSlot: {
@@ -967,7 +1124,7 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
                 }
                 masm.MovRegImm64(X86Reg::RCX, TaggedValue::Empty().RawBits());
                 masm.CmpRegReg(X86Reg::RAX, X86Reg::RCX);
-                masm.Jcc(Condition::Equal, deopt_bailout_label);
+                masm.Jcc(Condition::Equal, cur_deopt);
                 break;
             }
             case Opcode::LdaContextSlot: {
@@ -982,7 +1139,7 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
                 masm.AddRspImm32(40);
                 masm.MovRegImm64(X86Reg::RCX, TaggedValue::Empty().RawBits());
                 masm.CmpRegReg(X86Reg::RAX, X86Reg::RCX);
-                masm.Jcc(Condition::Equal, deopt_bailout_label);
+                masm.Jcc(Condition::Equal, cur_deopt);
                 break;
             }
             case Opcode::LdaGlobal: {
@@ -996,7 +1153,7 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
                 masm.AddRspImm32(40);
                 masm.MovRegImm64(X86Reg::RCX, TaggedValue::Empty().RawBits());
                 masm.CmpRegReg(X86Reg::RAX, X86Reg::RCX);
-                masm.Jcc(Condition::Equal, deopt_bailout_label);
+                masm.Jcc(Condition::Equal, cur_deopt);
                 break;
             }
             case Opcode::Call: {
@@ -1007,16 +1164,16 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
 
                 // Stage args in ascending order at [rbp - frame_args_base + i*8]
                 // (frame_args_base is below all virtual regs; caller RSP stays 16B aligned).
-                const int32_t args_base_disp = GetRegisterOffset(static_cast<uint8_t>(bytecode.RegisterCount())) - static_cast<int32_t>(arg_count * 8);
+                const int32_t args_base_disp = -(56 + (static_cast<int32_t>(bytecode.RegisterCount()) + 1) * 8) - static_cast<int32_t>(arg_count * 8);
                 for (uint8_t i = 0; i < arg_count; ++i) {
-                    masm.MovMemToReg(X86Reg::RCX, X86Reg::RBP, GetRegisterOffset(static_cast<uint8_t>(args_start + i)));
+                    masm.MovMemToReg(X86Reg::RCX, reg_base, reg_disp(static_cast<uint8_t>(args_start + i)));
                     masm.MovRegToMem(X86Reg::RBP, args_base_disp + static_cast<int32_t>(i * 8), X86Reg::RCX);
                 }
-                masm.MovMemToReg(X86Reg::RAX, X86Reg::RBP, GetRegisterOffset(callee_reg));
+                masm.MovMemToReg(X86Reg::RAX, reg_base, reg_disp(callee_reg));
 
                 // Fast path: direct native self-recursion check (GC-relocation safe; skipped if LdaThis is used!)
                 JITLabel slow_call, call_done;
-                if (!uses_lda_this) {
+                if (!is_osr && !uses_lda_this) {
                 masm.MovRegReg(X86Reg::RCX, X86Reg::RAX);
                 masm.ShrRegImm8(X86Reg::RCX, 48);
                 masm.CmpRegImm32(X86Reg::RCX, 0x7FFA);
@@ -1067,7 +1224,7 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
                 masm.Bind(call_done);
                 masm.MovRegImm64(X86Reg::RCX, TaggedValue::Empty().RawBits());
                 masm.CmpRegReg(X86Reg::RAX, X86Reg::RCX);
-                masm.Jcc(Condition::Equal, deopt_bailout_label);
+                masm.Jcc(Condition::Equal, cur_deopt);
                 break;
             }
             case Opcode::Add: {
@@ -1076,21 +1233,21 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
                 const bool wrap_i32 = next_is_or_zero(pc);
                 if (wrap_i32) pc += 5;
                 JITLabel not_both_smi, done_add;
-                masm.MovMemToReg(X86Reg::RCX, X86Reg::RBP, GetRegisterOffset(reg));
+                masm.MovMemToReg(X86Reg::RCX, reg_base, reg_disp(reg));
                 masm.TestSmiAndBranchIfNot(X86Reg::RAX, not_both_smi);
                 masm.TestSmiAndBranchIfNot(X86Reg::RCX, not_both_smi);
                 masm.Movsxd(X86Reg::RDX, X86Reg::RAX);
                 masm.Movsxd(X86Reg::R8, X86Reg::RCX);
                 masm.AddRegReg32(X86Reg::RDX, X86Reg::R8);
                 if (!wrap_i32) {
-                    masm.Jcc(Condition::Overflow, deopt_bailout_label);
+                    masm.Jcc(Condition::Overflow, cur_deopt);
                 }
                 masm.MovRegReg32(X86Reg::RAX, X86Reg::RDX);
                 masm.MovRegImm64(X86Reg::RCX, TaggedValue::kTagSmi);
                 masm.OrRegReg(X86Reg::RAX, X86Reg::RCX);
                 masm.Jmp(done_add);
                 masm.Bind(not_both_smi);
-                if (wrap_i32) masm.Jmp(deopt_bailout_label);
+                if (wrap_i32) masm.Jmp(cur_deopt);
                 {
                     JITLabel try_double_add;
                     // If either operand is a JSString, handle via Aether_JIT_AddString without deopting to interpreter!
@@ -1117,8 +1274,9 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
                     masm.CmpRegImm32(X86Reg::R8, static_cast<int32_t>(HeapObjectType::String));
                     masm.Jcc(Condition::NotEqual, try_double_add);
                     masm.Bind(call_str_add);
-                    masm.MovRegReg(kJITArg0Reg, X86Reg::RAX);
+                    if (is_osr) masm.MovRegToMem(X86Reg::R15, 0, X86Reg::RAX);
                     masm.MovRegReg(kJITArg1Reg, X86Reg::RCX);
+                    masm.MovRegReg(kJITArg0Reg, X86Reg::RAX);
                     masm.SubRspImm32(40);
                     masm.MovRegImm64(X86Reg::R10, reinterpret_cast<uint64_t>(&Aether_JIT_AddString));
                     masm.CallReg(X86Reg::R10);
@@ -1134,12 +1292,16 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
                     }
                     masm.MovRegImm64(X86Reg::RCX, TaggedValue::Empty().RawBits());
                     masm.CmpRegReg(X86Reg::RAX, X86Reg::RCX);
-                    masm.Jcc(Condition::Equal, deopt_bailout_label);
+                    JITLabel str_add_ok;
+                    masm.Jcc(Condition::NotEqual, str_add_ok);
+                    if (is_osr) masm.MovMemToReg(X86Reg::RAX, X86Reg::R15, 0);
+                    masm.Jmp(cur_deopt);
+                    masm.Bind(str_add_ok);
                     masm.Jmp(done_add);
                     masm.Bind(try_double_add);
                 }
-                EmitLoadAsDouble(masm, 0, X86Reg::RAX, deopt_bailout_label);
-                EmitLoadAsDouble(masm, 1, X86Reg::RCX, deopt_bailout_label);
+                EmitLoadAsDouble(masm, 0, X86Reg::RAX, cur_deopt);
+                EmitLoadAsDouble(masm, 1, X86Reg::RCX, cur_deopt);
                 masm.Addsd(0, 1);
                 EmitBoxDouble(masm);
                 masm.Bind(done_add);
@@ -1151,23 +1313,23 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
                 const bool wrap_i32 = next_is_or_zero(pc);
                 if (wrap_i32) pc += 5;
                 JITLabel not_both_smi, done_sub;
-                masm.MovMemToReg(X86Reg::RCX, X86Reg::RBP, GetRegisterOffset(reg));
+                masm.MovMemToReg(X86Reg::RCX, reg_base, reg_disp(reg));
                 masm.TestSmiAndBranchIfNot(X86Reg::RAX, not_both_smi);
                 masm.TestSmiAndBranchIfNot(X86Reg::RCX, not_both_smi);
                 masm.Movsxd(X86Reg::RDX, X86Reg::RAX);
                 masm.Movsxd(X86Reg::R8, X86Reg::RCX);
                 masm.SubRegReg32(X86Reg::RDX, X86Reg::R8);
                 if (!wrap_i32) {
-                    masm.Jcc(Condition::Overflow, deopt_bailout_label);
+                    masm.Jcc(Condition::Overflow, cur_deopt);
                 }
                 masm.MovRegReg32(X86Reg::RAX, X86Reg::RDX);
                 masm.MovRegImm64(X86Reg::RCX, TaggedValue::kTagSmi);
                 masm.OrRegReg(X86Reg::RAX, X86Reg::RCX);
                 masm.Jmp(done_sub);
                 masm.Bind(not_both_smi);
-                if (wrap_i32) masm.Jmp(deopt_bailout_label);
-                EmitLoadAsDouble(masm, 0, X86Reg::RAX, deopt_bailout_label);
-                EmitLoadAsDouble(masm, 1, X86Reg::RCX, deopt_bailout_label);
+                if (wrap_i32) masm.Jmp(cur_deopt);
+                EmitLoadAsDouble(masm, 0, X86Reg::RAX, cur_deopt);
+                EmitLoadAsDouble(masm, 1, X86Reg::RCX, cur_deopt);
                 masm.Subsd(0, 1);
                 EmitBoxDouble(masm);
                 masm.Bind(done_sub);
@@ -1177,7 +1339,7 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
                 uint8_t reg = code[pc++];
                 pc += 2;
                 JITLabel not_both_smi, done_mul;
-                masm.MovMemToReg(X86Reg::RCX, X86Reg::RBP, GetRegisterOffset(reg));
+                masm.MovMemToReg(X86Reg::RCX, reg_base, reg_disp(reg));
                 masm.TestSmiAndBranchIfNot(X86Reg::RAX, not_both_smi);
                 masm.TestSmiAndBranchIfNot(X86Reg::RCX, not_both_smi);
                 masm.Movsxd(X86Reg::RDX, X86Reg::RAX);
@@ -1198,8 +1360,8 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
                 masm.OrRegReg(X86Reg::RAX, X86Reg::RCX);
                 masm.Jmp(done_mul);
                 masm.Bind(not_both_smi);
-                EmitLoadAsDouble(masm, 0, X86Reg::RAX, deopt_bailout_label);
-                EmitLoadAsDouble(masm, 1, X86Reg::RCX, deopt_bailout_label);
+                EmitLoadAsDouble(masm, 0, X86Reg::RAX, cur_deopt);
+                EmitLoadAsDouble(masm, 1, X86Reg::RCX, cur_deopt);
                 masm.Mulsd(0, 1);
                 EmitBoxDouble(masm);
                 masm.Bind(done_mul);
@@ -1209,7 +1371,7 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
                 uint8_t reg = code[pc++];
                 pc += 2;
                 JITLabel not_both_smi, done_div;
-                masm.MovMemToReg(X86Reg::RCX, X86Reg::RBP, GetRegisterOffset(reg));
+                masm.MovMemToReg(X86Reg::RCX, reg_base, reg_disp(reg));
                 masm.TestSmiAndBranchIfNot(X86Reg::RAX, not_both_smi);
                 masm.TestSmiAndBranchIfNot(X86Reg::RCX, not_both_smi);
                 masm.Movsxd(X86Reg::RDX, X86Reg::RCX);
@@ -1244,8 +1406,8 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
                 masm.OrRegReg(X86Reg::RAX, X86Reg::RCX);
                 masm.Jmp(done_div);
                 masm.Bind(not_both_smi);
-                EmitLoadAsDouble(masm, 0, X86Reg::RAX, deopt_bailout_label);
-                EmitLoadAsDouble(masm, 1, X86Reg::RCX, deopt_bailout_label);
+                EmitLoadAsDouble(masm, 0, X86Reg::RAX, cur_deopt);
+                EmitLoadAsDouble(masm, 1, X86Reg::RCX, cur_deopt);
                 masm.Divsd(0, 1);
                 EmitBoxDouble(masm);
                 masm.Bind(done_div);
@@ -1254,12 +1416,12 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
             case Opcode::Mod: {
                 uint8_t reg = code[pc++];
                 pc += 2;
-                masm.MovMemToReg(X86Reg::RCX, X86Reg::RBP, GetRegisterOffset(reg));
-                masm.TestSmiAndBranchIfNot(X86Reg::RAX, deopt_bailout_label);
-                masm.TestSmiAndBranchIfNot(X86Reg::RCX, deopt_bailout_label);
+                masm.MovMemToReg(X86Reg::RCX, reg_base, reg_disp(reg));
+                masm.TestSmiAndBranchIfNot(X86Reg::RAX, cur_deopt);
+                masm.TestSmiAndBranchIfNot(X86Reg::RCX, cur_deopt);
                 masm.Movsxd(X86Reg::RDX, X86Reg::RCX);
                 masm.CmpRegImm32(X86Reg::RDX, 0);
-                masm.Jcc(Condition::Equal, deopt_bailout_label);
+                masm.Jcc(Condition::Equal, cur_deopt);
                 masm.Movsxd(X86Reg::RAX, X86Reg::RAX);
                 // x86 idiv faults for INT32_MIN % -1.  Deopt so the
                 // interpreter can produce ECMAScript's numeric result.
@@ -1267,7 +1429,7 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
                 JITLabel safe_mod;
                 masm.Jcc(Condition::NotEqual, safe_mod);
                 masm.CmpRegImm32(X86Reg::RAX, static_cast<int32_t>(0x80000000));
-                masm.Jcc(Condition::Equal, deopt_bailout_label);
+                masm.Jcc(Condition::Equal, cur_deopt);
                 masm.Bind(safe_mod);
                 masm.Cdq();
                 masm.IdivReg32(X86Reg::RCX);
@@ -1278,9 +1440,9 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
             }
             case Opcode::BitwiseAnd: {
                 uint8_t reg = code[pc++];
-                masm.MovMemToReg(X86Reg::RCX, X86Reg::RBP, GetRegisterOffset(reg));
-                masm.TestSmiAndBranchIfNot(X86Reg::RAX, deopt_bailout_label);
-                masm.TestSmiAndBranchIfNot(X86Reg::RCX, deopt_bailout_label);
+                masm.MovMemToReg(X86Reg::RCX, reg_base, reg_disp(reg));
+                masm.TestSmiAndBranchIfNot(X86Reg::RAX, cur_deopt);
+                masm.TestSmiAndBranchIfNot(X86Reg::RCX, cur_deopt);
                 masm.AndRegReg(X86Reg::RAX, X86Reg::RCX);
                 masm.MovRegImm64(X86Reg::RCX, TaggedValue::kTagSmi);
                 masm.OrRegReg(X86Reg::RAX, X86Reg::RCX);
@@ -1288,17 +1450,17 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
             }
             case Opcode::BitwiseOr: {
                 uint8_t reg = code[pc++];
-                masm.MovMemToReg(X86Reg::RCX, X86Reg::RBP, GetRegisterOffset(reg));
-                masm.TestSmiAndBranchIfNot(X86Reg::RAX, deopt_bailout_label);
-                masm.TestSmiAndBranchIfNot(X86Reg::RCX, deopt_bailout_label);
+                masm.MovMemToReg(X86Reg::RCX, reg_base, reg_disp(reg));
+                masm.TestSmiAndBranchIfNot(X86Reg::RAX, cur_deopt);
+                masm.TestSmiAndBranchIfNot(X86Reg::RCX, cur_deopt);
                 masm.OrRegReg(X86Reg::RAX, X86Reg::RCX);
                 break;
             }
             case Opcode::BitwiseXor: {
                 uint8_t reg = code[pc++];
-                masm.MovMemToReg(X86Reg::RCX, X86Reg::RBP, GetRegisterOffset(reg));
-                masm.TestSmiAndBranchIfNot(X86Reg::RAX, deopt_bailout_label);
-                masm.TestSmiAndBranchIfNot(X86Reg::RCX, deopt_bailout_label);
+                masm.MovMemToReg(X86Reg::RCX, reg_base, reg_disp(reg));
+                masm.TestSmiAndBranchIfNot(X86Reg::RAX, cur_deopt);
+                masm.TestSmiAndBranchIfNot(X86Reg::RCX, cur_deopt);
                 masm.XorRegReg(X86Reg::RAX, X86Reg::RCX);
                 masm.MovRegImm64(X86Reg::RCX, TaggedValue::kTagSmi);
                 masm.OrRegReg(X86Reg::RAX, X86Reg::RCX);
@@ -1306,9 +1468,9 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
             }
             case Opcode::ShiftLeft: {
                 uint8_t reg = code[pc++];
-                masm.MovMemToReg(X86Reg::RCX, X86Reg::RBP, GetRegisterOffset(reg));
-                masm.TestSmiAndBranchIfNot(X86Reg::RAX, deopt_bailout_label);
-                masm.TestSmiAndBranchIfNot(X86Reg::RCX, deopt_bailout_label);
+                masm.MovMemToReg(X86Reg::RCX, reg_base, reg_disp(reg));
+                masm.TestSmiAndBranchIfNot(X86Reg::RAX, cur_deopt);
+                masm.TestSmiAndBranchIfNot(X86Reg::RCX, cur_deopt);
                 masm.Movsxd(X86Reg::RDX, X86Reg::RAX);
                 masm.ShlRegCl(X86Reg::RDX);
                 masm.MovRegReg32(X86Reg::RAX, X86Reg::RDX);
@@ -1318,9 +1480,9 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
             }
             case Opcode::ShiftRight: {
                 uint8_t reg = code[pc++];
-                masm.MovMemToReg(X86Reg::RCX, X86Reg::RBP, GetRegisterOffset(reg));
-                masm.TestSmiAndBranchIfNot(X86Reg::RAX, deopt_bailout_label);
-                masm.TestSmiAndBranchIfNot(X86Reg::RCX, deopt_bailout_label);
+                masm.MovMemToReg(X86Reg::RCX, reg_base, reg_disp(reg));
+                masm.TestSmiAndBranchIfNot(X86Reg::RAX, cur_deopt);
+                masm.TestSmiAndBranchIfNot(X86Reg::RCX, cur_deopt);
                 masm.Movsxd(X86Reg::RDX, X86Reg::RAX);
                 masm.SarRegCl(X86Reg::RDX);
                 masm.MovRegReg32(X86Reg::RAX, X86Reg::RDX);
@@ -1330,13 +1492,13 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
             }
             case Opcode::ShiftRightUnsigned: {
                 uint8_t reg = code[pc++];
-                masm.MovMemToReg(X86Reg::RCX, X86Reg::RBP, GetRegisterOffset(reg));
-                masm.TestSmiAndBranchIfNot(X86Reg::RAX, deopt_bailout_label);
-                masm.TestSmiAndBranchIfNot(X86Reg::RCX, deopt_bailout_label);
+                masm.MovMemToReg(X86Reg::RCX, reg_base, reg_disp(reg));
+                masm.TestSmiAndBranchIfNot(X86Reg::RAX, cur_deopt);
+                masm.TestSmiAndBranchIfNot(X86Reg::RCX, cur_deopt);
                 masm.Movsxd(X86Reg::RDX, X86Reg::RAX);
                 masm.ShrRegCl(X86Reg::RDX);
                 masm.CmpRegImm32(X86Reg::RDX, 0);
-                masm.Jcc(Condition::Less, deopt_bailout_label);
+                masm.Jcc(Condition::Less, cur_deopt);
                 masm.MovRegReg32(X86Reg::RAX, X86Reg::RDX);
                 masm.MovRegImm64(X86Reg::RCX, TaggedValue::kTagSmi);
                 masm.OrRegReg(X86Reg::RAX, X86Reg::RCX);
@@ -1347,13 +1509,13 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
                 pc += 4;
                 pc += 2;
                 const bool wrap_i32 = next_is_or_zero(pc);
-                masm.TestSmiAndBranchIfNot(X86Reg::RAX, deopt_bailout_label);
+                masm.TestSmiAndBranchIfNot(X86Reg::RAX, cur_deopt);
                 masm.Movsxd(X86Reg::RDX, X86Reg::RAX);
                 masm.AddRegImm32(X86Reg::RDX, imm);
                 if (wrap_i32) {
                     pc += 5;
                 } else {
-                    masm.Jcc(Condition::Overflow, deopt_bailout_label);
+                    masm.Jcc(Condition::Overflow, cur_deopt);
                 }
                 masm.MovRegReg32(X86Reg::RAX, X86Reg::RDX);
                 masm.MovRegImm64(X86Reg::RCX, TaggedValue::kTagSmi);
@@ -1365,13 +1527,13 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
                 pc += 4;
                 pc += 2;
                 const bool wrap_i32 = next_is_or_zero(pc);
-                masm.TestSmiAndBranchIfNot(X86Reg::RAX, deopt_bailout_label);
+                masm.TestSmiAndBranchIfNot(X86Reg::RAX, cur_deopt);
                 masm.Movsxd(X86Reg::RDX, X86Reg::RAX);
                 masm.SubRegImm32(X86Reg::RDX, imm);
                 if (wrap_i32) {
                     pc += 5;
                 } else {
-                    masm.Jcc(Condition::Overflow, deopt_bailout_label);
+                    masm.Jcc(Condition::Overflow, cur_deopt);
                 }
                 masm.MovRegReg32(X86Reg::RAX, X86Reg::RDX);
                 masm.MovRegImm64(X86Reg::RCX, TaggedValue::kTagSmi);
@@ -1401,7 +1563,7 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
                 masm.OrRegReg(X86Reg::RAX, X86Reg::RCX);
                 masm.Jmp(done_mul_smi);
                 masm.Bind(not_smi_mul);
-                EmitLoadAsDouble(masm, 0, X86Reg::RAX, deopt_bailout_label);
+                EmitLoadAsDouble(masm, 0, X86Reg::RAX, cur_deopt);
                 masm.MovRegImm32(X86Reg::R8, static_cast<uint32_t>(imm));
                 masm.Cvtsi2sd(1, X86Reg::R8);
                 masm.Mulsd(0, 1);
@@ -1414,30 +1576,37 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
                 pc += 4;
                 pc += 2;
                 if (imm == 0) {
-                    masm.Jmp(deopt_bailout_label);
+                    masm.Jmp(cur_deopt);
                     break;
                 }
-                masm.TestSmiAndBranchIfNot(X86Reg::RAX, deopt_bailout_label);
+                masm.TestSmiAndBranchIfNot(X86Reg::RAX, cur_deopt);
                 masm.Movsxd(X86Reg::RAX, X86Reg::RAX);
                 masm.CmpRegImm32(X86Reg::RAX, 0);
                 JITLabel not_zero_div_smi;
                 masm.Jcc(Condition::NotEqual, not_zero_div_smi);
                 if (imm < 0) {
-                    masm.Jmp(deopt_bailout_label);
+                    masm.Jmp(cur_deopt);
                 }
                 masm.Bind(not_zero_div_smi);
                 masm.CmpRegImm32(X86Reg::RAX, static_cast<int32_t>(0x80000000));
                 JITLabel not_min_smi;
                 masm.Jcc(Condition::NotEqual, not_min_smi);
                 if (imm == -1) {
-                    masm.Jmp(deopt_bailout_label);
+                    masm.Jmp(cur_deopt);
                 }
                 masm.Bind(not_min_smi);
+                masm.MovRegReg(X86Reg::R8, X86Reg::RAX);
                 masm.Cdq();
                 masm.MovRegImm32(X86Reg::RCX, imm);
                 masm.IdivReg32(X86Reg::RCX);
                 masm.CmpRegImm32(X86Reg::RDX, 0);
-                masm.Jcc(Condition::NotEqual, deopt_bailout_label);
+                JITLabel div_smi_exact;
+                masm.Jcc(Condition::Equal, div_smi_exact);
+                masm.MovRegReg32(X86Reg::RAX, X86Reg::R8);
+                masm.MovRegImm64(X86Reg::RCX, TaggedValue::kTagSmi);
+                masm.OrRegReg(X86Reg::RAX, X86Reg::RCX);
+                masm.Jmp(cur_deopt);
+                masm.Bind(div_smi_exact);
                 masm.MovRegReg32(X86Reg::RAX, X86Reg::RAX);
                 masm.MovRegImm64(X86Reg::RCX, TaggedValue::kTagSmi);
                 masm.OrRegReg(X86Reg::RAX, X86Reg::RCX);
@@ -1448,14 +1617,14 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
                 pc += 4;
                 pc += 2;
                 if (imm == 0) {
-                    masm.Jmp(deopt_bailout_label);
+                    masm.Jmp(cur_deopt);
                     break;
                 }
-                masm.TestSmiAndBranchIfNot(X86Reg::RAX, deopt_bailout_label);
+                masm.TestSmiAndBranchIfNot(X86Reg::RAX, cur_deopt);
                 masm.Movsxd(X86Reg::RAX, X86Reg::RAX);
                 if (imm == -1) {
                     masm.CmpRegImm32(X86Reg::RAX, static_cast<int32_t>(0x80000000));
-                    masm.Jcc(Condition::Equal, deopt_bailout_label);
+                    masm.Jcc(Condition::Equal, cur_deopt);
                 }
                 masm.Cdq();
                 masm.MovRegImm32(X86Reg::RCX, imm);
@@ -1468,7 +1637,7 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
             case Opcode::BitwiseAndSmi: {
                 int32_t imm = code[pc] | (code[pc + 1] << 8) | (code[pc + 2] << 16) | (code[pc + 3] << 24);
                 pc += 4;
-                masm.TestSmiAndBranchIfNot(X86Reg::RAX, deopt_bailout_label);
+                masm.TestSmiAndBranchIfNot(X86Reg::RAX, cur_deopt);
                 masm.AndRegImm32(X86Reg::RAX, imm);
                 masm.MovRegImm64(X86Reg::RCX, TaggedValue::kTagSmi);
                 masm.OrRegReg(X86Reg::RAX, X86Reg::RCX);
@@ -1477,7 +1646,7 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
             case Opcode::BitwiseOrSmi: {
                 int32_t imm = code[pc] | (code[pc + 1] << 8) | (code[pc + 2] << 16) | (code[pc + 3] << 24);
                 pc += 4;
-                masm.TestSmiAndBranchIfNot(X86Reg::RAX, deopt_bailout_label);
+                masm.TestSmiAndBranchIfNot(X86Reg::RAX, cur_deopt);
                 masm.OrRegImm32(X86Reg::RAX, imm);
                 masm.MovRegImm64(X86Reg::RCX, TaggedValue::kTagSmi);
                 masm.OrRegReg(X86Reg::RAX, X86Reg::RCX);
@@ -1486,7 +1655,7 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
             case Opcode::BitwiseXorSmi: {
                 int32_t imm = code[pc] | (code[pc + 1] << 8) | (code[pc + 2] << 16) | (code[pc + 3] << 24);
                 pc += 4;
-                masm.TestSmiAndBranchIfNot(X86Reg::RAX, deopt_bailout_label);
+                masm.TestSmiAndBranchIfNot(X86Reg::RAX, cur_deopt);
                 masm.XorRegImm32(X86Reg::RAX, imm);
                 masm.MovRegImm64(X86Reg::RCX, TaggedValue::kTagSmi);
                 masm.OrRegReg(X86Reg::RAX, X86Reg::RCX);
@@ -1494,7 +1663,7 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
             }
             case Opcode::ShiftLeftSmi: {
                 uint8_t imm = code[pc++];
-                masm.TestSmiAndBranchIfNot(X86Reg::RAX, deopt_bailout_label);
+                masm.TestSmiAndBranchIfNot(X86Reg::RAX, cur_deopt);
                 masm.Movsxd(X86Reg::RDX, X86Reg::RAX);
                 masm.ShlRegImm8(X86Reg::RDX, static_cast<uint8_t>(imm & 0x1F));
                 masm.MovRegReg32(X86Reg::RAX, X86Reg::RDX);
@@ -1504,7 +1673,7 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
             }
             case Opcode::ShiftRightSmi: {
                 uint8_t imm = code[pc++];
-                masm.TestSmiAndBranchIfNot(X86Reg::RAX, deopt_bailout_label);
+                masm.TestSmiAndBranchIfNot(X86Reg::RAX, cur_deopt);
                 masm.Movsxd(X86Reg::RDX, X86Reg::RAX);
                 masm.SarRegImm8(X86Reg::RDX, static_cast<uint8_t>(imm & 0x1F));
                 masm.MovRegReg32(X86Reg::RAX, X86Reg::RDX);
@@ -1514,11 +1683,11 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
             }
             case Opcode::ShiftRightUnsignedSmi: {
                 uint8_t imm = code[pc++];
-                masm.TestSmiAndBranchIfNot(X86Reg::RAX, deopt_bailout_label);
+                masm.TestSmiAndBranchIfNot(X86Reg::RAX, cur_deopt);
                 masm.Movsxd(X86Reg::RDX, X86Reg::RAX);
                 masm.ShrRegImm8(X86Reg::RDX, static_cast<uint8_t>(imm & 0x1F));
                 masm.CmpRegImm32(X86Reg::RDX, 0);
-                masm.Jcc(Condition::Less, deopt_bailout_label);
+                masm.Jcc(Condition::Less, cur_deopt);
                 masm.MovRegReg32(X86Reg::RAX, X86Reg::RDX);
                 masm.MovRegImm64(X86Reg::RCX, TaggedValue::kTagSmi);
                 masm.OrRegReg(X86Reg::RAX, X86Reg::RCX);
@@ -1526,9 +1695,9 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
             }
             case Opcode::TestLessThan: {
                 uint8_t reg = code[pc++];
-                masm.MovMemToReg(X86Reg::RCX, X86Reg::RBP, GetRegisterOffset(reg));
-                masm.TestSmiAndBranchIfNot(X86Reg::RAX, deopt_bailout_label);
-                masm.TestSmiAndBranchIfNot(X86Reg::RCX, deopt_bailout_label);
+                masm.MovMemToReg(X86Reg::RCX, reg_base, reg_disp(reg));
+                masm.TestSmiAndBranchIfNot(X86Reg::RAX, cur_deopt);
+                masm.TestSmiAndBranchIfNot(X86Reg::RCX, cur_deopt);
                 masm.Movsxd(X86Reg::RDX, X86Reg::RAX);
                 masm.Movsxd(X86Reg::R8, X86Reg::RCX);
                 masm.CmpRegReg(X86Reg::RDX, X86Reg::R8);
@@ -1544,9 +1713,9 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
             }
             case Opcode::TestLessThanOrEqual: {
                 uint8_t reg = code[pc++];
-                masm.MovMemToReg(X86Reg::RCX, X86Reg::RBP, GetRegisterOffset(reg));
-                masm.TestSmiAndBranchIfNot(X86Reg::RAX, deopt_bailout_label);
-                masm.TestSmiAndBranchIfNot(X86Reg::RCX, deopt_bailout_label);
+                masm.MovMemToReg(X86Reg::RCX, reg_base, reg_disp(reg));
+                masm.TestSmiAndBranchIfNot(X86Reg::RAX, cur_deopt);
+                masm.TestSmiAndBranchIfNot(X86Reg::RCX, cur_deopt);
                 masm.Movsxd(X86Reg::RDX, X86Reg::RAX);
                 masm.Movsxd(X86Reg::R8, X86Reg::RCX);
                 masm.CmpRegReg(X86Reg::RDX, X86Reg::R8);
@@ -1562,9 +1731,9 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
             }
             case Opcode::TestGreaterThan: {
                 uint8_t reg = code[pc++];
-                masm.MovMemToReg(X86Reg::RCX, X86Reg::RBP, GetRegisterOffset(reg));
-                masm.TestSmiAndBranchIfNot(X86Reg::RAX, deopt_bailout_label);
-                masm.TestSmiAndBranchIfNot(X86Reg::RCX, deopt_bailout_label);
+                masm.MovMemToReg(X86Reg::RCX, reg_base, reg_disp(reg));
+                masm.TestSmiAndBranchIfNot(X86Reg::RAX, cur_deopt);
+                masm.TestSmiAndBranchIfNot(X86Reg::RCX, cur_deopt);
                 masm.Movsxd(X86Reg::RDX, X86Reg::RAX);
                 masm.Movsxd(X86Reg::R8, X86Reg::RCX);
                 masm.CmpRegReg(X86Reg::RDX, X86Reg::R8);
@@ -1580,9 +1749,9 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
             }
             case Opcode::TestGreaterThanOrEqual: {
                 uint8_t reg = code[pc++];
-                masm.MovMemToReg(X86Reg::RCX, X86Reg::RBP, GetRegisterOffset(reg));
-                masm.TestSmiAndBranchIfNot(X86Reg::RAX, deopt_bailout_label);
-                masm.TestSmiAndBranchIfNot(X86Reg::RCX, deopt_bailout_label);
+                masm.MovMemToReg(X86Reg::RCX, reg_base, reg_disp(reg));
+                masm.TestSmiAndBranchIfNot(X86Reg::RAX, cur_deopt);
+                masm.TestSmiAndBranchIfNot(X86Reg::RCX, cur_deopt);
                 masm.Movsxd(X86Reg::RDX, X86Reg::RAX);
                 masm.Movsxd(X86Reg::R8, X86Reg::RCX);
                 masm.CmpRegReg(X86Reg::RDX, X86Reg::R8);
@@ -1599,9 +1768,9 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
             case Opcode::TestEqual:
             case Opcode::TestStrictEqual: {
                 uint8_t reg = code[pc++];
-                masm.MovMemToReg(X86Reg::RCX, X86Reg::RBP, GetRegisterOffset(reg));
-                masm.TestSmiAndBranchIfNot(X86Reg::RAX, deopt_bailout_label);
-                masm.TestSmiAndBranchIfNot(X86Reg::RCX, deopt_bailout_label);
+                masm.MovMemToReg(X86Reg::RCX, reg_base, reg_disp(reg));
+                masm.TestSmiAndBranchIfNot(X86Reg::RAX, cur_deopt);
+                masm.TestSmiAndBranchIfNot(X86Reg::RCX, cur_deopt);
                 masm.CmpRegReg(X86Reg::RAX, X86Reg::RCX);
                 JITLabel is_true;
                 JITLabel done;
@@ -1616,9 +1785,9 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
             case Opcode::TestNotEqual:
             case Opcode::TestStrictNotEqual: {
                 uint8_t reg = code[pc++];
-                masm.MovMemToReg(X86Reg::RCX, X86Reg::RBP, GetRegisterOffset(reg));
-                masm.TestSmiAndBranchIfNot(X86Reg::RAX, deopt_bailout_label);
-                masm.TestSmiAndBranchIfNot(X86Reg::RCX, deopt_bailout_label);
+                masm.MovMemToReg(X86Reg::RCX, reg_base, reg_disp(reg));
+                masm.TestSmiAndBranchIfNot(X86Reg::RAX, cur_deopt);
+                masm.TestSmiAndBranchIfNot(X86Reg::RCX, cur_deopt);
                 masm.CmpRegReg(X86Reg::RAX, X86Reg::RCX);
                 JITLabel is_true;
                 JITLabel done;
@@ -1660,7 +1829,7 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
                 int32_t offset = code[pc] | (code[pc + 1] << 8) | (code[pc + 2] << 16) | (code[pc + 3] << 24);
                 pc += 4;
                 size_t target_pc = pc + offset;
-                if (offset < 0) {
+                if (!is_osr && offset < 0) {
                     JITLabel no_osr;
                     // sub dword ptr [rbp + kOSRCounterOffset], 1
                     masm.Emit8(0x83); masm.Emit8(0xAD);
@@ -1685,38 +1854,76 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
                 int32_t offset = code[pc] | (code[pc + 1] << 8) | (code[pc + 2] << 16) | (code[pc + 3] << 24);
                 pc += 4;
                 size_t target_pc = pc + offset;
-                // Preserve accumulator in RBX (callee-saved)
+                JITLabel tb_slow, tb_taken, tb_fall;
+                masm.MovRegImm64(X86Reg::RCX, TaggedValue::True().RawBits());
+                masm.CmpRegReg(X86Reg::RAX, X86Reg::RCX);
+                masm.Jcc(Condition::Equal, tb_taken);
+                masm.MovRegImm64(X86Reg::RCX, TaggedValue::False().RawBits());
+                masm.CmpRegReg(X86Reg::RAX, X86Reg::RCX);
+                masm.Jcc(Condition::Equal, tb_fall);
+                masm.MovRegImm64(X86Reg::RCX, TaggedValue::Undefined().RawBits());
+                masm.CmpRegReg(X86Reg::RAX, X86Reg::RCX);
+                masm.Jcc(Condition::Equal, tb_fall);
+                masm.MovRegImm64(X86Reg::RCX, TaggedValue::Null().RawBits());
+                masm.CmpRegReg(X86Reg::RAX, X86Reg::RCX);
+                masm.Jcc(Condition::Equal, tb_fall);
+                masm.TestSmiAndBranchIfNot(X86Reg::RAX, tb_slow);
+                masm.MovRegReg32(X86Reg::RCX, X86Reg::RAX);
+                masm.TestRegReg(X86Reg::RCX, X86Reg::RCX);
+                masm.Jcc(Condition::NotEqual, tb_taken);
+                masm.Jmp(tb_fall);
+                masm.Bind(tb_slow);
                 masm.MovRegReg(X86Reg::RBX, X86Reg::RAX);
                 masm.MovRegReg(kJITArg0Reg, X86Reg::RAX);
                 masm.SubRspImm32(40);
                 masm.MovRegImm64(X86Reg::R10, reinterpret_cast<uint64_t>(&Aether_ToBoolean));
                 masm.CallReg(X86Reg::R10);
                 masm.AddRspImm32(40);
-                // RAX has boolean result (0 or 1). Move to RCX, restore original acc into RAX.
                 masm.MovRegReg(X86Reg::RCX, X86Reg::RAX);
                 masm.MovRegReg(X86Reg::RAX, X86Reg::RBX);
-                // Check if result was truthy (RCX != 0)
                 masm.TestRegReg(X86Reg::RCX, X86Reg::RCX);
-                masm.Jcc(Condition::NotEqual, labels[target_pc]);
+                masm.Jcc(Condition::Equal, tb_fall);
+                masm.Bind(tb_taken);
+                masm.Jmp(labels[target_pc]);
+                masm.Bind(tb_fall);
                 break;
             }
             case Opcode::JumpIfFalse: {
                 int32_t offset = code[pc] | (code[pc + 1] << 8) | (code[pc + 2] << 16) | (code[pc + 3] << 24);
                 pc += 4;
                 size_t target_pc = pc + offset;
-                // Preserve accumulator in RBX (callee-saved)
+                JITLabel tb_slow, tb_taken, tb_fall;
+                masm.MovRegImm64(X86Reg::RCX, TaggedValue::True().RawBits());
+                masm.CmpRegReg(X86Reg::RAX, X86Reg::RCX);
+                masm.Jcc(Condition::Equal, tb_fall);
+                masm.MovRegImm64(X86Reg::RCX, TaggedValue::False().RawBits());
+                masm.CmpRegReg(X86Reg::RAX, X86Reg::RCX);
+                masm.Jcc(Condition::Equal, tb_taken);
+                masm.MovRegImm64(X86Reg::RCX, TaggedValue::Undefined().RawBits());
+                masm.CmpRegReg(X86Reg::RAX, X86Reg::RCX);
+                masm.Jcc(Condition::Equal, tb_taken);
+                masm.MovRegImm64(X86Reg::RCX, TaggedValue::Null().RawBits());
+                masm.CmpRegReg(X86Reg::RAX, X86Reg::RCX);
+                masm.Jcc(Condition::Equal, tb_taken);
+                masm.TestSmiAndBranchIfNot(X86Reg::RAX, tb_slow);
+                masm.MovRegReg32(X86Reg::RCX, X86Reg::RAX);
+                masm.TestRegReg(X86Reg::RCX, X86Reg::RCX);
+                masm.Jcc(Condition::Equal, tb_taken);
+                masm.Jmp(tb_fall);
+                masm.Bind(tb_slow);
                 masm.MovRegReg(X86Reg::RBX, X86Reg::RAX);
                 masm.MovRegReg(kJITArg0Reg, X86Reg::RAX);
                 masm.SubRspImm32(40);
                 masm.MovRegImm64(X86Reg::R10, reinterpret_cast<uint64_t>(&Aether_ToBoolean));
                 masm.CallReg(X86Reg::R10);
                 masm.AddRspImm32(40);
-                // RAX has boolean result (0 or 1). Move to RCX, restore original acc into RAX.
                 masm.MovRegReg(X86Reg::RCX, X86Reg::RAX);
                 masm.MovRegReg(X86Reg::RAX, X86Reg::RBX);
-                // Check if result was falsy (RCX == 0)
                 masm.TestRegReg(X86Reg::RCX, X86Reg::RCX);
-                masm.Jcc(Condition::Equal, labels[target_pc]);
+                masm.Jcc(Condition::NotEqual, tb_fall);
+                masm.Bind(tb_taken);
+                masm.Jmp(labels[target_pc]);
+                masm.Bind(tb_fall);
                 break;
             }
             case Opcode::JumpIfNotNullish: {
@@ -1780,17 +1987,28 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
                 break;
             }
             case Opcode::LogicalNot: {
+                JITLabel not_slow, was_truthy, was_falsy, done;
+                masm.MovRegImm64(X86Reg::RCX, TaggedValue::True().RawBits());
+                masm.CmpRegReg(X86Reg::RAX, X86Reg::RCX);
+                masm.Jcc(Condition::Equal, was_truthy);
+                masm.MovRegImm64(X86Reg::RCX, TaggedValue::False().RawBits());
+                masm.CmpRegReg(X86Reg::RAX, X86Reg::RCX);
+                masm.Jcc(Condition::Equal, was_falsy);
+                masm.MovRegImm64(X86Reg::RCX, TaggedValue::Undefined().RawBits());
+                masm.CmpRegReg(X86Reg::RAX, X86Reg::RCX);
+                masm.Jcc(Condition::Equal, was_falsy);
+                masm.MovRegImm64(X86Reg::RCX, TaggedValue::Null().RawBits());
+                masm.CmpRegReg(X86Reg::RAX, X86Reg::RCX);
+                masm.Jcc(Condition::Equal, was_falsy);
+                masm.Bind(not_slow);
                 masm.MovRegReg(kJITArg0Reg, X86Reg::RAX);
                 masm.SubRspImm32(40);
                 masm.MovRegImm64(X86Reg::R10, reinterpret_cast<uint64_t>(&Aether_ToBoolean));
                 masm.CallReg(X86Reg::R10);
                 masm.AddRspImm32(40);
-                // RAX now has boolean result (0 or 1).
-                // If it was truthy (RAX != 0), output False. If falsy (RAX == 0), output True.
                 masm.TestRegReg(X86Reg::RAX, X86Reg::RAX);
-                JITLabel was_truthy;
-                JITLabel done;
                 masm.Jcc(Condition::NotEqual, was_truthy);
+                masm.Bind(was_falsy);
                 masm.MovRegImm64(X86Reg::RAX, TaggedValue::True().RawBits());
                 masm.Jmp(done);
                 masm.Bind(was_truthy);
@@ -1799,19 +2017,19 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
                 break;
             }
             case Opcode::Negate: {
-                masm.TestSmiAndBranchIfNot(X86Reg::RAX, deopt_bailout_label);
+                masm.TestSmiAndBranchIfNot(X86Reg::RAX, cur_deopt);
                 masm.Movsxd(X86Reg::RDX, X86Reg::RAX);
                 masm.CmpRegImm32(X86Reg::RDX, 0);
-                masm.Jcc(Condition::Equal, deopt_bailout_label);
+                masm.Jcc(Condition::Equal, cur_deopt);
                 masm.NegReg32(X86Reg::RDX);
-                masm.Jcc(Condition::Overflow, deopt_bailout_label);
+                masm.Jcc(Condition::Overflow, cur_deopt);
                 masm.MovRegReg32(X86Reg::RAX, X86Reg::RDX);
                 masm.MovRegImm64(X86Reg::RCX, TaggedValue::kTagSmi);
                 masm.OrRegReg(X86Reg::RAX, X86Reg::RCX);
                 break;
             }
             case Opcode::BitwiseNot: {
-                masm.TestSmiAndBranchIfNot(X86Reg::RAX, deopt_bailout_label);
+                masm.TestSmiAndBranchIfNot(X86Reg::RAX, cur_deopt);
                 masm.Movsxd(X86Reg::RDX, X86Reg::RAX);
                 masm.NotReg32(X86Reg::RDX);
                 masm.MovRegReg32(X86Reg::RAX, X86Reg::RDX);
@@ -1821,26 +2039,26 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
             }
             case Opcode::ToNumber:
             case Opcode::ToNumeric: {
-                masm.TestSmiAndBranchIfNot(X86Reg::RAX, deopt_bailout_label);
+                masm.TestSmiAndBranchIfNot(X86Reg::RAX, cur_deopt);
                 break;
             }
             case Opcode::Inc: {
-                masm.TestSmiAndBranchIfNot(X86Reg::RAX, deopt_bailout_label);
+                masm.TestSmiAndBranchIfNot(X86Reg::RAX, cur_deopt);
                 masm.Movsxd(X86Reg::RDX, X86Reg::RAX);
                 masm.MovRegImm32(X86Reg::R8, 1);
                 masm.AddRegReg32(X86Reg::RDX, X86Reg::R8);
-                masm.Jcc(Condition::Overflow, deopt_bailout_label);
+                masm.Jcc(Condition::Overflow, cur_deopt);
                 masm.MovRegReg32(X86Reg::RAX, X86Reg::RDX);
                 masm.MovRegImm64(X86Reg::RCX, TaggedValue::kTagSmi);
                 masm.OrRegReg(X86Reg::RAX, X86Reg::RCX);
                 break;
             }
             case Opcode::Dec: {
-                masm.TestSmiAndBranchIfNot(X86Reg::RAX, deopt_bailout_label);
+                masm.TestSmiAndBranchIfNot(X86Reg::RAX, cur_deopt);
                 masm.Movsxd(X86Reg::RDX, X86Reg::RAX);
                 masm.MovRegImm32(X86Reg::R8, 1);
                 masm.SubRegReg32(X86Reg::RDX, X86Reg::R8);
-                masm.Jcc(Condition::Overflow, deopt_bailout_label);
+                masm.Jcc(Condition::Overflow, cur_deopt);
                 masm.MovRegReg32(X86Reg::RAX, X86Reg::RDX);
                 masm.MovRegImm64(X86Reg::RCX, TaggedValue::kTagSmi);
                 masm.OrRegReg(X86Reg::RAX, X86Reg::RCX);
@@ -1858,6 +2076,30 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
         }
     }
 
+    if (is_osr) {
+        masm.Bind(labels[end_pc]);
+        masm.MovRegToMem(X86Reg::R15, 0, X86Reg::RAX);
+        masm.MovRegImm32(X86Reg::RAX, 1);
+        masm.Epilogue();
+
+        JITLabel osr_deopt_write_acc, osr_deopt_keep_acc;
+        for (auto& stub : osr_deopt_stubs) {
+            if (stub.label.unresolved_branches.empty()) continue;
+            masm.Bind(stub.label);
+            masm.MovMemToReg(X86Reg::R10, X86Reg::RBP, kDeoptPcPtrOffset);
+            masm.MovRegImm32(X86Reg::R11, static_cast<uint32_t>(stub.op_pc));
+            // mov dword ptr [r10], r11d
+            masm.Emit8(0x45); masm.Emit8(0x89); masm.Emit8(0x1A);
+            masm.Jmp(stub.keep_acc ? osr_deopt_keep_acc : osr_deopt_write_acc);
+        }
+        masm.Bind(osr_deopt_write_acc);
+        masm.MovRegToMem(X86Reg::R15, 0, X86Reg::RAX);
+        masm.Bind(osr_deopt_keep_acc);
+        masm.XorRegReg32(X86Reg::RAX, X86Reg::RAX);
+        masm.Epilogue();
+        return std::make_unique<ExecutableMemory>(masm.Code());
+    }
+
     masm.Epilogue();
 
     // Deoptimization Bailout Stub
@@ -1866,6 +2108,14 @@ std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& byte
     masm.Epilogue();
 
     return std::make_unique<ExecutableMemory>(masm.Code());
+}
+
+std::unique_ptr<ExecutableMemory> BaselineJIT::Compile(const BytecodeArray& bytecode) {
+    return CompileBaselineImpl(bytecode, 0, bytecode.Code().size(), false);
+}
+
+std::unique_ptr<ExecutableMemory> BaselineJIT::CompileLoopOSR(const BytecodeArray& bytecode, size_t start_pc, size_t end_pc) {
+    return CompileBaselineImpl(bytecode, start_pc, end_pc, true);
 }
 
 } // namespace aether

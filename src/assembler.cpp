@@ -486,6 +486,13 @@ void MacroAssembler::Divsd(uint8_t dst, uint8_t src) {
     EmitModRM(0b11, static_cast<X86Reg>(dst), static_cast<X86Reg>(src));
 }
 
+void MacroAssembler::Sqrtsd(uint8_t dst, uint8_t src) {
+    Emit8(0xF2);
+    if (dst >= 8 || src >= 8) EmitRex(false, static_cast<X86Reg>(dst), static_cast<X86Reg>(src));
+    Emit8(0x0F); Emit8(0x51);
+    EmitModRM(0b11, static_cast<X86Reg>(dst), static_cast<X86Reg>(src));
+}
+
 void MacroAssembler::Cvtsi2sd(uint8_t xmm, X86Reg src) {
     Emit8(0xF2);
     if (xmm >= 8 || static_cast<uint8_t>(src) >= 8) EmitRex(false, static_cast<X86Reg>(xmm), src);
